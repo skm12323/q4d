@@ -4,7 +4,7 @@
 
 namespace q4d {
 
-// y[r0 + r] (*= / +=) 规则：mode 0 写入，1 累加
+// 权重从第 r0 行开始，输出从 y[0] 开始。mode 0 写入，1 累加。
 // mat: 专家下标；mat_ids != nullptr 时从设备数组 mat_ids[mat_slot] 读
 struct GemvArgs {
     WView w; const float* x; float* y; int r0 = 0; int nrows = -1; int mode = 0;
@@ -38,5 +38,32 @@ inline int gemv_blocks(const GemvArgs& a) {
 void gemv_hc_split(const GemvArgs& a, float* P, cudaStream_t st);
 void gemv_set_emulate_q8(bool on);
 bool gemv_emulate_q8();
+
+// 每块 32 个有符号字节，按 DP4A 的顺序打包。d 和 s 保留 FP32。
+struct alignas(8) Q8_1Block {
+    int32_t qs[8];
+    float d, s;
+};
+static_assert(sizeof(Q8_1Block) == 40);
+
+// in 是 32 的倍数，1 <= tokens <= 8。qx 布局为 [tokens][in / 32]。
+void gemv2_quantize(const float* x, Q8_1Block* qx, int in, int tokens, cudaStream_t st);
+
+struct Gemv2Args {
+    GemvArgs a;
+    const Q8_1Block* qx = nullptr;  // 量化权重用 qx，浮点权重用 a.x[t][in]
+    // 各列共享权重、mat_ids 和行范围。a.y[t * y_stride + r]，0 默认紧排 nrows。
+    size_t y_stride = 0;
+    // 以 float 为单位，0 表示各列共享。HC 的 x3 每列是 HC * 8 个平方和分片。
+    size_t x3_stride = 0, y_scale_stride = 0;
+    int block0 = 0;  // 批量时，本 job 前所有 job 的 gemv2_blocks 之和
+};
+
+// K-quant 的 in 是 256 的倍数。XM_HCNORM 用于 Q8_0，in = HC * N_EMBD。
+int gemv2_blocks(const Gemv2Args& j);
+void gemv2(const Gemv2Args& j, int tokens, cudaStream_t st);
+// d_jobs 按 block0 排列，total_blocks 为所有 job 的块数之和。单次发射，支持混合权重格式。
+// job 表、输入与输出均由调用方持有，可在同一 stream 上量化后直接发射或捕获进 graph。
+void gemv2_batch(const Gemv2Args* d_jobs, int n_jobs, int total_blocks, int tokens, cudaStream_t st);
 
 }  // namespace q4d

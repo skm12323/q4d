@@ -27,11 +27,7 @@ __global__ void __launch_bounds__(32 * GEMV_WARPS) gemv_kernel(GemvArgs a) {
     const float* scp = nullptr;
     if (a.xmode == XM_HCNORM) {
 #pragma unroll
-        for (int s = 0; s < HC; ++s) {
-            float t = 0.f;
-            for (int p = 0; p < 8; ++p) t += a.x3[s * 8 + p];
-            sc4[s] = 1.f / sqrtf(t / N_EMBD + RMS_EPS);
-        }
+        for (int s = 0; s < HC; ++s) sc4[s] = hc_rms_scale(a.x3, s);
         scp = sc4;
     }
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
@@ -66,11 +62,7 @@ __global__ void __launch_bounds__(32 * GEMV_WARPS) gemv_batch_kernel(const GemvA
     const float* scp = nullptr;
     if (a.xmode == XM_HCNORM) {
 #pragma unroll
-        for (int s = 0; s < HC; ++s) {
-            float t = 0.f;
-            for (int p = 0; p < 8; ++p) t += a.x3[s * 8 + p];
-            sc4[s] = 1.f / sqrtf(t / N_EMBD + RMS_EPS);
-        }
+        for (int s = 0; s < HC; ++s) sc4[s] = hc_rms_scale(a.x3, s);
         scp = sc4;
     }
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
@@ -131,11 +123,7 @@ __global__ void k_xform(GemvArgs a, float* out) {
     pdl_sync();
     const int n = a.w.in;
     __shared__ float sc[HC];
-    if (threadIdx.x < HC) {
-        float t = 0.f;
-        for (int p = 0; p < 8; ++p) t += a.x3[threadIdx.x * 8 + p];
-        sc[threadIdx.x] = 1.f / sqrtf(t / N_EMBD + RMS_EPS);
-    }
+    if (threadIdx.x < HC) sc[threadIdx.x] = hc_rms_scale(a.x3, threadIdx.x);
     __syncthreads();
     for (int i = threadIdx.x; i < n; i += blockDim.x) out[i] = a.x[i] * sc[i / N_EMBD];
 }
@@ -161,6 +149,243 @@ void gemv(const GemvArgs& a0, cudaStream_t st) {
         q8_qdq(a.x, g_qdq, a.w.in, st); a.x = g_qdq;
     }
     q4d_launch(gemv_kernel, gemv_blocks(a), 32 * GEMV_WARPS, 0, st, a);
+}
+
+namespace {
+
+constexpr unsigned FULL_WARP = 0xffffffffu;
+
+__global__ void k_quantize_q8_1(const float* x, Q8_1Block* qx, int blocks) {
+    const int b = blockIdx.x * GEMV_WARPS + threadIdx.x / 32;
+    if (b >= blocks) return;
+    const int lane = threadIdx.x % 32;
+    const size_t i = (size_t) blockIdx.y * blocks + b;
+    const float v = x[i * 32 + lane];
+    float amax = fabsf(v);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(FULL_WARP, amax, o));
+    const float d = __fdiv_rn(amax, 127.f);
+    const int q = d == 0.f ? 0 : (int) roundf(__fdiv_rn(v, d));
+
+    Q8_1Block& out = qx[i];
+    reinterpret_cast<unsigned char*>(out.qs)[lane] = (unsigned char) q;
+    int sum = q;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(FULL_WARP, sum, o);
+    if (lane == 0) {
+        out.d = d;
+        out.s = d * sum;
+    }
+}
+
+__host__ __device__ int gemv2_wpr(WType type, int in) {
+    switch (type) {
+    case WType::Q4_K:
+    case WType::Q5_K:
+    case WType::Q6_K: return gemv_wpr(in / 2);
+    default: return gemv_wpr(in);
+    }
+}
+
+// Q8_0 和 Q6_K 的 GGUF 块仅保证 2B 对齐。两次 16 位读，不跨块。
+__device__ __forceinline__ uint32_t load_word_u16(const uint8_t* p) {
+    const uint16_t* h = reinterpret_cast<const uint16_t*>(p);
+    return (uint32_t) h[0] | ((uint32_t) h[1] << 16);
+}
+
+template <int T, bool HCNORM>
+__device__ __forceinline__ void dp_q8_0(const uint8_t* row, const Q8_1Block* x, int nx,
+                                       int lane, int part, int wpr, const float* hc, float (&sum)[T]) {
+    // 每 8 lane 读一个 34B 块，每 lane 做连续 4 个元素。
+    for (int b = 4 * part + lane / 8; b < nx; b += 4 * wpr) {
+        const uint8_t* blk = row + b * 34;
+        const float d = h2f(*(const uint16_t*) blk);
+        const int w = (int) load_word_u16(blk + 2 + 4 * (lane & 7));
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            const Q8_1Block& a = x[t * nx + b];
+            float dw = d;
+            if constexpr (HCNORM) dw *= hc[t * HC + b / (N_EMBD / 32)];
+            sum[t] = __fmaf_rn(dw * a.d, (float) __dp4a(w, a.qs[lane & 7], 0), sum[t]);
+        }
+    }
+}
+
+template <int T, bool Q5>
+__device__ __forceinline__ void dp_q45_K(const uint8_t* row, const Q8_1Block* x, int nx,
+                                        int lane, int part, int wpr, float (&sum)[T]) {
+    // lane 的 4 个量化字节分别覆盖同一 64 元素组的低/高半部。
+    const int group = 2 * (lane / 8), word = lane & 7;
+    constexpr uint32_t LO4 = 0x0f0f0f0fu, HI1 = 0x10101010u;
+    for (int b = part; b < nx / 8; b += wpr) {
+        const uint8_t* blk = row + b * (Q5 ? 176 : 144);
+        const float d = h2f(*(const uint16_t*) blk);
+        // 每个子块的 min 修正均分给负责它的 8 个 lane。
+        const float dm = h2f(*(const uint16_t*) (blk + 2)) * 0.125f;
+        int s0, m0, s1, m1;
+        scale_min_k4(group, blk + 4, s0, m0);
+        scale_min_k4(group + 1, blk + 4, s1, m1);
+        const uint32_t q = ((const uint32_t*) (blk + (Q5 ? 48 : 16)))[lane];
+        uint32_t w0 = q & LO4, w1 = (q >> 4) & LO4;
+        if constexpr (Q5) {
+            const uint32_t h = ((const uint32_t*) (blk + 16))[word];
+            // 移到对应字节的 bit 4，再去掉其他位。
+            const uint32_t hi = (h >> group) << 4;
+            w0 |= hi & HI1;
+            w1 |= (hi >> 1) & HI1;
+        }
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            const Q8_1Block* a = x + t * nx + b * 8 + group;
+            const int i0 = s0 * __dp4a((int) w0, a[0].qs[word], 0);
+            const int i1 = s1 * __dp4a((int) w1, a[1].qs[word], 0);
+            const float dot = __fmaf_rn(a[1].d, (float) i1, a[0].d * i0);
+            const float mins = __fmaf_rn(a[1].s, (float) m1, a[0].s * m0);
+            sum[t] += __fmaf_rn(-dm, mins, d * dot);
+        }
+    }
+}
+
+template <int T>
+__device__ __forceinline__ void dp_q6_K(const uint8_t* row, const Q8_1Block* x, int nx,
+                                       int lane, int part, int wpr, float (&sum)[T]) {
+    // 每 warp 一个 256 元素超块。每 lane 读 4 个 ql 字节，算 4 低 + 4 高。
+    const int word = lane & 7, half = lane / 16, pair = (lane / 8) & 1;
+    const int group = 4 * half + pair;
+    const int scale = 8 * half + 2 * pair + word / 4;  // 每 16 元素一个有符号 scale
+    constexpr uint32_t LO4 = 0x0f0f0f0fu, HI2 = 0x30303030u;
+    for (int b = part; b < nx / 8; b += wpr) {
+        const uint8_t* blk = row + b * 210;
+        const uint32_t ql = load_word_u16(blk + 4 * lane);
+        const uint32_t qh = load_word_u16(blk + 128 + half * 32 + 4 * word) >> (2 * pair);
+        const int w0 = (int) __vsub4((ql & LO4) | ((qh << 4) & HI2), 0x20202020u);
+        const int w1 = (int) __vsub4(((ql >> 4) & LO4) | (qh & HI2), 0x20202020u);
+        const int8_t* sc = (const int8_t*) (blk + 192);
+        const int s0 = sc[scale], s1 = sc[scale + 4];
+        const float d = h2f(*(const uint16_t*) (blk + 208));
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            const Q8_1Block* a = x + t * nx + b * 8 + group;
+            const int i0 = s0 * __dp4a(w0, a[0].qs[word], 0);
+            const int i1 = s1 * __dp4a(w1, a[2].qs[word], 0);
+            const float dot = __fmaf_rn(a[2].d, (float) i1, a[0].d * i0);
+            sum[t] = __fmaf_rn(d, dot, sum[t]);
+        }
+    }
+}
+
+template <int T>
+__global__ void __launch_bounds__(32 * GEMV_WARPS) k_gemv2(const __grid_constant__ Gemv2Args single,
+                                                         const Gemv2Args* jobs, int n_jobs) {
+    int block = blockIdx.x;
+    int job = 0;
+    // 用 job 的块前缀定位 CTA，大小相差很大时也没有空网格。
+    for (int end = n_jobs; job + 1 < end;) {
+        const int mid = job + (end - job) / 2;
+        if (jobs[mid].block0 <= block) job = mid;
+        else end = mid;
+    }
+    const Gemv2Args& j = jobs ? jobs[job] : single;
+    if (jobs) block -= j.block0;
+    const GemvArgs& a = j.a;
+    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    const int wpr = gemv2_wpr(a.w.type, a.w.in), rpb = GEMV_WARPS / wpr;
+    const int r = block * rpb + warp / wpr, part = warp % wpr;
+    const int nrows = a.nrows < 0 ? a.w.out - a.r0 : a.nrows;
+    const int nx = a.w.in / 32;
+    __shared__ float red[T][GEMV_WARPS], hc[T * HC];
+
+    const bool hcnorm = a.w.type == WType::Q8_0 && a.xmode == XM_HCNORM;
+    if (hcnorm) {
+        if (threadIdx.x < T * HC) {
+            const int t = threadIdx.x / HC, route = threadIdx.x % HC;
+            hc[threadIdx.x] = hc_rms_scale(a.x3 + t * j.x3_stride, route);
+        }
+        __syncthreads();
+    }
+
+    float sum[T] = {};
+    if (r < nrows) {
+        const int mat = a.mat_ids ? a.mat_ids[a.mat_slot] : a.mat;
+        const uint8_t* row = a.w.p + (size_t) mat * a.w.mat_bytes + (size_t) (a.r0 + r) * a.w.row_bytes;
+        switch (a.w.type) {
+        case WType::Q8_0:
+            if (hcnorm) dp_q8_0<T, true>(row, j.qx, nx, lane, part, wpr, hc, sum);
+            else dp_q8_0<T, false>(row, j.qx, nx, lane, part, wpr, hc, sum);
+            break;
+        case WType::Q4_K: dp_q45_K<T, false>(row, j.qx, nx, lane, part, wpr, sum); break;
+        case WType::Q5_K: dp_q45_K<T, true>(row, j.qx, nx, lane, part, wpr, sum); break;
+        case WType::Q6_K: dp_q6_K(row, j.qx, nx, lane, part, wpr, sum); break;
+        default:
+#pragma unroll
+            for (int t = 0; t < T; ++t) {
+                sum[t] = row_dot_float(row, a.w.type, a.w.in, a.x + (size_t) t * a.w.in, lane, part, wpr);
+            }
+            break;
+        }
+        // T 只控制列循环，列内的 block 划分和 FP32 归约顺序固定。
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            sum[t] = warp_sum(sum[t]);
+        }
+    }
+    if (wpr > 1) {
+        if (lane == 0) {
+#pragma unroll
+            for (int t = 0; t < T; ++t) red[t][warp] = sum[t];
+        }
+        __syncthreads();
+    }
+    if (r >= nrows || lane != 0 || part != 0) return;
+    const size_t stride = j.y_stride ? j.y_stride : nrows;
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        float s = sum[t];
+        for (int p = 1; p < wpr; ++p) s += red[t][warp + p];
+        if (a.y_scale) s = __fmul_rn(s, a.y_scale[t * j.y_scale_stride + a.y_scale_idx]);
+        float& y = a.y[t * stride + r];
+        if (a.mode == 0) y = s; else y += s;
+    }
+}
+
+void launch_gemv2(const Gemv2Args& single, const Gemv2Args* jobs, int n_jobs, int blocks,
+                  int tokens, cudaStream_t st) {
+    if (blocks <= 0) return;
+    const int threads = 32 * GEMV_WARPS;
+    switch (tokens) {
+    case 1: k_gemv2<1><<<blocks, threads, 0, st>>>(single, jobs, n_jobs); break;
+    case 2: k_gemv2<2><<<blocks, threads, 0, st>>>(single, jobs, n_jobs); break;
+    case 3: k_gemv2<3><<<blocks, threads, 0, st>>>(single, jobs, n_jobs); break;
+    case 4: k_gemv2<4><<<blocks, threads, 0, st>>>(single, jobs, n_jobs); break;
+    case 5: k_gemv2<5><<<blocks, threads, 0, st>>>(single, jobs, n_jobs); break;
+    case 6: k_gemv2<6><<<blocks, threads, 0, st>>>(single, jobs, n_jobs); break;
+    case 7: k_gemv2<7><<<blocks, threads, 0, st>>>(single, jobs, n_jobs); break;
+    case 8: k_gemv2<8><<<blocks, threads, 0, st>>>(single, jobs, n_jobs); break;
+    }
+}
+
+}  // namespace
+
+void gemv2_quantize(const float* x, Q8_1Block* qx, int in, int tokens, cudaStream_t st) {
+    if (in <= 0 || in % 32 || tokens <= 0 || tokens > 8) return;
+    const int blocks = in / 32;
+    const dim3 grid((blocks + GEMV_WARPS - 1) / GEMV_WARPS, tokens);
+    k_quantize_q8_1<<<grid, 32 * GEMV_WARPS, 0, st>>>(x, qx, blocks);
+}
+
+int gemv2_blocks(const Gemv2Args& j) {
+    const GemvArgs& a = j.a;
+    const int rows = a.nrows < 0 ? a.w.out - a.r0 : a.nrows;
+    const int rpb = GEMV_WARPS / gemv2_wpr(a.w.type, a.w.in);
+    return rows > 0 ? (rows + rpb - 1) / rpb : 0;
+}
+
+void gemv2(const Gemv2Args& j, int tokens, cudaStream_t st) {
+    launch_gemv2(j, nullptr, 0, gemv2_blocks(j), tokens, st);
+}
+
+void gemv2_batch(const Gemv2Args* d_jobs, int n_jobs, int total_blocks, int tokens, cudaStream_t st) {
+    if (n_jobs > 0) launch_gemv2({}, d_jobs, n_jobs, total_blocks, tokens, st);
 }
 
 }  // namespace q4d

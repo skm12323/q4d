@@ -10,6 +10,12 @@ namespace q4d {
 __device__ __forceinline__ float h2f(uint16_t h) { return __half2float(__ushort_as_half(h)); }
 __device__ __forceinline__ float bf2f(uint16_t b) { return __uint_as_float(((uint32_t) b) << 16); }
 
+__device__ __forceinline__ float hc_rms_scale(const float* x3, int route) {
+    float t = 0.f;
+    for (int p = 0; p < 8; ++p) t += x3[route * 8 + p];
+    return 1.f / sqrtf(t / N_EMBD + RMS_EPS);
+}
+
 __device__ __forceinline__ void scale_min_k4(int j, const uint8_t* q, int& d, int& m) {
     if (j < 4) { d = q[j] & 63; m = q[j + 4] & 63; }
     else { d = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4); m = (q[j + 4] >> 4) | ((q[j] >> 6) << 4); }
@@ -76,6 +82,29 @@ __device__ __forceinline__ float warp_sum(float v) {
     return v;
 }
 
+__device__ __forceinline__ float row_dot_float(const uint8_t* row, WType t, int n, const float* x, int lane,
+                                               int part, int nparts) {
+    float s = 0.f;
+    switch (t) {
+    case WType::F32:
+        for (int i = 4 * (lane + 32 * part); i < n; i += 128 * nparts) {
+            const float4 a = *(const float4*) ((const float*) row + i), b = *(const float4*) (x + i);
+            s += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+        }
+        break;
+    case WType::BF16:
+        for (int i = 4 * (lane + 32 * part); i < n; i += 128 * nparts) {
+            const uint2 a = *(const uint2*) ((const uint16_t*) row + i);
+            const float4 b = *(const float4*) (x + i);
+            s += bf2f(a.x & 0xFFFF) * b.x + bf2f(a.x >> 16) * b.y + bf2f(a.y & 0xFFFF) * b.z + bf2f(a.y >> 16) * b.w;
+        }
+        break;
+    case WType::F16: for (int i = lane + 32 * part; i < n; i += 32 * nparts) s += h2f(((const uint16_t*) row)[i]) * x[i]; break;
+    default: break;
+    }
+    return s;
+}
+
 // 一行与 x 的点积（整 warp 参与）；按块把一行分给 nparts 个 warp，本 warp 处理第 part 份
 __device__ __forceinline__ float row_dot(const uint8_t* row, WType t, int n, const float* x, int lane,
                                          int part = 0, int nparts = 1, const float* sc4 = nullptr) {
@@ -97,21 +126,7 @@ __device__ __forceinline__ float row_dot(const uint8_t* row, WType t, int n, con
             }
         }
         break;
-    case WType::F32:
-        for (int i = 4 * (lane + 32 * part); i < n; i += 128 * nparts) {
-            const float4 a = *(const float4*) ((const float*) row + i), b = *(const float4*) (x + i);
-            s += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
-        }
-        break;
-    case WType::BF16:
-        for (int i = 4 * (lane + 32 * part); i < n; i += 128 * nparts) {
-            const uint2 a = *(const uint2*) ((const uint16_t*) row + i);
-            const float4 b = *(const float4*) (x + i);
-            s += bf2f(a.x & 0xFFFF) * b.x + bf2f(a.x >> 16) * b.y + bf2f(a.y & 0xFFFF) * b.z + bf2f(a.y >> 16) * b.w;
-        }
-        break;
-    case WType::F16: for (int i = lane + 32 * part; i < n; i += 32 * nparts) s += h2f(((const uint16_t*) row)[i]) * x[i]; break;
-    default: break;
+    default: s = row_dot_float(row, t, n, x, lane, part, nparts); break;
     }
     return warp_sum(s);
 }
