@@ -59,7 +59,7 @@ int main(int argc, char** argv) {
     // ---- 投机
     dec.attach(ctx, N, hist);
     q4d::Mtp mtp(w, 8192);
-    if (const char* sv = std::getenv("Q4D_SUBVOCAB")) {   // 草稿子词表：int32 小端 token id 列表
+    if (const char* sv = std::getenv("Q4D_SUBVOCAB"); sv && *sv) {   // 草稿子词表：int32 小端 token id 列表
         std::vector<int32_t> ids;
         if (FILE* f = std::fopen(sv, "rb")) { int32_t v; while (std::fread(&v, 4, 1, f) == 1) ids.push_back(v); std::fclose(f); }
         if (ids.empty()) { std::fprintf(stderr, "cannot read subvocab %s\n", sv); return 1; }
