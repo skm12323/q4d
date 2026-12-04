@@ -32,6 +32,7 @@ public:
 
 private:
     void layer(int il);
+    void forward();   // 一步前向（可被 CUDA graph 捕获）
     void hc_mix(const HcW& hw, bool head, const char* tag, int il);
     void emit(const std::string& name, const float* d, int n);
     void host_embed(int32_t token, std::vector<float>& x0, std::vector<float>& ple_emb);
@@ -57,6 +58,10 @@ private:
     int32_t* d_ids_; float* d_rw_;
     float *d_x0_, *d_pemb_, *d_pkey_, *d_pval_;
     float* d_logits_; float* d_tv_; int32_t *d_ti_, *d_tok_;
+    int32_t* d_posn_ = nullptr;                 // [pos, n_tail]
+    float *h_x0_ = nullptr, *h_pemb_ = nullptr; // pinned 输入
+    int32_t* h_tok_ = nullptr;                  // pinned 输出
+    cudaGraphExec_t gexec_ = nullptr;
 };
 
 }  // namespace q4d

@@ -3,6 +3,7 @@
 #include "kernels.cuh"
 
 #include <cstring>
+#include <cstdlib>
 #include <map>
 #include <memory>
 #include <set>
@@ -52,9 +53,11 @@ Decoder::Decoder(const ModelW& w, int max_tail) : w_(w), max_tail_(max_tail) {
     d_x0_ = dalloc(N_EMBD); d_pemb_ = dalloc(N_EMBD); d_pkey_ = dalloc(HC * N_EMBD); d_pval_ = dalloc(N_EMBD);
     d_logits_ = dalloc(N_VOCAB); d_tv_ = dalloc(256);
     Q4D_CK(cudaMalloc(&d_ti_, 256 * 4)); Q4D_CK(cudaMalloc(&d_tok_, 4));
+    Q4D_CK(cudaMalloc(&d_posn_, 2 * 4));
+    Q4D_CK(cudaMallocHost(&h_x0_, N_EMBD * 4)); Q4D_CK(cudaMallocHost(&h_pemb_, N_EMBD * 4)); Q4D_CK(cudaMallocHost(&h_tok_, 4));
 }
 
-Decoder::~Decoder() { cudaStreamDestroy(st_); }
+Decoder::~Decoder() { if (gexec_) cudaGraphExecDestroy(gexec_); cudaStreamDestroy(st_); }
 
 void Decoder::attach(llama_context* ctx, int n_past, const std::vector<int32_t>& hist) {
     llama_synchronize(ctx);
@@ -75,6 +78,11 @@ void Decoder::attach(llama_context* ctx, int n_past, const std::vector<int32_t>&
     }
     Q4D_CK(cudaMemcpy(d_ple_hist_, rec->p_l[1]->data, (size_t) HC * N_EMBD * 9 * 4, cudaMemcpyDeviceToDevice));
     n_base_ = n_past; n_tail_ = 0; hist_ = hist;
+    if (n_base_ + max_tail_ > 4096) { std::fprintf(stderr, "q4d: M1 attention supports <= 4096 cells (n_past %d + tail %d)
+", n_base_, max_tail_); std::abort(); }
+    const int32_t pn[2] = {n_past, 0};
+    Q4D_CK(cudaMemcpy(d_posn_, pn, sizeof pn, cudaMemcpyHostToDevice));
+    if (gexec_) { cudaGraphExecDestroy(gexec_); gexec_ = nullptr; }   // 指针（KV 基址、n_base）变了，重新捕获
 }
 
 void Decoder::emit(const std::string& name, const float* d, int n) {
@@ -140,13 +148,12 @@ void Decoder::layer(int il) {
         GemvArgs a; a.w = L.attn_q; a.x = d_mixed_; a.y = d_qg_; gemv(a, st_);
         GemvArgs b; b.w = L.attn_k; b.x = d_mixed_; b.y = d_k_; gemv(b, st_);
         GemvArgs c; c.w = L.attn_v; c.x = d_mixed_; c.y = d_vv_; gemv(c, st_);
-        const int pos = n_base_ + n_tail_;
-        qsa_prep(d_qg_, d_k_, d_vv_, L.q_norm, L.k_norm, pos, d_qn_, d_agate_, tail_k_[il] + (size_t) n_tail_ * 512,
-                 tail_v_[il] + (size_t) n_tail_ * 512, st_, on_tensor ? d_on_ : nullptr);
+        qsa_prep(d_qg_, d_k_, d_vv_, L.q_norm, L.k_norm, d_posn_, d_qn_, d_agate_, tail_k_[il], tail_v_[il], st_,
+                 on_tensor ? d_on_ : nullptr);
         emit("Qcur" + sfx, d_qn_, N_HEAD * HEAD_DIM);
         emit("Kcur" + sfx, d_on_, N_HEAD_KV * HEAD_DIM);
         emit("Vcur" + sfx, d_vv_, N_HEAD_KV * HEAD_DIM);
-        qsa_attn(d_qn_, kv_k_[il], kv_v_[il], n_base_, tail_k_[il], tail_v_[il], n_tail_ + 1, d_agate_, d_o_, st_,
+        qsa_attn(d_qn_, kv_k_[il], kv_v_[il], n_base_, tail_k_[il], tail_v_[il], d_posn_, d_agate_, d_o_, st_,
                  on_tensor ? d_on_ : nullptr);
         emit("kqv_out" + sfx, d_on_, N_HEAD * HEAD_DIM);
         GemvArgs d; d.w = L.attn_out; d.x = d_o_; d.y = d_y_; gemv(d, st_);
@@ -187,12 +194,9 @@ void Decoder::layer(int il) {
     emit("l_last" + sfx, d_R_, HC * N_EMBD);
 }
 
-int32_t Decoder::step(int32_t token) {
-    if (n_tail_ >= max_tail_) { std::fprintf(stderr, "q4d: tail full\n"); std::abort(); }
-    std::vector<float> x0, pe;
-    host_embed(token, x0, pe);
-    Q4D_CK(cudaMemcpyAsync(d_x0_, x0.data(), N_EMBD * 4, cudaMemcpyHostToDevice, st_));
-    Q4D_CK(cudaMemcpyAsync(d_pemb_, pe.data(), N_EMBD * 4, cudaMemcpyHostToDevice, st_));
+void Decoder::forward() {
+    Q4D_CK(cudaMemcpyAsync(d_x0_, h_x0_, N_EMBD * 4, cudaMemcpyHostToDevice, st_));
+    Q4D_CK(cudaMemcpyAsync(d_pemb_, h_pemb_, N_EMBD * 4, cudaMemcpyHostToDevice, st_));
     emit("ple_embd", d_pemb_, N_EMBD);
     hc_init(d_R_, d_x0_, st_);
     for (int il = 0; il < N_LAYER; ++il) layer(il);
@@ -202,12 +206,35 @@ int32_t Decoder::step(int32_t token) {
     GemvArgs o; o.w = w_.output; o.x = d_mixed_; o.y = d_logits_; gemv(o, st_);
     emit("result_output", d_logits_, N_VOCAB);
     argmax(d_logits_, N_VOCAB, d_tok_, d_tv_, d_ti_, st_);
-    int32_t tok;
-    Q4D_CK(cudaMemcpyAsync(&tok, d_tok_, 4, cudaMemcpyDeviceToHost, st_));
+    Q4D_CK(cudaMemcpyAsync(h_tok_, d_tok_, 4, cudaMemcpyDeviceToHost, st_));
+    advance_pos(d_posn_, st_);
+}
+
+int32_t Decoder::step(int32_t token) {
+    if (n_tail_ >= max_tail_) { std::fprintf(stderr, "q4d: tail full
+"); std::abort(); }
+    std::vector<float> x0, pe;
+    host_embed(token, x0, pe);
+    std::memcpy(h_x0_, x0.data(), N_EMBD * 4);
+    std::memcpy(h_pemb_, pe.data(), N_EMBD * 4);
+    const bool debug = on_tensor || on_inject || std::getenv("Q4D_NO_GRAPH");
+    if (debug) {
+        forward();
+    } else {
+        if (!gexec_) {
+            cudaGraph_t g;
+            Q4D_CK(cudaStreamBeginCapture(st_, cudaStreamCaptureModeThreadLocal));
+            forward();
+            Q4D_CK(cudaStreamEndCapture(st_, &g));
+            Q4D_CK(cudaGraphInstantiate(&gexec_, g, 0));
+            cudaGraphDestroy(g);
+        }
+        Q4D_CK(cudaGraphLaunch(gexec_, st_));
+    }
     Q4D_CK(cudaStreamSynchronize(st_));
     hist_.push_back(token);
     ++n_tail_;
-    return tok;
+    return *h_tok_;
 }
 
 }  // namespace q4d
