@@ -97,6 +97,30 @@ __global__ void __launch_bounds__(32 * GEMV_WARPS) gemv_batch_kernel(const GemvA
     }
 }
 
+// HC 降维按路拆 K：块 (row 组, 路 s) 只算该路 2048 维的部分和（不乘缩放），写 P[s*out + r]
+__global__ void __launch_bounds__(32 * GEMV_WARPS) gemv_hc_split_kernel(GemvArgs a, float* P) {
+    prefetch_rows(a);
+    pdl_sync();
+    const int s = blockIdx.y;
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    constexpr int WPR = 2, RPB = GEMV_WARPS / WPR;
+    const int r = blockIdx.x * RPB + warp / WPR, part = warp % WPR;
+    __shared__ float red[GEMV_WARPS];
+    float acc = 0.f;
+    if (r < a.w.out) {
+        const uint8_t* row = a.w.p + (size_t) r * a.w.row_bytes + (size_t) s * (N_EMBD / 32) * 34;
+        acc = row_dot(row, WType::Q8_0, N_EMBD, a.x + s * N_EMBD, lane, part, WPR);
+    }
+    if (lane == 0) red[warp] = acc;
+    __syncthreads();
+    if (part != 0 || r >= a.w.out) return;
+    if (lane == 0) P[s * a.w.out + r] = acc + red[warp + 1];
+}
+
+void gemv_hc_split(const GemvArgs& a, float* P, cudaStream_t st) {
+    q4d_launch(gemv_hc_split_kernel, dim3((a.w.out + 3) / 4, HC), 32 * GEMV_WARPS, 0, st, a, P);
+}
+
 void gemv_batch(const GemvArgs* d_jobs, int n_jobs, int max_blocks, cudaStream_t st, int smem_floats) {
     dim3 grid(max_blocks, n_jobs);
     (void) smem_floats;

@@ -70,6 +70,7 @@ private:
     float *d_x0_, *d_pemb_, *d_pkey_, *d_pval_;
     float* d_logits_; float* d_tv_; int32_t *d_ti_, *d_tok_;
     int32_t* d_posn_ = nullptr;                 // [pos, n_tail]
+    float* d_P_ = nullptr;                      // HC 降维按路部分和 [4][260]
     float* d_ss_ = nullptr;                     // HC 平方和分片：[81 个 HC_MIX][4 路][8 片]
     float *h_x0_ = nullptr, *h_pemb_ = nullptr; // pinned 输入
     int32_t* h_tok_ = nullptr;                  // pinned 输出

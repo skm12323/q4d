@@ -6,7 +6,9 @@ namespace q4d {
 
 // ---- HC
 void hc_norm(const float* R, const float* w, float* xn, cudaStream_t st);                 // R[4][2048] -> xn[8192]
-void hc_lo(const float* v, int n_lo, float* lo, float* inj, cudaStream_t st);              // lo=silu(v/4), inj=v[n_lo..]/4
+void hc_lo(const float* v, int n_lo, float* lo, float* inj, cudaStream_t st);
+// v[i] = Σ_s scale_s * P[s][i]（i < rows），lo = silu(v[0:256]/4)；v 全部写出（inject 行供 combine 用）
+void hc_lo_ss(const float* P, int rows, const float* ss, float* lo, float* v, cudaStream_t st);              // lo=silu(v/4), inj=v[n_lo..]/4
 void hc_mix_out(const float* xn, const float* gate, float* mixed, cudaStream_t st);        // mean_s xn*sigmoid(gate)
 void hc_combine(float* R, const float* y, const float* inj, cudaStream_t st);              // R[s] += y*2*sigmoid(inj[s])
 void hc_init(float* R, const float* x0, cudaStream_t st);

@@ -53,6 +53,23 @@ __global__ void k_hc_lo(const float* v, int n_lo, float* lo, float* inj) {
     if (i < n_lo) lo[i] = silu(v[i] * (1.f / HC));
     if (inj && i < HC) inj[i] = v[n_lo + i] * (1.f / HC);
 }
+__global__ void k_hc_lo_ss(const float* P, int rows, const float* ss, float* lo, float* v) {
+    pdl_sync();
+    __shared__ float sc[HC];
+    if (threadIdx.x < HC) {
+        float t = 0.f;
+        for (int p = 0; p < 8; ++p) t += ss[threadIdx.x * 8 + p];
+        sc[threadIdx.x] = 1.f / sqrtf(t / N_EMBD + RMS_EPS);
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < rows; i += blockDim.x) {
+        float x = 0.f;
+#pragma unroll
+        for (int s = 0; s < HC; ++s) x += sc[s] * P[s * rows + i];
+        v[i] = x;
+        if (i < HC_LR) lo[i] = silu(x * (1.f / HC));
+    }
+}
 __global__ void k_hc_mix_out(const float* xn, const float* gate, float* mixed) {
     pdl_sync();
     const int d = blockIdx.x * blockDim.x + threadIdx.x;
@@ -446,6 +463,9 @@ __global__ void k_scale_add(float* y, const float* x, float s, int n) {
 
 void hc_norm(const float* R, const float* w, float* xn, cudaStream_t st) { q4d_launch(k_hc_norm, HC, 256, 0, st, R, w, xn); }
 void hc_lo(const float* v, int n_lo, float* lo, float* inj, cudaStream_t st) { q4d_launch(k_hc_lo, 1, n_lo, 0, st, v, n_lo, lo, inj); }
+void hc_lo_ss(const float* P, int rows, const float* ss, float* lo, float* v, cudaStream_t st) {
+    q4d_launch(k_hc_lo_ss, 1, 288, 0, st, P, rows, ss, lo, v);
+}
 void hc_mix_out(const float* xn, const float* gate, float* mixed, cudaStream_t st) {
     q4d_launch(k_hc_mix_out, N_EMBD / 256, 256, 0, st, xn, gate, mixed);
 }

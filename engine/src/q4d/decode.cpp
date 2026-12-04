@@ -46,6 +46,7 @@ Decoder::Decoder(const ModelW& w, int max_tail) : w_(w), max_tail_(max_tail) {
     }
     d_ple_hist_ = dalloc((size_t) HC * N_EMBD * 9);
     d_ss_ = dalloc(2 * N_LAYER * 32 + 32);
+    d_P_ = dalloc(HC * 512);
     d_kraw_ = dalloc(IDX_DIM); d_qraw_ = dalloc(IDX_HEADS * IDX_DIM); d_qi_ = dalloc(IDX_HEADS * IDX_DIM);
     d_score_ = dalloc(IDX_MAX_POOLS);
     Q4D_CK(cudaMalloc(&d_cells_, (IDX_TOPK + KPOOL) * 4)); Q4D_CK(cudaMalloc(&d_ncells_, 4));
@@ -177,8 +178,14 @@ void Decoder::host_embed(int32_t token, std::vector<float>& x0, std::vector<floa
 
 void Decoder::hc_mix(const HcW& hw, bool head, int slot, int il) {
     GemvArgs a; a.w = head ? hw.down : hw.down_inject; a.x = d_xn_; a.x3 = ss(slot); a.xmode = XM_HCNORM;
-    a.y = d_v_; gemv(a, st_);
-    hc_lo(d_v_, HC_LR, d_lo_, nullptr, st_);
+    a.y = d_v_;
+    if (gemv_emulate_q8()) {   // 调试仿真路径：整行 GEMV
+        gemv(a, st_);
+        hc_lo(d_v_, HC_LR, d_lo_, nullptr, st_);
+    } else {
+        gemv_hc_split(a, d_P_, st_);
+        hc_lo_ss(d_P_, a.w.out, ss(slot), d_lo_, d_v_, st_);
+    }
     GemvArgs b; b.w = hw.up; b.x = d_lo_; b.y = d_gate_; gemv(b, st_);
     hc_mix_out_ss(d_xn_, ss(slot), d_gate_, d_mixed_, st_);
     if (!head) emit("hc_mixed-" + std::to_string(il), d_mixed_, N_EMBD);
