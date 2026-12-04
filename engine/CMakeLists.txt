@@ -26,12 +26,9 @@ set_target_properties(q4d_diff PROPERTIES BUILD_RPATH ${LLAMA_DIR}/build/bin)
 add_executable(q4d_bench tools/q4d_bench.cpp)
 target_link_libraries(q4d_bench PRIVATE q4d)
 set_target_properties(q4d_bench PROPERTIES BUILD_RPATH ${LLAMA_DIR}/build/bin)
-<<<<<<< HEAD
 add_executable(gemv8_bench tools/gemv8_bench.cpp)
 target_link_libraries(gemv8_bench PRIVATE q4d)
 set_target_properties(gemv8_bench PROPERTIES BUILD_RPATH ${LLAMA_DIR}/build/bin)
-=======
 add_executable(gemv2_bench microbench/gemv2_bench.cu)
 target_link_libraries(gemv2_bench PRIVATE q4d)
 set_target_properties(gemv2_bench PROPERTIES BUILD_RPATH ${LLAMA_DIR}/build/bin)
->>>>>>> attempt/gemv2-sol
