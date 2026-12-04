@@ -350,7 +350,8 @@ __global__ void k_qsa_prep(const float* qg, const float* kk, const float* vv, co
 constexpr int QSA_MAXC = IDX_TOPK + KPOOL;   // 选中的 cell 最多 2048 + 3
 __global__ void __launch_bounds__(256) k_qsa_attn(const float* qn, const uint16_t* kb, const uint16_t* vb, int n_base,
                                                   const uint16_t* kt, const uint16_t* vt, const int32_t* cells,
-                                                  const int32_t* n_cells, const float* gate, float* o, float* opre) {
+                                                  const int32_t* n_cells, const float* gate, float* o, float* opre,
+                                                  Q8_1Block* qo) {
     pdl_sync();
     __shared__ float q[HEAD_DIM];
     __shared__ float p[QSA_MAXC];
