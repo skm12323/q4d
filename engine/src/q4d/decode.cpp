@@ -1,5 +1,5 @@
 #include "decode.hpp"
-#include "gemv.cuh"
+#include "gemv.hpp"
 #include "kernels.cuh"
 
 #include <cstring>

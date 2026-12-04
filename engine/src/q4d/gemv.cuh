@@ -1,7 +1,7 @@
 #pragma once
 // M1 朴素 GEMV：一个 warp 算一行，块内 32 个 lane 各解 8 个（K-quant）或 1 个（Q8_0）元素，激活是 FP32。
 // 反量化与 ggml 的 dequantize_row_* 逐元素一致（同样的公式和运算顺序；累加顺序不同）。
-#include "common.hpp"
+#include "gemv.hpp"
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
 
@@ -91,15 +91,5 @@ __device__ __forceinline__ float row_dot(const uint8_t* row, WType t, int n, con
     }
     return warp_sum(s);
 }
-
-// y[r0 + r] (*= / +=) 规则：mode 0 写入，1 累加
-// mat: 专家下标；mat_ids != nullptr 时从设备数组 mat_ids[mat_slot] 读
-struct GemvArgs {
-    WView w; const float* x; float* y; int r0 = 0; int nrows = -1; int mode = 0;
-    const int32_t* mat_ids = nullptr; int mat_slot = 0; int mat = 0;
-    const float* y_scale = nullptr; int y_scale_idx = 0;   // 输出乘以 y_scale[idx]（专家路由权重）
-};
-
-void gemv(const GemvArgs& a, cudaStream_t st);
 
 }  // namespace q4d
