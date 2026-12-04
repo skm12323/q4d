@@ -70,7 +70,7 @@ int main(int argc, char** argv) {
     { int32_t o[4]; int32_t tt[4] = {first, first, first, first}; for (int T = 1; T <= D + 1; ++T) dec.verify(tt, T, o); }
     dec.attach(ctx, N, hist);
     std::vector<int> spec; int P = N; x = first; int cycles = 0; long acc_total = 0;
-    double t_draft = 0, t_verify = 0, t_catch = 0;
+    double t_draft = 0, t_verify = 0, t_catch = 0, t_commit = 0;
     t0 = std::chrono::steady_clock::now();
     while ((int) spec.size() < n_gen) {
         auto ta = std::chrono::steady_clock::now();
@@ -84,6 +84,7 @@ int main(int argc, char** argv) {
         std::vector<int32_t> tt(D + 1); tt[0] = x; for (int k = 0; k < D; ++k) tt[k + 1] = d[k];
         int32_t out[q4d::Decoder::VMAX];
         dec.verify(tt.data(), D + 1, out);
+        auto tv = std::chrono::steady_clock::now();
         int a = 0; while (a < D && d[a] == out[a]) ++a;
         dec.commit(a);
         auto tc = std::chrono::steady_clock::now();
@@ -98,7 +99,8 @@ int main(int argc, char** argv) {
         x = out[a]; P += a + 1; ++cycles; acc_total += a;
         auto td = std::chrono::steady_clock::now();
         t_draft += std::chrono::duration<double>(tb - ta).count();
-        t_verify += std::chrono::duration<double>(tc - tb).count();
+        t_verify += std::chrono::duration<double>(tv - tb).count();
+        t_commit += std::chrono::duration<double>(tc - tv).count();
         t_catch += std::chrono::duration<double>(td - tc).count();
         if (llama_vocab_is_eog(vocab, x)) { spec.push_back(x); break; }
     }
@@ -112,8 +114,9 @@ int main(int argc, char** argv) {
     std::printf("spec     : %zu tokens in %.3f s -> %.1f tok/s | cycles %d, accepted/cycle %.2f, tokens/cycle %.2f\n",
                 spec.size(), t_spec, spec.size() / t_spec, cycles, cycles ? (double) acc_total / cycles : 0.0,
                 cycles ? (double) spec.size() / cycles : 0.0);
-    std::printf("per cycle: draft %.3f ms, verify+commit %.3f ms, mtp catch-up %.3f ms\n",
-                cycles ? t_draft * 1e3 / cycles : 0.0, cycles ? t_verify * 1e3 / cycles : 0.0, cycles ? t_catch * 1e3 / cycles : 0.0);
+    std::printf("per cycle: draft %.3f ms, verify %.3f ms, commit %.3f ms, mtp catch-up %.3f ms\n",
+                cycles ? t_draft * 1e3 / cycles : 0.0, cycles ? t_verify * 1e3 / cycles : 0.0,
+                cycles ? t_commit * 1e3 / cycles : 0.0, cycles ? t_catch * 1e3 / cycles : 0.0);
     std::printf("identical prefix: %zu / %zu %s\n", same, n, same == n ? "(SPEC == GREEDY)" : "(MISMATCH)");
     return 0;
 }
