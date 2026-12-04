@@ -11,7 +11,7 @@ for side in A B; do
   python3 - "$CFG" "$exe" "$cfg" <<'EOF'
 import json,sys; c=json.load(open(sys.argv[1])); c["exe"]=sys.argv[2]; c.pop("log",None); json.dump(c,open(sys.argv[3],"w"))
 EOF
-  (cd "$TREE" && exec "$PY" -m serve.server --engine strata --config "$cfg" --port 18080 --no-api-key > "$HOME/logs/ab_$TAG_$side.log" 2>&1) &
+  (cd "$TREE" && exec "$PY" -m serve.server --engine strata --config "$cfg" --port 18080 --no-api-key > "$HOME/logs/ab_${TAG}_${side}.log" 2>&1) &
   pid=$!
   for _ in $(seq 180); do curl -sf localhost:18080/health 2>/dev/null | grep -q '"ready": *true\|"status": *"ok"' && break; sleep 2; done
   sleep 3
@@ -20,4 +20,4 @@ EOF
     | python3 -c "import json,sys;print(json.load(sys.stdin)['choices'][0]['message']['content'])" > "/tmp/ab_out_$side.txt"
   kill $pid; wait $pid 2>/dev/null; sleep 5
 done
-cmp -s /tmp/ab_out_A.txt /tmp/ab_out_B.txt && echo "OUTPUT IDENTICAL" || { echo "OUTPUT DIFFERS"; diff /tmp/ab_out_A.txt /tmp/ab_out_B.txt | head; }
+[ -s /tmp/ab_out_A.txt ] && cmp -s /tmp/ab_out_A.txt /tmp/ab_out_B.txt && echo "OUTPUT IDENTICAL" || { echo "OUTPUT DIFFERS"; diff /tmp/ab_out_A.txt /tmp/ab_out_B.txt | head; }
