@@ -61,9 +61,6 @@ private:
     float* S_slot_[N_LAYER][VMAX] = {};
     float* cs_slot_[N_LAYER][VMAX] = {};
     float* ple_slot_[VMAX] = {};
-    // 批量表：稠密投影/输出投影/LM head 按 T 列；专家按行
-    Batch2 bv_attn_[N_LAYER], bv_gu_[N_LAYER][VMAX], bv_down_[N_LAYER][VMAX];
-    Gemv2Args jv_out_[N_LAYER], jv_head_;
     struct Batch { std::vector<GemvArgs> h; GemvArgs* d = nullptr; int max_rows = 0; int smem = 0; };
     void make_batch(Batch& b, std::vector<GemvArgs> jobs);
     void run(const Batch& b);
@@ -75,6 +72,9 @@ private:
     void run2(const Batch2& b);
     Batch2 b2_attn_[N_LAYER], b2_gu_[N_LAYER], b2_down_[N_LAYER];
     Gemv2Args j2_out_[N_LAYER], j2_head_;
+    // M3 verify 批量表：稠密投影/输出投影/LM head 按 T 列；专家按行
+    Batch2 bv_attn_[N_LAYER], bv_gu_[N_LAYER][VMAX], bv_down_[N_LAYER][VMAX];
+    Gemv2Args jv_out_[N_LAYER], jv_head_;
     Q8_1Block *qx_mixed_ = nullptr, *qx_on_ = nullptr, *qx_o_ = nullptr, *qx_he_ = nullptr;
     void hc_mix(const HcW& hw, bool head, int slot, int il);
     float* ss(int slot) { return d_ss_ + slot * 32; }
