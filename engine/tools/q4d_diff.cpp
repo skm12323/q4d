@@ -17,6 +17,7 @@
 #include <set>
 #include <string>
 #include <vector>
+#include <algorithm>
 
 struct Capture {
     bool active = false;
@@ -43,6 +44,8 @@ static bool cb_eval(ggml_tensor* t, bool ask, void* ud) {
     } else if (t->type == GGML_TYPE_F16 && ggml_is_contiguous(t)) {
         std::vector<ggml_fp16_t> h(n); ggml_backend_tensor_get(t, h.data(), 0, n * 2);
         for (int64_t i = 0; i < n; ++i) v[i] = ggml_fp16_to_fp32(h[i]);
+    } else if (t->type == GGML_TYPE_I32 && ggml_is_contiguous(t)) {
+        ggml_backend_tensor_get(t, v.data(), 0, n * 4);   // 原样保存比特，读时按 int32 解释
     } else {
         std::fprintf(stderr, "  (skip %s: type %s contiguous=%d)\n", t->name, ggml_type_name(t->type), (int) ggml_is_contiguous(t));
         return true;
@@ -110,6 +113,52 @@ int main(int argc, char** argv) {
         (void) p;
     };
 
+    const bool tf = std::getenv("Q4D_TF") != nullptr;
+    if (tf) {
+        std::printf("== teacher-forced per-layer mode (llama first, engine injected with reference inputs)
+");
+        // 第一遍：引擎只为收集名字（不计入对比），随后重新 attach
+        dec.step(next);
+        dec.attach(ctx, nt, hist);
+        for (int il = 0; il < q4d::N_LAYER; ++il) cap.want.insert("ffn_moe_topk-" + std::to_string(il));
+        cap.reset(); cap.active = true;
+        llama_batch b0 = llama_batch_get_one(&next, 1);
+        if (llama_decode(ctx, b0) != 0) return 1;
+        llama_synchronize(ctx); cap.active = false;
+        mine.clear(); mcount.clear();
+        std::map<std::string, int> icount;
+        dec.on_inject = [&](const std::string& name, float* d, int n) {
+            const int c = ++icount[name];
+            const std::string k = c == 1 ? name : name + "#" + std::to_string(c);
+            auto it = cap.got.find(k);
+            if (it == cap.got.end() || (int) it->second.size() != n) return false;
+            Q4D_CK(cudaMemcpy(d, it->second.data(), (size_t) n * 4, cudaMemcpyHostToDevice));
+            return true;
+        };
+        dec.step(next);
+        std::printf("%-4s %-12s %-12s %-12s %-12s %-12s  %s
+", "L", "hc_mixed", "attn/lin_out", "hc_mixed#2", "ffn_out", "l_last", "router ids (ours | ref)");
+        auto rel = [&](const std::string& k) -> double {
+            auto a = mine.find(k); auto b = cap.got.find(k);
+            if (a == mine.end() || b == cap.got.end()) return -1;
+            return compare(a->second, b->second).rel;
+        };
+        for (int il = 0; il < q4d::N_LAYER; ++il) {
+            const std::string s = "-" + std::to_string(il);
+            const double ao = q4d::is_qsa(il) ? rel("attn_output" + s) : rel("linear_attn_out" + s);
+            std::string ids;
+            auto a = mine.find("ffn_moe_topk" + s); auto b = cap.got.find("ffn_moe_topk" + s);
+            if (a != mine.end()) { std::vector<int> x(a->second.begin(), a->second.end()); std::sort(x.begin(), x.end()); for (int v : x) ids += std::to_string(v) + " "; }
+            ids += "| ";
+            if (b != cap.got.end()) { std::vector<int> x; const int32_t* p = (const int32_t*) b->second.data(); for (size_t i = 0; i < b->second.size(); ++i) x.push_back(p[i]); std::sort(x.begin(), x.end()); for (int v : x) ids += std::to_string(v) + " "; }
+            std::printf("%-4d %-12.2e %-12.2e %-12.2e %-12.2e %-12.2e  %s
+", il, rel("hc_mixed" + s), ao, rel("hc_mixed" + s + "#2"),
+                        rel("ffn_out" + s), rel("l_last" + s), ids.c_str());
+        }
+        std::printf("result_norm %.2e  result_output %.2e
+", rel("result_norm"), rel("result_output"));
+        return 0;
+    }
     int agree = 0;
     std::vector<float> lg(q4d::N_VOCAB);
     for (int step = 0; step < n_steps; ++step) {

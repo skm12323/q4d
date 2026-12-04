@@ -119,6 +119,7 @@ void Decoder::hc_mix(const HcW& hw, bool head, const char* tag, int il) {
 void Decoder::layer(int il) {
     const LayerW& L = w_.L[il];
     const std::string sfx = "-" + std::to_string(il);
+    if (on_inject && il > 0) { Q4D_CK(cudaStreamSynchronize(st_)); on_inject("l_last-" + std::to_string(il - 1), d_R_, HC * N_EMBD); }
     if (il == 1) {
         GemvArgs a; a.w = L.ple_key; a.x = d_pemb_; a.y = d_pkey_; gemv(a, st_);
         GemvArgs b; b.w = L.ple_value; b.x = d_pemb_; b.y = d_pval_; gemv(b, st_);
@@ -153,10 +154,19 @@ void Decoder::layer(int il) {
     }
     hc_combine(d_R_, d_y_, d_inj_, st_);
     emit("hc_combine" + sfx, d_R_, HC * N_EMBD);
+    if (on_inject) { Q4D_CK(cudaStreamSynchronize(st_)); on_inject("hc_combine" + sfx, d_R_, HC * N_EMBD); }
     hc_mix(L.hc_ffn, false, "ffn", il);
     // MoE
     { GemvArgs a; a.w = L.gate_inp; a.x = d_mixed_; a.y = d_rl_; gemv(a, st_); }
     router_top8(d_rl_, d_ids_, d_rw_, st_);
+    if (on_tensor) {
+        Q4D_CK(cudaStreamSynchronize(st_));
+        int32_t ids[TOPK]; Q4D_CK(cudaMemcpy(ids, d_ids_, sizeof ids, cudaMemcpyDeviceToHost));
+        float f[TOPK]; for (int k = 0; k < TOPK; ++k) f[k] = (float) ids[k];
+        float* tmp; Q4D_CK(cudaMalloc(&tmp, sizeof f)); Q4D_CK(cudaMemcpy(tmp, f, sizeof f, cudaMemcpyHostToDevice));
+        emit("ffn_moe_topk" + sfx, tmp, TOPK); cudaFree(tmp);
+        emit("ffn_moe_logits" + sfx, d_rl_, N_EXPERT);
+    }
     for (int k = 0; k < TOPK; ++k) {
         GemvArgs g; g.w = L.gate_exps; g.x = d_mixed_; g.y = d_ge_ + k * FF_EXP; g.mat_ids = d_ids_; g.mat_slot = k; gemv(g, st_);
         GemvArgs u; u.w = L.up_exps; u.x = d_mixed_; u.y = d_ue_ + k * FF_EXP; u.mat_ids = d_ids_; u.mat_slot = k; gemv(u, st_);

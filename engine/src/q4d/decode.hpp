@@ -25,6 +25,8 @@ public:
 
     // 调试：每个阶段结束后回调（名字与 llama.cpp 的 cb 名一致，带 "-il" 后缀）
     std::function<void(const std::string& name, const float* dev, int n)> on_tensor;
+    // 调试：在指定位置用外部数据覆盖设备张量（逐层 teacher forcing）。返回 true 表示已覆盖
+    std::function<bool(const std::string& name, float* dev, int n)> on_inject;
 
     int pos() const { return n_base_ + n_tail_; }
 
