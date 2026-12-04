@@ -90,7 +90,7 @@ int main(int argc, char** argv) {
 
     Capture cap;
     llama_context_params cp = llama_context_default_params();
-    cp.n_ctx = 16384; cp.n_batch = 512; cp.n_ubatch = 512;
+    cp.n_ctx = 16384; cp.n_batch = 16384; cp.n_ubatch = 512;
     cp.cb_eval = cb_eval; cp.cb_eval_user_data = &cap;
     llama_context* ctx = llama_init_from_model(model, cp);
     const llama_vocab* vocab = llama_model_get_vocab(model);
