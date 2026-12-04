@@ -90,8 +90,19 @@ __device__ __forceinline__ float row_dot(const uint8_t* row, WType t, int n, con
             s += h2f(*(const uint16_t*) blk) * (float) ((const int8_t*) (blk + 2))[lane] * x[b * 32 + lane];
         }
         break;
-    case WType::F32: for (int i = lane + 32 * part; i < n; i += 32 * nparts) s += ((const float*) row)[i] * x[i]; break;
-    case WType::BF16: for (int i = lane + 32 * part; i < n; i += 32 * nparts) s += bf2f(((const uint16_t*) row)[i]) * x[i]; break;
+    case WType::F32:
+        for (int i = 4 * (lane + 32 * part); i < n; i += 128 * nparts) {
+            const float4 a = *(const float4*) ((const float*) row + i), b = *(const float4*) (x + i);
+            s += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+        }
+        break;
+    case WType::BF16:
+        for (int i = 4 * (lane + 32 * part); i < n; i += 128 * nparts) {
+            const uint2 a = *(const uint2*) ((const uint16_t*) row + i);
+            const float4 b = *(const float4*) (x + i);
+            s += bf2f(a.x & 0xFFFF) * b.x + bf2f(a.x >> 16) * b.y + bf2f(a.y & 0xFFFF) * b.z + bf2f(a.y >> 16) * b.w;
+        }
+        break;
     case WType::F16: for (int i = lane + 32 * part; i < n; i += 32 * nparts) s += h2f(((const uint16_t*) row)[i]) * x[i]; break;
     default: break;
     }
