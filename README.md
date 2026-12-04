@@ -10,12 +10,14 @@
 
 ## 基线（2026-12-04，单路 decode tok/s，RTX 5090）
 
+本机实测（code / prose，详见 [bench/BASELINES.md](bench/BASELINES.md)）：
+
 | 框架 | 量化 | 不开 MTP | 开 MTP |
 |---|---|---|---|
-| llama.cpp 主线 | UD-Q4_K_XL | 175 | 224 |
-| Strata #7774 | UD-Q4_K_XL | 233 | ~294 |
+| llama-server | UD-Q4_K_XL | 172.6 / 171.7 | 196.9 / 151.3 |
+| Strata zb-stack | UD-Q4_K_XL | 252.9 / 238.5（含 lookup） | 346.6 / 270.2 |
 
-目标：不开 MTP 400+，开 MTP 600+。理论带宽上限约 1000（不开 MTP）。
+目标：不开 MTP 400+，开 MTP 600+。带宽下限：每 token 读 3.11 GB 权重（GGUF 张量表实算）→ 100% 峰值约 575 tok/s（不开 MTP）。
 
 ## 目录
 

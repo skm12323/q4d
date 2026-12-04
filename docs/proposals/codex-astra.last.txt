@@ -1,0 +1,3 @@
+已按 BRIEF.md 的九项要求完成[中文技术方案](C:/Users/lenovo/Qwen/docs/proposals/codex-astra.md)，仅写入指定文件。
+
+方案建议首日先替换路由 top-k，用端到端 A/B 验证收益，再逐步推进分段融合和整步 megakernel。短提示下，非投机预算为 **2.30 ms/token，约 436 tok/s**。MTP 的判断取决于每轮实际提交量：若代码每轮提交 3.07 个 token，4.95 ms 可达约 **620 tok/s**；若正文仅提交 2.4 个，同样轮时约为 **485 tok/s**。这些数字是依据现有剖析推导的工程预测，尚未在自研实现上实测。
