@@ -50,6 +50,17 @@ int main(int argc, char** argv) {
     Q4D_CK(cudaMemcpy(dids, ids, sizeof ids, cudaMemcpyHostToDevice));
     G8Job* djobs; Q4D_CK(cudaMalloc(&djobs, 16 * sizeof(G8Job)));
     cudaEvent_t e0, e1; cudaEventCreate(&e0); cudaEventCreate(&e1);
+    // L2 冲刷：每次计时前写 192 MB
+    void* flush; const size_t FL = 192ull << 20; Q4D_CK(cudaMalloc(&flush, FL));
+    auto timed = [&](auto fn, int reps) {
+        double tot = 0;
+        for (int r = 0; r < reps; ++r) {
+            Q4D_CK(cudaMemsetAsync(flush, r & 0xFF, FL, st));
+            cudaEventRecord(e0, st); fn(); cudaEventRecord(e1, st); cudaEventSynchronize(e1);
+            float ms; cudaEventElapsedTime(&ms, e0, e1); tot += ms;
+        }
+        return tot * 1e3 / reps;   // us
+    };
     std::printf("%-30s %4s %10s %10s %9s %9s %s\n", "case", "T", "us", "GB/s", "rel_err", "max_rel", "batch-invariant");
     for (auto& c : cases) {
         const int in = c.w.in, out = c.w.out;
@@ -78,12 +89,7 @@ int main(int argc, char** argv) {
             const int mb = g8_blocks(jobs[0]);
             gemv8_batch(djobs, (int) jobs.size(), mb, T, st);
             Q4D_CK(cudaStreamSynchronize(st));
-            const int reps = c.name.find("lm head") != std::string::npos ? 20 : 200;
-            cudaEventRecord(e0, st);
-            for (int r = 0; r < reps; ++r) gemv8_batch(djobs, (int) jobs.size(), mb, T, st);
-            cudaEventRecord(e1, st); cudaEventSynchronize(e1);
-            float ms; cudaEventElapsedTime(&ms, e0, e1);
-            const double us = ms * 1e3 / reps;
+            const double us = timed([&] { gemv8_batch(djobs, (int) jobs.size(), mb, T, st); }, 30);
             const double bytes = (double) c.n_mat * out * c.w.row_bytes;
             std::vector<float> y((size_t) c.n_mat * out);
             Q4D_CK(cudaMemcpy(y.data(), dy8, y.size() * 4, cudaMemcpyDeviceToHost));   // 列 0
@@ -99,17 +105,13 @@ int main(int argc, char** argv) {
                         T == 1 ? "-" : (inv ? "yes" : "NO"));
         }
         // 旧 FP32 GEMV 的 T=1 时间（对照）
-        cudaEventRecord(e0, st);
-        const int reps = c.name.find("lm head") != std::string::npos ? 20 : 200;
-        for (int r = 0; r < reps; ++r)
+        const double uo = timed([&] {
             for (int k = 0; k < c.n_mat; ++k) {
                 GemvArgs a; a.w = c.w; a.x = dx; a.y = dy_ref + (size_t) k * out; if (c.experts) { a.mat_ids = dids; a.mat_slot = k; }
                 gemv(a, st);
-            }
-        cudaEventRecord(e1, st); cudaEventSynchronize(e1);
-        float ms; cudaEventElapsedTime(&ms, e0, e1);
-        std::printf("%-30s %4s %10.2f %10.1f   (old fp32 gemv, %s)\n", "", "old", ms * 1e3 / reps,
-                    (double) c.n_mat * out * c.w.row_bytes / (ms * 1e3 / reps) / 1e3, c.n_mat > 1 ? "one launch per matrix" : "1 launch");
+            } }, 30);
+        std::printf("%-30s %4s %10.2f %10.1f   (old fp32 gemv, %s)\n", "", "old", uo,
+                    (double) c.n_mat * out * c.w.row_bytes / uo / 1e3, c.n_mat > 1 ? "one launch per matrix" : "1 launch");
     }
     return 0;
 }

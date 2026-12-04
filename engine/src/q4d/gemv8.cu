@@ -94,15 +94,15 @@ __device__ __forceinline__ void row_dot8(const uint8_t* row, WType ty, int n, co
             const uint8_t* ql = b + hn * 64; const uint8_t* qh = b + 128 + hn * 32;
             const int8_t* sc = (const int8_t*) (b + 192) + hn * 8;
             const float d = h2f8((uint16_t) (b[208] | (b[209] << 8)));
-            const uint32_t qhw = ld_u32_1(qh + p);
+            const uint32_t qhw = ld_u32_2(qh + p);   // 块起点总是 2 字节对齐
             uint32_t w0, w1; int g0, g1;
             if (kp == 0) {
-                w0 = (ld_u32_1(ql + p) & 0x0F0F0F0F) | ((qhw & 0x03030303u) << 4);
-                w1 = (ld_u32_1(ql + 32 + p) & 0x0F0F0F0F) | (((qhw >> 2) & 0x03030303u) << 4);
+                w0 = (ld_u32_2(ql + p) & 0x0F0F0F0F) | ((qhw & 0x03030303u) << 4);
+                w1 = (ld_u32_2(ql + 32 + p) & 0x0F0F0F0F) | (((qhw >> 2) & 0x03030303u) << 4);
                 g0 = 0; g1 = 1;
             } else {
-                w0 = ((ld_u32_1(ql + p) >> 4) & 0x0F0F0F0F) | (((qhw >> 4) & 0x03030303u) << 4);
-                w1 = ((ld_u32_1(ql + 32 + p) >> 4) & 0x0F0F0F0F) | (((qhw >> 6) & 0x03030303u) << 4);
+                w0 = ((ld_u32_2(ql + p) >> 4) & 0x0F0F0F0F) | (((qhw >> 4) & 0x03030303u) << 4);
+                w1 = ((ld_u32_2(ql + 32 + p) >> 4) & 0x0F0F0F0F) | (((qhw >> 6) & 0x03030303u) << 4);
                 g0 = 2; g1 = 3;
             }
             const int is = p / 16;
