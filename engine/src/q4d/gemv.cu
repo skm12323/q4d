@@ -294,7 +294,7 @@ __global__ void __launch_bounds__(32 * GEMV_WARPS) k_gemv2(const __grid_constant
     const Gemv2Args& j = jobs ? jobs[job] : single;
     if (jobs) block -= j.block0;
     const GemvArgs& a = j.a;
-    if (a.mat_ids && a.mat_ids[a.mat_slot] < 0) return;   // 未用的专家槽（M3 并集表），整块退出
+    if (j.skip_neg && a.mat_ids[a.mat_slot] < 0) return;   // 未用的专家槽（M3 并集表），整块退出
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     const int wpr = gemv2_wpr(a.w.type, a.w.in), rpb = GEMV_WARPS / wpr;
     const int r = block * rpb + warp / wpr, part = warp % wpr;

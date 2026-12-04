@@ -59,6 +59,7 @@ struct Gemv2Args {
     // 以 float 为单位，0 表示各列共享。HC 的 x3 每列是 HC * 8 个平方和分片。
     size_t x3_stride = 0, y_scale_stride = 0;
     int block0 = 0;  // 批量时，本 job 前所有 job 的 gemv2_blocks 之和
+    int skip_neg = 0;  // 1: mat_ids[mat_slot] < 0 时整个 job 跳过（M3 MoE 并集表）
 };
 
 // K-quant 的 in 是 256 的倍数。XM_HCNORM 用于 Q8_0，in = HC * N_EMBD。

@@ -69,9 +69,9 @@ void Decoder::alloc_verify() {
                 const Q8_1Block* qh = u_qhe_ + (size_t) u * V * FQ;
                 Gemv2Args d;
                 if (u < UMAX) {
-                    g.a.mat_ids = up.a.mat_ids = u_ids_; g.a.mat_slot = up.a.mat_slot = u;
+                    g.a.mat_ids = up.a.mat_ids = u_ids_; g.a.mat_slot = up.a.mat_slot = u; g.skip_neg = up.skip_neg = 1;
                     d = J2(L.down_exps, nullptr, qh, u_yd_ + (size_t) u * V * N_EMBD, N_EMBD);
-                    d.a.mat_ids = u_ids_; d.a.mat_slot = u; d.a.y_scale = u_w_ + u * V; d.a.y_scale_idx = 0; d.y_scale_stride = 1;
+                    d.skip_neg = 1; d.a.mat_ids = u_ids_; d.a.mat_slot = u; d.a.y_scale = u_w_ + u * V; d.a.y_scale_idx = 0; d.y_scale_stride = 1;
                 } else {
                     d = J2(L.down_sh, nullptr, qh, v_ye_ + TOPK * N_EMBD, SYE);
                 }
