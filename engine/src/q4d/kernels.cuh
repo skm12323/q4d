@@ -33,21 +33,21 @@ void hc_up_mix(const WView& up, const float* P, int rows, const float* ss, const
 void hc_mix_out_ss(const float* xw, const float* ss, const float* gate, float* mixed, cudaStream_t st);
 // GDN 前处理合一：gates + conv + silu + q/k 的 l2 norm
 void gdn_pre(const float* qkv, float* cs, const float* convw, float* c, const float* ba, const float* dt, const float* a,
-             float* beta, float* g, cudaStream_t st);
+             float* beta, float* g, cudaStream_t st, float* cs_out = nullptr);   // cs_out 为空时原地更新
 
 // ---- GDN
 // conv: qkv[8192] + 状态 cs[8192][3] -> c[8192]（silu），并更新 cs；随后对 q/k 头做 l2 norm
 void gdn_conv(const float* qkv, float* cs, const float* w, float* c, cudaStream_t st);
 void gdn_gates(const float* ba, const float* dt, const float* a, float* beta, float* g, cudaStream_t st);
 // 递归：S[32][128][128]（转置存放），q/k=c[0:2048]/c[2048:4096]，v=c[4096:8192] -> o[32][128]
-void gdn_recur(float* S, const float* c, const float* beta, const float* g, float* o, cudaStream_t st);
+void gdn_recur(float* S, const float* c, const float* beta, const float* g, float* o, cudaStream_t st, float* S_out = nullptr);
 void gdn_out_norm(const float* o, const float* z, const float* w, float* on, cudaStream_t st, Q8_1Block* q = nullptr); // rmsnorm*w*sigmoid(z)
 
 // ---- QSA（≤ 2051 个可见 cell 时等价于全注意力；M1 只做这一段）
 // qg[8192]、k[512]、v[512] -> qn[16][256]（norm+rope）、gate[4096]；k/v norm+rope 后写 f16 到 tail 槽
 // pos_n[0] = 位置，pos_n[1] = 写入前的 tail 长度（K/V 写到 tail + pos_n[1]*512）
 void qsa_prep(const float* qg, const float* k, const float* v, const float* qnw, const float* knw, const int32_t* pos_n,
-              float* qn, float* gate, uint16_t* k_tail, uint16_t* v_tail, cudaStream_t st, float* k_f32 = nullptr);
+              float* qn, float* gate, uint16_t* k_tail, uint16_t* v_tail, cudaStream_t st, float* k_f32 = nullptr, int r = 0);
 // 注意力：cell [0, n_base) 来自 base K/V（f16 [n][512]），[n_base, n_base+n_tail) 来自 tail
 // 注意 cells[0..*n_cells) 这些 cell（< n_base 的在 base K/V，其余在 tail）
 void qsa_attn(const float* qn, const uint16_t* kb, const uint16_t* vb, int n_base, const uint16_t* kt,
@@ -63,7 +63,7 @@ void moe_combine(const float* ye, const float* ysh, const float* sh_gate, float*
 // ---- PLE（第 1 层）
 void ple_apply(float* R, const float* key, const float* value, const float* nk, const float* nq, const float* nc,
                const uint16_t* convw, float* hist, cudaStream_t st, float* ss = nullptr, const float* w_next = nullptr,
-               float* xw = nullptr);
+               float* xw = nullptr, float* hist_out = nullptr);
 
 // ---- 杂项
 void argmax(const float* x, int n, int32_t* out, float* tmp_val, int32_t* tmp_idx, cudaStream_t st);

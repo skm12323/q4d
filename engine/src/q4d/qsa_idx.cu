@@ -50,12 +50,12 @@ __device__ __forceinline__ const uint16_t* idx_row(const uint16_t* base, int n_b
 
 // 1 个块，128 线程
 __global__ void k_idx_prep(const float* kraw, const float* qraw, const float* qnw, const float* knw, const int32_t* pos_n,
-                           const uint16_t* ibase, int n_base, uint16_t* itail, float* qi) {
+                           const uint16_t* ibase, int n_base, uint16_t* itail, float* qi, int rr) {
     pdl_sync();
     __shared__ float x[IDX_DIM];
     __shared__ float sh[32];
     const int t = threadIdx.x;
-    const int p = pos_n[0], nt = pos_n[1];
+    const int p = pos_n[0] + rr, nt = pos_n[1] + rr;
     uint16_t* row = itail + (size_t) nt * 256;
     row[t] = f2h_(kraw[t]);
     row[IDX_DIM + t] = 0;
@@ -87,11 +87,11 @@ __global__ void k_idx_prep(const float* kraw, const float* qraw, const float* qn
 
 // 每个 warp 算一个块的分数；grid 覆盖最大可能的块数，越界的直接返回
 __global__ void k_idx_score(const float* qi, const int32_t* pos_n, const uint16_t* ibase, int n_base, const uint16_t* itail,
-                            float* score) {
+                            float* score, int rr) {
     pdl_sync();
     const int lane = threadIdx.x & 31;
     const int j = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
-    const int nv = (pos_n[0] + 1) / KPOOL;
+    const int nv = (pos_n[0] + rr + 1) / KPOOL;
     if (j >= nv) return;
     const uint16_t* r = idx_row(ibase, n_base, itail, KPOOL * j + KPOOL - 1) + IDX_DIM;
     float pk[4];
@@ -111,12 +111,12 @@ __global__ void k_idx_score(const float* qi, const int32_t* pos_n, const uint16_
 
 // 1 个块（1024 线程）：选块并生成 cell 列表。nv <= 512 时全选；否则双调排序取前 512。
 constexpr int SORT_MAX = 4096;
-__global__ void __launch_bounds__(1024) k_idx_select(const float* score, const int32_t* pos_n, int32_t* cells, int32_t* n_cells) {
+__global__ void __launch_bounds__(1024) k_idx_select(const float* score, const int32_t* pos_n, int32_t* cells, int32_t* n_cells, int rr) {
     pdl_sync();
     __shared__ float sv[SORT_MAX];
     __shared__ int si[SORT_MAX];
     const int t = threadIdx.x;
-    const int p = pos_n[0];
+    const int p = pos_n[0] + rr;
     const int nv = (p + 1) / KPOOL;
     const int ntail = (p + 1) % KPOOL;
     const int ntop = nv < IDX_TOPK / KPOOL ? nv : IDX_TOPK / KPOOL;
@@ -150,15 +150,15 @@ __global__ void __launch_bounds__(1024) k_idx_select(const float* score, const i
 }  // namespace
 
 void idx_prep(const float* kraw, const float* qraw, const float* qnw, const float* knw, const int32_t* pos_n,
-              const uint16_t* ibase, int n_base, uint16_t* itail, float* qi, cudaStream_t st) {
-    q4d_launch(k_idx_prep, 1, IDX_DIM, 0, st, kraw, qraw, qnw, knw, pos_n, ibase, n_base, itail, qi);
+              const uint16_t* ibase, int n_base, uint16_t* itail, float* qi, cudaStream_t st, int r) {
+    q4d_launch(k_idx_prep, 1, IDX_DIM, 0, st, kraw, qraw, qnw, knw, pos_n, ibase, n_base, itail, qi, r);
 }
 void idx_score(const float* qi, const int32_t* pos_n, const uint16_t* ibase, int n_base, const uint16_t* itail, int max_pools,
-               float* score, cudaStream_t st) {
-    q4d_launch(k_idx_score, (max_pools + 7) / 8, 256, 0, st, qi, pos_n, ibase, n_base, itail, score);
+               float* score, cudaStream_t st, int r) {
+    q4d_launch(k_idx_score, (max_pools + 7) / 8, 256, 0, st, qi, pos_n, ibase, n_base, itail, score, r);
 }
-void idx_select(const float* score, const int32_t* pos_n, int32_t* cells, int32_t* n_cells, cudaStream_t st) {
-    q4d_launch(k_idx_select, 1, 1024, 0, st, score, pos_n, cells, n_cells);
+void idx_select(const float* score, const int32_t* pos_n, int32_t* cells, int32_t* n_cells, cudaStream_t st, int r) {
+    q4d_launch(k_idx_select, 1, 1024, 0, st, score, pos_n, cells, n_cells, r);
 }
 
 }  // namespace q4d

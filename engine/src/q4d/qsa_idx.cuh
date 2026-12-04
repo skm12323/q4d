@@ -7,11 +7,12 @@ constexpr int IDX_MAX_POOLS = 4096;   // M1：双调排序上限（约 16K 上�
 
 // 写 raw 键到 itail[pos_n[1]]，算索引查询 qi[4][128]；块凑满时算池化键写入同一行后半
 void idx_prep(const float* kraw, const float* qraw, const float* qnw, const float* knw, const int32_t* pos_n,
-              const uint16_t* ibase, int n_base, uint16_t* itail, float* qi, cudaStream_t st);
+              const uint16_t* ibase, int n_base, uint16_t* itail, float* qi, cudaStream_t st, int r = 0);
 // 可见块打分 score[j]
 void idx_score(const float* qi, const int32_t* pos_n, const uint16_t* ibase, int n_base, const uint16_t* itail, int max_pools,
-               float* score, cudaStream_t st);
+               float* score, cudaStream_t st, int r = 0);
 // 选块，输出要注意的 cell 列表与个数（≤ 2048 + 3）
-void idx_select(const float* score, const int32_t* pos_n, int32_t* cells, int32_t* n_cells, cudaStream_t st);
+void idx_select(const float* score, const int32_t* pos_n, int32_t* cells, int32_t* n_cells, cudaStream_t st, int r = 0);
+// 以上 r：本批第 r 行（位置 pos_n[0]+r，tail 槽 pos_n[1]+r）
 
 }  // namespace q4d
