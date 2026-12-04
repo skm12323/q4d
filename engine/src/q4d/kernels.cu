@@ -1,0 +1,362 @@
+#include "kernels.cuh"
+#include <cuda_fp16.h>
+#include <cmath>
+
+namespace q4d {
+
+namespace {
+
+__device__ __forceinline__ float sigm(float x) { return 1.f / (1.f + expf(-x)); }
+__device__ __forceinline__ float silu(float x) { return x / (1.f + expf(-x)); }
+
+// 整块求和（blockDim 为 32 的倍数，≤ 1024）；结果广播给所有线程
+__device__ float block_sum(float v) {
+    __shared__ float sh[32];
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, nw = (blockDim.x + 31) >> 5;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    __syncthreads();
+    if (lane == 0) sh[w] = v;
+    __syncthreads();
+    float t = 0.f;
+    for (int i = 0; i < nw; ++i) t += sh[i];
+    return t;
+}
+__device__ float block_max(float v) {
+    __shared__ float sh[32];
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, nw = (blockDim.x + 31) >> 5;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    __syncthreads();
+    if (lane == 0) sh[w] = v;
+    __syncthreads();
+    float t = -INFINITY;
+    for (int i = 0; i < nw; ++i) t = fmaxf(t, sh[i]);
+    return t;
+}
+
+// ---------------------------------------------------------------- HC
+__global__ void k_hc_norm(const float* R, const float* w, float* xn) {
+    const int s = blockIdx.x;
+    const float* r = R + s * N_EMBD;
+    float ss = 0.f;
+    for (int d = threadIdx.x; d < N_EMBD; d += blockDim.x) ss += r[d] * r[d];
+    ss = block_sum(ss);
+    const float sc = 1.f / sqrtf(ss / N_EMBD + RMS_EPS);
+    for (int d = threadIdx.x; d < N_EMBD; d += blockDim.x) xn[s * N_EMBD + d] = r[d] * sc * w[s * N_EMBD + d];
+}
+__global__ void k_hc_lo(const float* v, int n_lo, float* lo, float* inj) {
+    const int i = threadIdx.x;
+    if (i < n_lo) lo[i] = silu(v[i] * (1.f / HC));
+    if (inj && i < HC) inj[i] = v[n_lo + i] * (1.f / HC);
+}
+__global__ void k_hc_mix_out(const float* xn, const float* gate, float* mixed) {
+    const int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= N_EMBD) return;
+    float m = 0.f;
+#pragma unroll
+    for (int s = 0; s < HC; ++s) m += xn[s * N_EMBD + d] * sigm(gate[s * N_EMBD + d]);
+    mixed[d] = m * (1.f / HC);
+}
+__global__ void k_hc_combine(float* R, const float* y, const float* inj) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= HC * N_EMBD) return;
+    const int s = i / N_EMBD, d = i % N_EMBD;
+    R[i] += y[d] * 2.f * sigm(inj[s]);
+}
+__global__ void k_hc_init(float* R, const float* x0) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < HC * N_EMBD) R[i] = x0[i % N_EMBD];
+}
+
+// ---------------------------------------------------------------- GDN
+__global__ void k_gdn_conv(const float* qkv, float* cs, const float* w, float* c) {
+    const int ch = blockIdx.x * blockDim.x + threadIdx.x;
+    if (ch >= GDN_QKV) return;
+    const float s0 = cs[ch * 3 + 0], s1 = cs[ch * 3 + 1], s2 = cs[ch * 3 + 2], x = qkv[ch];
+    const float* ww = w + ch * GDN_CONV;
+    const float o = s0 * ww[0] + s1 * ww[1] + s2 * ww[2] + x * ww[3];
+    cs[ch * 3 + 0] = s1; cs[ch * 3 + 1] = s2; cs[ch * 3 + 2] = x;
+    c[ch] = silu(o);
+}
+__global__ void k_l2norm_heads(float* c) {   // 32 个头（16 q + 16 k），每头 128
+    float* x = c + blockIdx.x * GDN_S;
+    const float v = x[threadIdx.x];
+    const float ss = block_sum(v * v);
+    x[threadIdx.x] = v / sqrtf(ss + RMS_EPS);
+}
+__global__ void k_gdn_gates(const float* ba, const float* dt, const float* a, float* beta, float* g) {
+    const int h = threadIdx.x;
+    if (h >= GDN_HV) return;
+    beta[h] = sigm(ba[h]);
+    const float x = ba[GDN_HV + h] + dt[h];
+    const float sp = x > 20.f ? x : logf(1.f + expf(x));
+    g[h] = sp * a[h];
+}
+__global__ void k_gdn_recur(float* S, const float* c, const float* beta, const float* g, float* o) {
+    const int h = blockIdx.x, j = threadIdx.x, kh = h % GDN_HK;
+    __shared__ float q[GDN_S], k[GDN_S];
+    q[j] = c[kh * GDN_S + j];
+    k[j] = c[GDN_HK * GDN_S + kh * GDN_S + j];
+    __syncthreads();
+    const float v = c[2 * GDN_HK * GDN_S + h * GDN_S + j];
+    float* row = S + (size_t) h * GDN_S * GDN_S + (size_t) j * GDN_S;   // row j = M[j][:] = S[:][j]
+    const float e = expf(g[h]);
+    float dk = 0.f;
+    for (int i = 0; i < GDN_S; ++i) { const float m = row[i] * e; row[i] = m; dk += m * k[i]; }
+    const float d = (v - dk) * beta[h];
+    float acc = 0.f;
+    for (int i = 0; i < GDN_S; ++i) { const float m = row[i] + k[i] * d; row[i] = m; acc += m * q[i]; }
+    o[h * GDN_S + j] = acc * (1.f / sqrtf((float) GDN_S));
+}
+__global__ void k_gdn_out_norm(const float* o, const float* z, const float* w, float* on) {
+    const int h = blockIdx.x, i = threadIdx.x;
+    const float x = o[h * GDN_S + i];
+    const float ss = block_sum(x * x);
+    const float sc = 1.f / sqrtf(ss / GDN_S + RMS_EPS);
+    on[h * GDN_S + i] = x * sc * w[i] * sigm(z[h * GDN_S + i]);
+}
+
+// ---------------------------------------------------------------- QSA
+__device__ void rope_head(float* x /*smem, 256*/, int pos) {
+    // IMRoPE（纯文本三段位置相同）= 前 64 维的 NEOX 旋转：(i, i+32)
+    __syncthreads();
+    const int t = threadIdx.x;
+    float r = 0.f;
+    if (t < ROPE_DIMS) {
+        const int i = t < ROPE_DIMS / 2 ? t : t - ROPE_DIMS / 2;
+        const float theta = (float) pos * powf(ROPE_BASE, -2.f * (float) i / (float) ROPE_DIMS);
+        const float cs = cosf(theta), sn = sinf(theta);
+        const float x0 = x[i], x1 = x[i + ROPE_DIMS / 2];
+        r = t < ROPE_DIMS / 2 ? x0 * cs - x1 * sn : x0 * sn + x1 * cs;
+    }
+    __syncthreads();
+    if (t < ROPE_DIMS) x[t] = r;
+    __syncthreads();
+}
+__global__ void k_qsa_prep(const float* qg, const float* kk, const float* vv, const float* qnw, const float* knw, int pos,
+                           float* qn, float* gate, uint16_t* kd, uint16_t* vd) {
+    __shared__ float x[HEAD_DIM];
+    const int b = blockIdx.x, t = threadIdx.x;
+    if (b < N_HEAD) {
+        const float v = qg[b * 2 * HEAD_DIM + t];
+        gate[b * HEAD_DIM + t] = qg[b * 2 * HEAD_DIM + HEAD_DIM + t];
+        const float ss = block_sum(v * v);
+        x[t] = v / sqrtf(ss / HEAD_DIM + RMS_EPS) * qnw[t];
+        rope_head(x, pos);
+        qn[b * HEAD_DIM + t] = x[t];
+    } else {
+        const int j = b - N_HEAD;
+        const float v = kk[j * HEAD_DIM + t];
+        const float ss = block_sum(v * v);
+        x[t] = v / sqrtf(ss / HEAD_DIM + RMS_EPS) * knw[t];
+        rope_head(x, pos);
+        kd[j * HEAD_DIM + t] = __half_as_ushort(__float2half(x[t]));
+        vd[j * HEAD_DIM + t] = __half_as_ushort(__float2half(vv[j * HEAD_DIM + t]));
+    }
+}
+constexpr int QSA_MAXC = 4096;
+__global__ void __launch_bounds__(256) k_qsa_attn(const float* qn, const uint16_t* kb, const uint16_t* vb, int n_base,
+                                                  const uint16_t* kt, const uint16_t* vt, int n_tail, const float* gate,
+                                                  float* o) {
+    __shared__ float q[HEAD_DIM];
+    __shared__ float p[QSA_MAXC];
+    const int h = blockIdx.x, kv = h / (N_HEAD / N_HEAD_KV), t = threadIdx.x, lane = t & 31, w = t >> 5;
+    const int n = n_base + n_tail;
+    q[t] = qn[h * HEAD_DIM + t];
+    __syncthreads();
+    for (int c = w; c < n; c += 8) {
+        const uint16_t* kr = (c < n_base ? kb + (size_t) c * 512 : kt + (size_t) (c - n_base) * 512) + kv * HEAD_DIM;
+        float s = 0.f;
+        for (int i = lane; i < HEAD_DIM; i += 32) s += q[i] * __half2float(__ushort_as_half(kr[i]));
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) s += __shfl_xor_sync(0xffffffffu, s, off);
+        if (lane == 0) p[c] = s * (1.f / 16.f);
+    }
+    __syncthreads();
+    float mx = -INFINITY;
+    for (int c = t; c < n; c += 256) mx = fmaxf(mx, p[c]);
+    mx = block_max(mx);
+    float sum = 0.f;
+    for (int c = t; c < n; c += 256) { const float e = expf(p[c] - mx); p[c] = e; sum += e; }
+    sum = block_sum(sum);
+    __syncthreads();
+    float acc = 0.f;
+    for (int c = 0; c < n; ++c) {
+        const uint16_t* vr = (c < n_base ? vb + (size_t) c * 512 : vt + (size_t) (c - n_base) * 512) + kv * HEAD_DIM;
+        acc += p[c] * __half2float(__ushort_as_half(vr[t]));
+    }
+    o[h * HEAD_DIM + t] = acc / sum * sigm(gate[h * HEAD_DIM + t]);
+}
+
+// ---------------------------------------------------------------- MoE
+__global__ void k_router(const float* l, int32_t* ids, float* wout) {
+    __shared__ float p[N_EXPERT];
+    __shared__ int taken[N_EXPERT];
+    __shared__ float bv[8]; __shared__ int bi[8];
+    const int e = threadIdx.x;   // blockDim = 256
+    const float mx = block_max(l[e]);
+    const float ex = expf(l[e] - mx);
+    const float sum = block_sum(ex);
+    p[e] = ex / sum; taken[e] = 0;
+    __syncthreads();
+    float ws = 0.f;
+    for (int k = 0; k < TOPK; ++k) {
+        float v = taken[e] ? -INFINITY : p[e]; int id = e;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, v, off); const int oi = __shfl_xor_sync(0xffffffffu, id, off);
+            if (ov > v || (ov == v && oi < id)) { v = ov; id = oi; }
+        }
+        if ((e & 31) == 0) { bv[e >> 5] = v; bi[e >> 5] = id; }
+        __syncthreads();
+        if (e == 0) {
+            float b = bv[0]; int ib = bi[0];
+            for (int i = 1; i < 8; ++i) if (bv[i] > b || (bv[i] == b && bi[i] < ib)) { b = bv[i]; ib = bi[i]; }
+            ids[k] = ib; wout[k] = b; taken[ib] = 1; ws += b;
+        }
+        __syncthreads();
+    }
+    if (e == 0) {
+        const float s = fmaxf(ws, 6.103515625e-05f);
+        for (int k = 0; k < TOPK; ++k) wout[k] /= s;
+    }
+}
+__global__ void k_swiglu(const float* g, const float* u, float* h, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) h[i] = silu(g[i]) * u[i];
+}
+__global__ void k_moe_combine(const float* ye, const float* ysh, const float* shg, float* y) {
+    const int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= N_EMBD) return;
+    float s = 0.f;
+#pragma unroll
+    for (int k = 0; k < TOPK; ++k) s += ye[k * N_EMBD + d];
+    y[d] = s + ysh[d] * sigm(shg[0]);
+}
+
+// ---------------------------------------------------------------- PLE
+__global__ void k_ple(float* R, const float* key, const float* value, const float* nk, const float* nq, const float* nc,
+                      const uint16_t* convw, float* hist) {
+    const int r = blockIdx.x;   // stream
+    float* Rr = R + r * N_EMBD;
+    const float* kr = key + r * N_EMBD;
+    float sk = 0.f, sq = 0.f;
+    for (int d = threadIdx.x; d < N_EMBD; d += blockDim.x) { sk += kr[d] * kr[d]; sq += Rr[d] * Rr[d]; }
+    sk = block_sum(sk); sq = block_sum(sq);
+    const float rk = 1.f / sqrtf(sk / N_EMBD + RMS_EPS), rq = 1.f / sqrtf(sq / N_EMBD + RMS_EPS);
+    float dot = 0.f;
+    for (int d = threadIdx.x; d < N_EMBD; d += blockDim.x)
+        dot += (kr[d] * rk * nk[r * N_EMBD + d]) * (Rr[d] * rq * nq[r * N_EMBD + d]);
+    dot = block_sum(dot) / sqrtf((float) N_EMBD);
+    const float sg = (dot > 0.f) - (dot < 0.f);
+    const float gate = sigm(sg * sqrtf(fmaxf(fabsf(dot), 1e-6f)));
+    float sg2 = 0.f;
+    for (int d = threadIdx.x; d < N_EMBD; d += blockDim.x) { const float gv = value[d] * gate; sg2 += gv * gv; }
+    sg2 = block_sum(sg2);
+    const float rg = 1.f / sqrtf(sg2 / N_EMBD + RMS_EPS);
+    for (int d = threadIdx.x; d < N_EMBD; d += blockDim.x) {
+        const int ch = r * N_EMBD + d;
+        const float gv = value[d] * gate;
+        const float nv = gv * rg * nc[ch];
+        float* hh = hist + (size_t) ch * 9;
+        float pad[10];
+#pragma unroll
+        for (int t = 0; t < 9; ++t) pad[t] = hh[t];
+        pad[9] = nv;
+        float y = 0.f;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) y += __half2float(__ushort_as_half(convw[ch * 4 + k])) * pad[k * 3];
+#pragma unroll
+        for (int t = 0; t < 9; ++t) hh[t] = pad[t + 1];
+        Rr[d] += gv + silu(y);
+    }
+}
+
+// ---------------------------------------------------------------- misc
+__global__ void k_argmax1(const float* x, int n, float* tv, int32_t* ti) {
+    float best = -INFINITY; int bi = 0x7fffffff;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x)
+        if (x[i] > best) { best = x[i]; bi = i; }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, best, off); const int oi = __shfl_xor_sync(0xffffffffu, bi, off);
+        if (ov > best || (ov == best && oi < bi)) { best = ov; bi = oi; }
+    }
+    __shared__ float sv[32]; __shared__ int si[32];
+    if ((threadIdx.x & 31) == 0) { sv[threadIdx.x >> 5] = best; si[threadIdx.x >> 5] = bi; }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        for (int i = 1; i < (int) (blockDim.x >> 5); ++i)
+            if (sv[i] > best || (sv[i] == best && si[i] < bi)) { best = sv[i]; bi = si[i]; }
+        // 线程 0 自己的值已在 best/bi 中（sv[0]）
+        best = sv[0]; bi = si[0];
+        for (int i = 1; i < (int) (blockDim.x >> 5); ++i)
+            if (sv[i] > best || (sv[i] == best && si[i] < bi)) { best = sv[i]; bi = si[i]; }
+        tv[blockIdx.x] = best; ti[blockIdx.x] = bi;
+    }
+}
+__global__ void k_argmax2(const float* tv, const int32_t* ti, int nb, int32_t* out) {
+    if (threadIdx.x != 0) return;
+    float best = tv[0]; int bi = ti[0];
+    for (int i = 1; i < nb; ++i) if (tv[i] > best || (tv[i] == best && ti[i] < bi)) { best = tv[i]; bi = ti[i]; }
+    *out = bi;
+}
+__global__ void k_scale_add(float* y, const float* x, float s, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] += s * x[i];
+}
+
+}  // namespace
+
+void hc_norm(const float* R, const float* w, float* xn, cudaStream_t st) { k_hc_norm<<<HC, 256, 0, st>>>(R, w, xn); }
+void hc_lo(const float* v, int n_lo, float* lo, float* inj, cudaStream_t st) { k_hc_lo<<<1, n_lo, 0, st>>>(v, n_lo, lo, inj); }
+void hc_mix_out(const float* xn, const float* gate, float* mixed, cudaStream_t st) {
+    k_hc_mix_out<<<N_EMBD / 256, 256, 0, st>>>(xn, gate, mixed);
+}
+void hc_combine(float* R, const float* y, const float* inj, cudaStream_t st) {
+    k_hc_combine<<<HC * N_EMBD / 256, 256, 0, st>>>(R, y, inj);
+}
+void hc_init(float* R, const float* x0, cudaStream_t st) { k_hc_init<<<HC * N_EMBD / 256, 256, 0, st>>>(R, x0); }
+void gdn_conv(const float* qkv, float* cs, const float* w, float* c, cudaStream_t st) {
+    k_gdn_conv<<<GDN_QKV / 256, 256, 0, st>>>(qkv, cs, w, c);
+    k_l2norm_heads<<<2 * GDN_HK, GDN_S, 0, st>>>(c);
+}
+void gdn_gates(const float* ba, const float* dt, const float* a, float* beta, float* g, cudaStream_t st) {
+    k_gdn_gates<<<1, 32, 0, st>>>(ba, dt, a, beta, g);
+}
+void gdn_recur(float* S, const float* c, const float* beta, const float* g, float* o, cudaStream_t st) {
+    k_gdn_recur<<<GDN_HV, GDN_S, 0, st>>>(S, c, beta, g, o);
+}
+void gdn_out_norm(const float* o, const float* z, const float* w, float* on, cudaStream_t st) {
+    k_gdn_out_norm<<<GDN_HV, GDN_S, 0, st>>>(o, z, w, on);
+}
+void qsa_prep(const float* qg, const float* k, const float* v, const float* qnw, const float* knw, int pos, float* qn,
+              float* gate, uint16_t* kd, uint16_t* vd, cudaStream_t st) {
+    k_qsa_prep<<<N_HEAD + N_HEAD_KV, HEAD_DIM, 0, st>>>(qg, k, v, qnw, knw, pos, qn, gate, kd, vd);
+}
+void qsa_attn(const float* qn, const uint16_t* kb, const uint16_t* vb, int n_base, const uint16_t* kt, const uint16_t* vt,
+              int n_tail, const float* gate, float* o, cudaStream_t st) {
+    if (n_base + n_tail > QSA_MAXC) { std::fprintf(stderr, "q4d: M1 qsa_attn supports <= %d cells\n", QSA_MAXC); std::abort(); }
+    k_qsa_attn<<<N_HEAD, 256, 0, st>>>(qn, kb, vb, n_base, kt, vt, n_tail, gate, o);
+}
+void router_top8(const float* logits, int32_t* ids, float* w, cudaStream_t st) { k_router<<<1, N_EXPERT, 0, st>>>(logits, ids, w); }
+void swiglu(const float* g, const float* u, float* h, int n, cudaStream_t st) {
+    k_swiglu<<<(n + 255) / 256, 256, 0, st>>>(g, u, h, n);
+}
+void moe_combine(const float* ye, const float* ysh, const float* shg, float* y, cudaStream_t st) {
+    k_moe_combine<<<N_EMBD / 256, 256, 0, st>>>(ye, ysh, shg, y);
+}
+void ple_apply(float* R, const float* key, const float* value, const float* nk, const float* nq, const float* nc,
+               const uint16_t* convw, float* hist, cudaStream_t st) {
+    k_ple<<<HC, 256, 0, st>>>(R, key, value, nk, nq, nc, convw, hist);
+}
+void argmax(const float* x, int n, int32_t* out, float* tv, int32_t* ti, cudaStream_t st) {
+    k_argmax1<<<256, 256, 0, st>>>(x, n, tv, ti);
+    k_argmax2<<<1, 32, 0, st>>>(tv, ti, 256, out);
+}
+void scale_add(float* y, const float* x, float s, int n, cudaStream_t st) {
+    k_scale_add<<<(n + 255) / 256, 256, 0, st>>>(y, x, s, n);
+}
+
+}  // namespace q4d

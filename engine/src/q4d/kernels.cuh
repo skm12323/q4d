@@ -1,0 +1,43 @@
+#pragma once
+// M1 朴素 kernel：语义见 docs/MODEL-SEMANTICS.md。全部 FP32，正确优先。
+#include "common.hpp"
+
+namespace q4d {
+
+// ---- HC
+void hc_norm(const float* R, const float* w, float* xn, cudaStream_t st);                 // R[4][2048] -> xn[8192]
+void hc_lo(const float* v, int n_lo, float* lo, float* inj, cudaStream_t st);              // lo=silu(v/4), inj=v[n_lo..]/4
+void hc_mix_out(const float* xn, const float* gate, float* mixed, cudaStream_t st);        // mean_s xn*sigmoid(gate)
+void hc_combine(float* R, const float* y, const float* inj, cudaStream_t st);              // R[s] += y*2*sigmoid(inj[s])
+void hc_init(float* R, const float* x0, cudaStream_t st);
+
+// ---- GDN
+// conv: qkv[8192] + 状态 cs[8192][3] -> c[8192]（silu），并更新 cs；随后对 q/k 头做 l2 norm
+void gdn_conv(const float* qkv, float* cs, const float* w, float* c, cudaStream_t st);
+void gdn_gates(const float* ba, const float* dt, const float* a, float* beta, float* g, cudaStream_t st);
+// 递归：S[32][128][128]（转置存放），q/k=c[0:2048]/c[2048:4096]，v=c[4096:8192] -> o[32][128]
+void gdn_recur(float* S, const float* c, const float* beta, const float* g, float* o, cudaStream_t st);
+void gdn_out_norm(const float* o, const float* z, const float* w, float* on, cudaStream_t st); // rmsnorm*w*sigmoid(z)
+
+// ---- QSA（≤ 2051 个可见 cell 时等价于全注意力；M1 只做这一段）
+// qg[8192]、k[512]、v[512] -> qn[16][256]（norm+rope）、gate[4096]；k/v norm+rope 后写 f16 到 tail 槽
+void qsa_prep(const float* qg, const float* k, const float* v, const float* qnw, const float* knw, int pos,
+              float* qn, float* gate, uint16_t* k_dst, uint16_t* v_dst, cudaStream_t st);
+// 注意力：cell [0, n_base) 来自 base K/V（f16 [n][512]），[n_base, n_base+n_tail) 来自 tail
+void qsa_attn(const float* qn, const uint16_t* kb, const uint16_t* vb, int n_base, const uint16_t* kt,
+              const uint16_t* vt, int n_tail, const float* gate, float* o, cudaStream_t st);
+
+// ---- MoE
+void router_top8(const float* logits, int32_t* ids, float* w, cudaStream_t st);            // softmax + top8 + 归一化
+void swiglu(const float* g, const float* u, float* h, int n, cudaStream_t st);             // silu(g)*u
+void moe_combine(const float* ye, const float* ysh, const float* sh_gate, float* y, cudaStream_t st);
+
+// ---- PLE（第 1 层）
+void ple_apply(float* R, const float* key, const float* value, const float* nk, const float* nq, const float* nc,
+               const uint16_t* convw, float* hist, cudaStream_t st);
+
+// ---- 杂项
+void argmax(const float* x, int n, int32_t* out, float* tmp_val, int32_t* tmp_idx, cudaStream_t st);
+void scale_add(float* y, const float* x, float s, int n, cudaStream_t st);
+
+}  // namespace q4d

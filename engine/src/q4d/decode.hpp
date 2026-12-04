@@ -1,0 +1,60 @@
+#pragma once
+// M1：单 token decode（T=1）。llama.cpp 持有规范状态；本引擎在 attach() 时拷贝 GDN/conv/PLE 状态，
+// KV 的已有部分原地只读，新 token 的 K/V 写进自己的 tail 缓冲。
+#include "model.hpp"
+#include <functional>
+#include <map>
+#include <string>
+#include <vector>
+
+struct llama_context;
+
+namespace q4d {
+
+class Decoder {
+public:
+    Decoder(const ModelW& w, int max_tail = 4096);
+    ~Decoder();
+
+    // 从 llama.cpp 的 context 拷贝/引用状态。n_past = 已预填充的 token 数；hist = 全部历史 token（PLE 用）
+    void attach(llama_context* ctx, int n_past, const std::vector<int32_t>& hist);
+
+    // 前向一个 token，返回 argmax；logits 留在设备 logits() 里
+    int32_t step(int32_t token);
+    const float* logits_dev() const { return d_logits_; }
+
+    // 调试：每个阶段结束后回调（名字与 llama.cpp 的 cb 名一致，带 "-il" 后缀）
+    std::function<void(const std::string& name, const float* dev, int n)> on_tensor;
+
+    int pos() const { return n_base_ + n_tail_; }
+
+private:
+    void layer(int il);
+    void hc_mix(const HcW& hw, bool head, const char* tag, int il);
+    void emit(const std::string& name, const float* d, int n);
+    void host_embed(int32_t token, std::vector<float>& x0, std::vector<float>& ple_emb);
+
+    const ModelW& w_;
+    cudaStream_t st_ = nullptr;
+    int max_tail_;
+    // 状态
+    float* d_S_[N_LAYER] = {};       // GDN state
+    float* d_cs_[N_LAYER] = {};      // GDN conv 历史 [8192][3]
+    float* d_ple_hist_ = nullptr;    // PLE conv 历史 [8192][9]
+    const uint16_t* kv_k_[N_LAYER] = {};   // llama.cpp KV（只读）
+    const uint16_t* kv_v_[N_LAYER] = {};
+    uint16_t* tail_k_[N_LAYER] = {};
+    uint16_t* tail_v_[N_LAYER] = {};
+    int n_base_ = 0, n_tail_ = 0;
+    std::vector<int32_t> hist_;
+    // 激活
+    float *d_R_, *d_xn_, *d_v_, *d_lo_, *d_inj_, *d_gate_, *d_mixed_, *d_y_;
+    float *d_qkvz_, *d_ba_, *d_c_, *d_beta_, *d_g_, *d_o_, *d_on_;
+    float *d_qg_, *d_k_, *d_vv_, *d_qn_, *d_agate_;
+    float *d_rl_, *d_ge_, *d_ue_, *d_he_, *d_ye_, *d_gs_, *d_us_, *d_hs_, *d_ys_, *d_shg_;
+    int32_t* d_ids_; float* d_rw_;
+    float *d_x0_, *d_pemb_, *d_pkey_, *d_pval_;
+    float* d_logits_; float* d_tv_; int32_t *d_ti_, *d_tok_;
+};
+
+}  // namespace q4d
