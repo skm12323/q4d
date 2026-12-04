@@ -49,7 +49,7 @@ verify(T=2) 6.6 ms、T=3 7.9 ms，而 T=1 一步 4.7 ms —— verify 是瓶颈�
 
 ## 下一步（按收益排序）
 1. **专家 GEMV 效率**：gemv2 对 in=512 的 Q5_K down 与小 out 的专家 gu 每 warp 多行、提高在途字节；T=1 也会受益（down 15 µs → ~6 µs）。较难，按规则 Claude + Codex sol 双实现。
-2. **MTP 提速**：改用 gemv2 int8 + 候选/子词表 head（现 0.55 ms/步，fp32 GEMV + 全词表 head）。
+2. ~~MTP 提速~~（已完成：gemv2 + 96K 子词表头，0.55 → 0.30 ms/步）。余下：草稿 D 步在 GPU 上链式执行（需 GPU 端子词表嵌入），省每步主机同步。
 3. **去掉主机往返**：commit 改指针轮换、草稿/验证/接受全在 GPU 上（graph 条件节点或设备端循环），省 commit 0.4 ms 与每轮同步。
 4. gemv2 加 PDL + L2 预取（现为普通发射）。
 5. 散文接受率低（d2 只 2.0 tok/轮）是 MTP 头本身的上限 → 训练草稿头（见 `docs/draft-train/P0-REPORT.md`）。
