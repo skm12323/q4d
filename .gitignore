@@ -1,0 +1,9 @@
+build/
+*.gguf
+*.gguf_file
+*.safetensors
+models/
+*.nsys-rep
+*.ncu-rep
+scripts/remote.env
+__pycache__/
