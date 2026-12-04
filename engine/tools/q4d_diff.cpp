@@ -115,8 +115,7 @@ int main(int argc, char** argv) {
 
     const bool tf = std::getenv("Q4D_TF") != nullptr;
     if (tf) {
-        std::printf("== teacher-forced per-layer mode (llama first, engine injected with reference inputs)
-");
+        std::printf("== teacher-forced per-layer mode (llama first, engine injected with reference inputs)\n");
         // 第一遍：引擎只为收集名字（不计入对比），随后重新 attach
         dec.step(next);
         dec.attach(ctx, nt, hist);
@@ -136,8 +135,7 @@ int main(int argc, char** argv) {
             return true;
         };
         dec.step(next);
-        std::printf("%-4s %-12s %-12s %-12s %-12s %-12s  %s
-", "L", "hc_mixed", "attn/lin_out", "hc_mixed#2", "ffn_out", "l_last", "router ids (ours | ref)");
+        std::printf("%-4s %-12s %-12s %-12s %-12s %-12s  %s\n", "L", "hc_mixed", "attn/lin_out", "hc_mixed#2", "ffn_out", "l_last", "router ids (ours | ref)");
         auto rel = [&](const std::string& k) -> double {
             auto a = mine.find(k); auto b = cap.got.find(k);
             if (a == mine.end() || b == cap.got.end()) return -1;
@@ -151,12 +149,10 @@ int main(int argc, char** argv) {
             if (a != mine.end()) { std::vector<int> x(a->second.begin(), a->second.end()); std::sort(x.begin(), x.end()); for (int v : x) ids += std::to_string(v) + " "; }
             ids += "| ";
             if (b != cap.got.end()) { std::vector<int> x; const int32_t* p = (const int32_t*) b->second.data(); for (size_t i = 0; i < b->second.size(); ++i) x.push_back(p[i]); std::sort(x.begin(), x.end()); for (int v : x) ids += std::to_string(v) + " "; }
-            std::printf("%-4d %-12.2e %-12.2e %-12.2e %-12.2e %-12.2e  %s
-", il, rel("hc_mixed" + s), ao, rel("hc_mixed" + s + "#2"),
+            std::printf("%-4d %-12.2e %-12.2e %-12.2e %-12.2e %-12.2e  %s\n", il, rel("hc_mixed" + s), ao, rel("hc_mixed" + s + "#2"),
                         rel("ffn_out" + s), rel("l_last" + s), ids.c_str());
         }
-        std::printf("result_norm %.2e  result_output %.2e
-", rel("result_norm"), rel("result_output"));
+        std::printf("result_norm %.2e  result_output %.2e\n", rel("result_norm"), rel("result_output"));
         return 0;
     }
     int agree = 0;
