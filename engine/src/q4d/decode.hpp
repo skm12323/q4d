@@ -39,6 +39,13 @@ private:
     void run(const Batch& b);
     void build_batches();
     Batch b_attn_[N_LAYER], b_ffn_gu_[N_LAYER], b_ffn_down_[N_LAYER];
+    // M2：int8 GEMV（gemv2，Codex 版）路径
+    struct Batch2 { std::vector<Gemv2Args> h; Gemv2Args* d = nullptr; int total = 0; };
+    void make_batch2(Batch2& b, std::vector<Gemv2Args> jobs);
+    void run2(const Batch2& b);
+    Batch2 b2_attn_[N_LAYER], b2_gu_[N_LAYER], b2_down_[N_LAYER];
+    Gemv2Args j2_out_[N_LAYER], j2_head_;
+    Q8_1Block *qx_mixed_ = nullptr, *qx_on_ = nullptr, *qx_o_ = nullptr, *qx_he_ = nullptr;
     void hc_mix(const HcW& hw, bool head, int slot, int il);
     float* ss(int slot) { return d_ss_ + slot * 32; }
     void emit(const std::string& name, const float* d, int n);
