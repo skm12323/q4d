@@ -21,7 +21,7 @@
 #define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { \
     std::fprintf(stderr, "%s:%d %s: %s\n", __FILE__, __LINE__, #x, cudaGetErrorString(e_)); std::exit(1); } } while (0)
 
-struct Region { uint64_t off, nbytes; };
+struct Region { uint64_t off, nbytes; int phase; };
 struct Chunk  { uint64_t off; uint32_t nbytes; uint32_t region; };
 
 // ---------------------------------------------------------------- grid barrier (所有 CTA 常驻)
@@ -56,7 +56,7 @@ __global__ void __launch_bounds__(512) lsu_kernel(const uint8_t* __restrict__ ba
                          : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p + i));
             acc.x ^= v.x; acc.y ^= v.y; acc.z ^= v.z; acc.w ^= v.w;
         }
-        if (SYNC) {
+        if (SYNC && (r + 1 == nregs || regs[r + 1].phase != regs[r].phase)) {
             __syncthreads();
             if (threadIdx.x == 0) grid_barrier(ctr, gridDim.x, epoch);
             __syncthreads();
@@ -156,8 +156,10 @@ int main(int argc, char** argv) {
 
     std::vector<Region> regs;
     { std::ifstream f(argv[2]); std::string line; while (std::getline(f, line)) {
-        std::istringstream ss(line); Region r; std::string n; ss >> r.off >> r.nbytes >> n;
+        std::istringstream ss(line); Region r; std::string n, ph; ss >> r.off >> r.nbytes >> n >> ph;
+        static std::string last; static int pid = -1; if (ph != last) { ++pid; last = ph; } r.phase = pid;
         r.nbytes &= ~15ull; if (r.nbytes) regs.push_back(r); } }
+    const int nphases = regs.empty() ? 0 : regs.back().phase + 1;
     uint64_t total = 0, maxend = 0;
     for (auto& r : regs) { total += r.nbytes; maxend = std::max(maxend, r.off + r.nbytes); }
 
@@ -175,15 +177,15 @@ int main(int argc, char** argv) {
 
     int dev = 0, nsm = 0; CK(cudaDeviceGetAttribute(&nsm, cudaDevAttrMultiProcessorCount, dev));
     cudaDeviceProp prop; CK(cudaGetDeviceProperties(&prop, dev));
-    std::printf("%s, %d SMs, L2 %d MB | file %.2f GB | per-token set: %zu regions, %.3f GB | passes %d\n",
-                prop.name, nsm, prop.l2CacheSize >> 20, fsize / 1e9, regs.size(), total / 1e9, passes);
+    std::printf("%s, %d SMs, L2 %d MB | file %.2f GB | per-token set: %zu regions, %d phases, %.3f GB | passes %d\n",
+                prop.name, nsm, prop.l2CacheSize >> 20, fsize / 1e9, regs.size(), nphases, total / 1e9, passes);
 
     Region* dregs; CK(cudaMalloc(&dregs, regs.size() * sizeof(Region)));
     CK(cudaMemcpy(dregs, regs.data(), regs.size() * sizeof(Region), cudaMemcpyHostToDevice));
     std::vector<Chunk> chunks;
     for (uint32_t ri = 0; ri < regs.size(); ++ri)
         for (uint64_t o = 0; o < regs[ri].nbytes; o += chunk_bytes)
-            chunks.push_back({regs[ri].off + o, (uint32_t) std::min<uint64_t>(chunk_bytes, regs[ri].nbytes - o), ri});
+            chunks.push_back({regs[ri].off + o, (uint32_t) std::min<uint64_t>(chunk_bytes, regs[ri].nbytes - o), (uint32_t) regs[ri].phase});
     Chunk* dch; CK(cudaMalloc(&dch, chunks.size() * sizeof(Chunk)));
     CK(cudaMemcpy(dch, chunks.data(), chunks.size() * sizeof(Chunk), cudaMemcpyHostToDevice));
     unsigned* ctr; unsigned long long* sink; CK(cudaMalloc(&ctr, 4)); CK(cudaMalloc(&sink, 8));
@@ -217,7 +219,7 @@ int main(int argc, char** argv) {
     for (int sync : {0, 1}) {
         char nm[64];
         std::snprintf(nm, sizeof nm, "tma%s %dKBx%d grid=%d", sync ? "_sync" : "     ", chunk_bytes / 1024, stages, nsm);
-        run(nm, [&] { tma_kernel<7><<<nsm, 256, smem>>>(dbase, dch, (int) chunks.size(), (int) regs.size(),
+        run(nm, [&] { tma_kernel<7><<<nsm, 256, smem>>>(dbase, dch, (int) chunks.size(), nphases,
                                                          chunk_bytes, stages, ctr, sink, sync); });
     }
     return 0;
