@@ -5,3 +5,12 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CUDA_STANDARD 20)
 set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -lineinfo --expt-relaxed-constexpr")
 add_executable(bw_stream microbench/bw_stream.cu)
+
+# ---- libllama（固定在服务器 ~/src/llama.cpp 的构建；LLAMA_DIR 可覆盖）
+set(LLAMA_DIR "$ENV{HOME}/src/llama.cpp" CACHE PATH "llama.cpp source+build tree")
+find_package(CUDAToolkit REQUIRED)
+add_executable(q4d_probe tools/q4d_probe.cpp)
+target_include_directories(q4d_probe PRIVATE ${LLAMA_DIR}/include ${LLAMA_DIR}/src ${LLAMA_DIR}/ggml/include)
+target_link_directories(q4d_probe PRIVATE ${LLAMA_DIR}/build/bin)
+target_link_libraries(q4d_probe PRIVATE llama ggml ggml-base ggml-cpu CUDA::cudart)
+set_target_properties(q4d_probe PROPERTIES BUILD_RPATH ${LLAMA_DIR}/build/bin)
