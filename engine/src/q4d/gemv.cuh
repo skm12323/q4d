@@ -15,33 +15,38 @@ __device__ __forceinline__ void scale_min_k4(int j, const uint8_t* q, int& d, in
     else { d = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4); m = (q[j + 4] >> 4) | ((q[j] >> 6) << 4); }
 }
 
-// 一个 256 元素超块与 x[0..255] 的点积，本 lane 的部分和
+// 一个 256 元素超块与 x[0..255] 的点积，本 lane 的部分和。
+// lane l 负责 qs 的第 4l..4l+3 字节：都落在同一个 64 元素分组 c = l/8 里，对应低半 4 个 + 高半 4 个元素，
+// 量化值一次 32 位读取，激活用两个 float4 读取。
 __device__ __forceinline__ float dot_q4_K(const uint8_t* b, const float* x, int lane) {
     const float d = h2f(*(const uint16_t*) b), dmin = h2f(*(const uint16_t*) (b + 2));
-    const uint8_t* sc = b + 4; const uint8_t* qs = b + 16;
+    const uint8_t* sc = b + 4;
+    const int c = lane >> 3, o = 4 * (lane & 7);
+    int s1, m1, s2, m2; scale_min_k4(2 * c, sc, s1, m1); scale_min_k4(2 * c + 1, sc, s2, m2);
+    const float d1 = d * s1, mm1 = dmin * m1, d2 = d * s2, mm2 = dmin * m2;
+    const uint32_t q = ((const uint32_t*) (b + 16))[lane];
+    const float4 xl = *(const float4*) (x + c * 64 + o), xh = *(const float4*) (x + c * 64 + 32 + o);
     float s = 0.f;
-#pragma unroll
-    for (int c = 0; c < 4; ++c) {
-        int s1, m1, s2, m2; scale_min_k4(2 * c, sc, s1, m1); scale_min_k4(2 * c + 1, sc, s2, m2);
-        const uint8_t q = qs[c * 32 + lane];
-        s += (d * s1 * (q & 0xF) - dmin * m1) * x[c * 64 + lane];
-        s += (d * s2 * (q >> 4) - dmin * m2) * x[c * 64 + 32 + lane];
-    }
+    s += (d1 * (float) ((q >> 0) & 0xF) - mm1) * xl.x + (d2 * (float) ((q >> 4) & 0xF) - mm2) * xh.x;
+    s += (d1 * (float) ((q >> 8) & 0xF) - mm1) * xl.y + (d2 * (float) ((q >> 12) & 0xF) - mm2) * xh.y;
+    s += (d1 * (float) ((q >> 16) & 0xF) - mm1) * xl.z + (d2 * (float) ((q >> 20) & 0xF) - mm2) * xh.z;
+    s += (d1 * (float) ((q >> 24) & 0xF) - mm1) * xl.w + (d2 * (float) ((q >> 28) & 0xF) - mm2) * xh.w;
     return s;
 }
 __device__ __forceinline__ float dot_q5_K(const uint8_t* b, const float* x, int lane) {
     const float d = h2f(*(const uint16_t*) b), dmin = h2f(*(const uint16_t*) (b + 2));
-    const uint8_t* sc = b + 4; const uint8_t* qh = b + 16; const uint8_t* qs = b + 48;
+    const uint8_t* sc = b + 4;
+    const int c = lane >> 3, o = 4 * (lane & 7);
+    int s1, m1, s2, m2; scale_min_k4(2 * c, sc, s1, m1); scale_min_k4(2 * c + 1, sc, s2, m2);
+    const float d1 = d * s1, mm1 = dmin * m1, d2 = d * s2, mm2 = dmin * m2;
+    const uint32_t q = ((const uint32_t*) (b + 48))[lane];
+    const uint32_t h = ((const uint32_t*) (b + 16))[lane & 7];
+    const float4 xl = *(const float4*) (x + c * 64 + o), xh = *(const float4*) (x + c * 64 + 32 + o);
+    const int bl = 2 * c, bh = 2 * c + 1;
     float s = 0.f;
-#pragma unroll
-    for (int c = 0; c < 4; ++c) {
-        int s1, m1, s2, m2; scale_min_k4(2 * c, sc, s1, m1); scale_min_k4(2 * c + 1, sc, s2, m2);
-        const uint8_t q = qs[c * 32 + lane], h = qh[lane];
-        const int lo = (q & 0xF) + ((h >> (2 * c)) & 1 ? 16 : 0);
-        const int hi = (q >> 4) + ((h >> (2 * c + 1)) & 1 ? 16 : 0);
-        s += (d * s1 * lo - dmin * m1) * x[c * 64 + lane];
-        s += (d * s2 * hi - dmin * m2) * x[c * 64 + 32 + lane];
-    }
+#define Q5(i, xa, xb) { const uint32_t qb = (q >> (8 * i)) & 0xFF, hb = (h >> (8 * i)) & 0xFF;         s += (d1 * (float) ((qb & 0xF) + (((hb >> bl) & 1) << 4)) - mm1) * xa            + (d2 * (float) ((qb >> 4) + (((hb >> bh) & 1) << 4)) - mm2) * xb; }
+    Q5(0, xl.x, xh.x) Q5(1, xl.y, xh.y) Q5(2, xl.z, xh.z) Q5(3, xl.w, xh.w)
+#undef Q5
     return s;
 }
 __device__ __forceinline__ float dot_q6_K(const uint8_t* b, const float* x, int lane) {
