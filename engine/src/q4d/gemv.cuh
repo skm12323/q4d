@@ -85,9 +85,16 @@ __device__ __forceinline__ float row_dot(const uint8_t* row, WType t, int n, con
     case WType::Q5_K: for (int b = part; b < n / 256; b += nparts) s += dot_q5_K(row + b * 176, x + b * 256, lane); break;
     case WType::Q6_K: for (int b = part; b < n / 256; b += nparts) s += dot_q6_K(row + b * 210, x + b * 256, lane); break;
     case WType::Q8_0:
-        for (int b = part; b < n / 32; b += nparts) {
-            const uint8_t* blk = row + b * 34;
-            s += h2f(*(const uint16_t*) blk) * (float) ((const int8_t*) (blk + 2))[lane] * x[b * 32 + lane];
+        if (sc4) {   // HC：每 64 块（2048 元素）一路，乘该路 RMS 缩放
+            for (int b = part; b < n / 32; b += nparts) {
+                const uint8_t* blk = row + b * 34;
+                s += sc4[b >> 6] * h2f(*(const uint16_t*) blk) * (float) ((const int8_t*) (blk + 2))[lane] * x[b * 32 + lane];
+            }
+        } else {
+            for (int b = part; b < n / 32; b += nparts) {
+                const uint8_t* blk = row + b * 34;
+                s += h2f(*(const uint16_t*) blk) * (float) ((const int8_t*) (blk + 2))[lane] * x[b * 32 + lane];
+            }
         }
         break;
     case WType::F32:
