@@ -92,6 +92,33 @@ void load_model_views(const llama_model* m, ModelW& w) {
             L.ple_conv1d = c ? (const uint16_t*) c->data : nullptr;
         }
     }
+    // MTP：只有加载模型时打开 load_mtp 才在
+    if (ix.by_name.count("blk.40.nextn.eh_proj.weight")) {
+        MtpW& M = w.mtp; LayerW& L = M.L; const int il = 40;
+        L.hc_attn.norm = f32(ix.get(B(il, "hc_attn_norm.weight")));
+        L.hc_attn.down_inject = view(ix.get(B(il, "hc_attn_down_inject.weight")));
+        L.hc_attn.up = view(ix.get(B(il, "hc_attn_up.weight")));
+        L.hc_ffn.norm = f32(ix.get(B(il, "hc_ffn_norm.weight")));
+        L.hc_ffn.down_inject = view(ix.get(B(il, "hc_ffn_down_inject.weight")));
+        L.hc_ffn.up = view(ix.get(B(il, "hc_ffn_up.weight")));
+        L.attn_q = view(ix.get(B(il, "attn_q.weight"))); L.attn_k = view(ix.get(B(il, "attn_k.weight")));
+        L.attn_v = view(ix.get(B(il, "attn_v.weight"))); L.attn_out = view(ix.get(B(il, "attn_output.weight")));
+        L.q_norm = f32(ix.get(B(il, "attn_q_norm.weight"))); L.k_norm = f32(ix.get(B(il, "attn_k_norm.weight")));
+        L.idx_q = view(ix.get(B(il, "indexer.q_proj.weight"))); L.idx_k = view(ix.get(B(il, "indexer.k_proj.weight")));
+        L.idx_q_norm = f32(ix.get(B(il, "indexer.q_norm.weight"))); L.idx_k_norm = f32(ix.get(B(il, "indexer.k_norm.weight")));
+        L.gate_inp = view(ix.get(B(il, "ffn_gate_inp.weight")));
+        L.gate_exps = view(ix.get(B(il, "ffn_gate_exps.weight"))); L.up_exps = view(ix.get(B(il, "ffn_up_exps.weight")));
+        L.down_exps = view(ix.get(B(il, "ffn_down_exps.weight")));
+        L.gate_sh = view(ix.get(B(il, "ffn_gate_shexp.weight"))); L.up_sh = view(ix.get(B(il, "ffn_up_shexp.weight")));
+        L.down_sh = view(ix.get(B(il, "ffn_down_shexp.weight")));
+        L.gate_inp_sh = view(ix.get(B(il, "ffn_gate_inp_shexp.weight")));
+        L.gate_inp_sh.out = 1; L.gate_inp_sh.row_bytes = (size_t) L.gate_inp_sh.in * 4;
+        M.eh_proj = view(ix.get(B(il, "nextn.eh_proj.weight")));
+        M.enorm = f32(ix.get(B(il, "nextn.enorm.weight"))); M.hnorm = f32(ix.get(B(il, "nextn.hnorm.weight")));
+        M.head_norm = f32(ix.get(B(il, "nextn.hc_head_norm.weight")));
+        M.head_down = view(ix.get(B(il, "nextn.hc_head_down.weight"))); M.head_up = view(ix.get(B(il, "nextn.hc_head_up.weight")));
+        M.loaded = true;
+    }
     w.hc_head.norm = f32(ix.get("output_hc_norm.weight"));
     w.hc_head.down = view(ix.get("output_hc_down.weight"));
     w.hc_head.up = view(ix.get("output_hc_up.weight"));

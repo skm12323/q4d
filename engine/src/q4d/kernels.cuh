@@ -19,6 +19,10 @@ void hc_init_ss(float* R, const float* x0, float* ss, const float* w_next, float
 // y 给定时 R += y*2σ(v[256+s]/4)；y == nullptr 时 y = Σ_k ye[k] + ye[8]*σ(shg)（MoE 汇总）
 void hc_combine_ss(float* R, const float* y, const float* ye, const float* shg, const float* v, float* ss,
                    const float* w_next, float* xw, cudaStream_t st);
+// xn = xw * scale_s（物化 HC 归一化后的输入，供通用 GEMV 用；MTP 层的 HC 权重是 Q5_K）
+void hc_xn(const float* xw, const float* ss, float* xn, cudaStream_t st);
+// MTP 输入：X[s] = [rmsnorm(e)*enorm, rmsnorm(h[s])*hnorm[s]]（4 路，每路 4096）
+void mtp_input(const float* e, const float* h, const float* enorm, const float* hnorm, float* X, cudaStream_t st);
 // 只重算分片（调试：teacher forcing 注入 R 之后）
 void hc_ss(const float* R, float* ss, const float* w_next, float* xw, cudaStream_t st);
 // HC_MIX 后半合一：lo = silu(Σ_s sc_s P_s / 4) -> gate = up·lo（Q8_0 256→8192）-> mixed[d] = mean_s xw*sc_s*σ(gate)

@@ -64,6 +64,7 @@ Decoder::Decoder(const ModelW& w, int max_tail) : w_(w), max_tail_(max_tail) {
     d_logits_ = dalloc(N_VOCAB); d_tv_ = dalloc(256);
     Q4D_CK(cudaMalloc(&d_ti_, 256 * 4)); Q4D_CK(cudaMalloc(&d_tok_, 4));
     Q4D_CK(cudaMalloc(&d_posn_, 2 * 4));
+    d_hlast_ = dalloc(HC * N_EMBD);
     Q4D_CK(cudaMalloc(&qx_mixed_, (N_EMBD / 32) * sizeof(Q8_1Block)));
     Q4D_CK(cudaMalloc(&qx_on_, (GDN_INNER / 32) * sizeof(Q8_1Block)));
     Q4D_CK(cudaMalloc(&qx_o_, (N_HEAD * HEAD_DIM / 32) * sizeof(Q8_1Block)));
@@ -316,6 +317,7 @@ void Decoder::forward() {
     hc_init_ss(d_R_, d_x0_, ss(0), w_.L[0].hc_attn.norm, d_xn_, st_);
     for (int il = 0; il < N_LAYER; ++il) layer(il);
     emit("h_nextn", d_R_, HC * N_EMBD);
+    Q4D_CK(cudaMemcpyAsync(d_hlast_, d_R_, HC * N_EMBD * 4, cudaMemcpyDeviceToDevice, st_));
     hc_mix(w_.hc_head, true, 2 * N_LAYER, -1);
     emit("result_norm", d_mixed_, N_EMBD);
     if (gemv_emulate_q8()) { GemvArgs o; o.w = w_.output; o.x = d_mixed_; o.y = d_logits_; gemv(o, st_); }

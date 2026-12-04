@@ -27,6 +27,14 @@ struct LayerW {
     const uint16_t* ple_conv1d = nullptr;   // F16 [8192][4]
 };
 
+// MTP（blk.40）：一个 QSA 型层 + nextn 输入/输出部件，权重全是 Q5_K（索引器 BF16、norm F32）
+struct MtpW {
+    LayerW L;                         // hc_attn/hc_ffn、attn_q/k/v/out、q/k norm、indexer、ffn 全部同主干字段
+    WView eh_proj, head_down, head_up;
+    const float *enorm = nullptr, *hnorm = nullptr, *head_norm = nullptr;
+    bool loaded = false;
+};
+
 struct ModelW {
     LayerW L[N_LAYER];
     HcW hc_head;
@@ -38,6 +46,7 @@ struct ModelW {
     std::vector<uint32_t> ple_vocab, ple_offset;
     int32_t ple_eos = 248044;
     float ple_scale = 1.f;   // per_layer_token_embd.scale（若存在）
+    MtpW mtp;
 };
 
 // 失败时打印缺失的张量名并 abort

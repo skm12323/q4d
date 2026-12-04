@@ -23,6 +23,7 @@ public:
     // 前向一个 token，返回 argmax；logits 留在设备 logits() 里
     int32_t step(int32_t token);
     const float* logits_dev() const { return d_logits_; }
+    const float* h_dev() const { return d_hlast_; }   // 最近一步最后一层的残差 h_nextn（4×2048）
 
     // 调试：每个阶段结束后回调（名字与 llama.cpp 的 cb 名一致，带 "-il" 后缀）
     std::function<void(const std::string& name, const float* dev, int n)> on_tensor;
@@ -77,6 +78,7 @@ private:
     float *d_x0_, *d_pemb_, *d_pkey_, *d_pval_;
     float* d_logits_; float* d_tv_; int32_t *d_ti_, *d_tok_;
     int32_t* d_posn_ = nullptr;                 // [pos, n_tail]
+    float* d_hlast_ = nullptr;
     float* d_P_ = nullptr;                      // HC 降维按路部分和 [4][260]
     float* d_ss_ = nullptr;                     // HC 平方和分片：[81 个 HC_MIX][4 路][8 片]
     float *h_x0_ = nullptr, *h_pemb_ = nullptr; // pinned 输入

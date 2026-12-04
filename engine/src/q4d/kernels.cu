@@ -190,6 +190,31 @@ __global__ void k_hc_combine_ss(float* R, const float* y, const float* ye, const
     const float t = block_sum(r * r);
     if (threadIdx.x == 0) ss[blockIdx.x] = t;
 }
+__global__ void k_hc_xn(const float* xw, const float* ss, float* xn) {
+    pdl_sync();
+    __shared__ float sc[HC];
+    if (threadIdx.x < HC) {
+        float t = 0.f;
+        for (int p = 0; p < 8; ++p) t += ss[threadIdx.x * 8 + p];
+        sc[threadIdx.x] = 1.f / sqrtf(t / N_EMBD + RMS_EPS);
+    }
+    __syncthreads();
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    xn[i] = xw[i] * sc[i / N_EMBD];
+}
+__global__ void k_mtp_input(const float* e, const float* h, const float* enorm, const float* hnorm, float* X) {
+    pdl_sync();
+    const int s = blockIdx.x;   // 4 路；每块同时算 e 的 norm（冗余，极小）
+    float se = 0.f, sh = 0.f;
+    for (int d = threadIdx.x; d < N_EMBD; d += blockDim.x) { se += e[d] * e[d]; const float v = h[s * N_EMBD + d]; sh += v * v; }
+    se = block_sum(se); sh = block_sum(sh);
+    const float re = 1.f / sqrtf(se / N_EMBD + RMS_EPS), rh = 1.f / sqrtf(sh / N_EMBD + RMS_EPS);
+    float* x = X + (size_t) s * 2 * N_EMBD;
+    for (int d = threadIdx.x; d < N_EMBD; d += blockDim.x) {
+        x[d] = e[d] * re * enorm[d];
+        x[N_EMBD + d] = h[s * N_EMBD + d] * rh * hnorm[s * N_EMBD + d];
+    }
+}
 __global__ void k_hc_ss(const float* R, float* ss, const float* wn, float* xw) {
     pdl_sync();
     const int i = blockIdx.x * 256 + threadIdx.x;
@@ -558,6 +583,10 @@ void hc_init_ss(float* R, const float* x0, float* ss, const float* wn, float* xw
 void hc_combine_ss(float* R, const float* y, const float* ye, const float* shg, const float* v, float* ss,
                    const float* wn, float* xw, cudaStream_t st) {
     q4d_launch(k_hc_combine_ss, 32, 256, 0, st, R, y, ye, shg, v, ss, wn, xw);
+}
+void hc_xn(const float* xw, const float* ss, float* xn, cudaStream_t st) { q4d_launch(k_hc_xn, HC * N_EMBD / 256, 256, 0, st, xw, ss, xn); }
+void mtp_input(const float* e, const float* h, const float* enorm, const float* hnorm, float* X, cudaStream_t st) {
+    q4d_launch(k_mtp_input, HC, 256, 0, st, e, h, enorm, hnorm, X);
 }
 void hc_ss(const float* R, float* ss, const float* wn, float* xw, cudaStream_t st) { q4d_launch(k_hc_ss, 32, 256, 0, st, R, ss, wn, xw); }
 void hc_mix_out_ss(const float* xw, const float* ss, const float* gate, float* mixed, cudaStream_t st) {
