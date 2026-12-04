@@ -76,28 +76,15 @@ __device__ __forceinline__ float row_dot(const uint8_t* row, WType t, int n, con
                                          int part = 0, int nparts = 1) {
     float s = 0.f;
     switch (t) {
-    case WType::Q4_K: {
-        const int nb = n / 256;
-#pragma unroll 4
-        for (int b = part; b < nb; b += nparts) s += dot_q4_K(row + b * 144, x + b * 256, lane);
-        break; }
-    case WType::Q5_K: {
-        const int nb = n / 256;
-#pragma unroll 4
-        for (int b = part; b < nb; b += nparts) s += dot_q5_K(row + b * 176, x + b * 256, lane);
-        break; }
-    case WType::Q6_K: {
-        const int nb = n / 256;
-#pragma unroll 4
-        for (int b = part; b < nb; b += nparts) s += dot_q6_K(row + b * 210, x + b * 256, lane);
-        break; }
-    case WType::Q8_0: {
-        const int nb = n / 32;
-        for (int b = part; b < nb; b += nparts) {
+    case WType::Q4_K: for (int b = part; b < n / 256; b += nparts) s += dot_q4_K(row + b * 144, x + b * 256, lane); break;
+    case WType::Q5_K: for (int b = part; b < n / 256; b += nparts) s += dot_q5_K(row + b * 176, x + b * 256, lane); break;
+    case WType::Q6_K: for (int b = part; b < n / 256; b += nparts) s += dot_q6_K(row + b * 210, x + b * 256, lane); break;
+    case WType::Q8_0:
+        for (int b = part; b < n / 32; b += nparts) {
             const uint8_t* blk = row + b * 34;
             s += h2f(*(const uint16_t*) blk) * (float) ((const int8_t*) (blk + 2))[lane] * x[b * 32 + lane];
         }
-        break; }
+        break;
     case WType::F32: for (int i = lane + 32 * part; i < n; i += 32 * nparts) s += ((const float*) row)[i] * x[i]; break;
     case WType::BF16: for (int i = lane + 32 * part; i < n; i += 32 * nparts) s += bf2f(((const uint16_t*) row)[i]) * x[i]; break;
     case WType::F16: for (int i = lane + 32 * part; i < n; i += 32 * nparts) s += h2f(((const uint16_t*) row)[i]) * x[i]; break;
