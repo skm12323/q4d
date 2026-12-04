@@ -1,6 +1,7 @@
 // QSA 索引器（M1，T=1）：语义见 docs/MODEL-SEMANTICS.md「索引器」。
 // 缓存行布局与 llama.cpp 一致：[raw 128 | pooled 128]，F16；池化键只写在块最后一个成员的行里。
 // 所有长度从设备端 pos_n 推出，便于 CUDA graph 捕获。
+#include "launch.cuh"
 #include "qsa_idx.cuh"
 #include <cuda_fp16.h>
 #include <cmath>
@@ -50,6 +51,7 @@ __device__ __forceinline__ const uint16_t* idx_row(const uint16_t* base, int n_b
 // 1 个块，128 线程
 __global__ void k_idx_prep(const float* kraw, const float* qraw, const float* qnw, const float* knw, const int32_t* pos_n,
                            const uint16_t* ibase, int n_base, uint16_t* itail, float* qi) {
+    pdl_sync();
     __shared__ float x[IDX_DIM];
     __shared__ float sh[32];
     const int t = threadIdx.x;
@@ -86,6 +88,7 @@ __global__ void k_idx_prep(const float* kraw, const float* qraw, const float* qn
 // 每个 warp 算一个块的分数；grid 覆盖最大可能的块数，越界的直接返回
 __global__ void k_idx_score(const float* qi, const int32_t* pos_n, const uint16_t* ibase, int n_base, const uint16_t* itail,
                             float* score) {
+    pdl_sync();
     const int lane = threadIdx.x & 31;
     const int j = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
     const int nv = (pos_n[0] + 1) / KPOOL;
@@ -109,6 +112,7 @@ __global__ void k_idx_score(const float* qi, const int32_t* pos_n, const uint16_
 // 1 个块（1024 线程）：选块并生成 cell 列表。nv <= 512 时全选；否则双调排序取前 512。
 constexpr int SORT_MAX = 4096;
 __global__ void __launch_bounds__(1024) k_idx_select(const float* score, const int32_t* pos_n, int32_t* cells, int32_t* n_cells) {
+    pdl_sync();
     __shared__ float sv[SORT_MAX];
     __shared__ int si[SORT_MAX];
     const int t = threadIdx.x;
@@ -147,14 +151,14 @@ __global__ void __launch_bounds__(1024) k_idx_select(const float* score, const i
 
 void idx_prep(const float* kraw, const float* qraw, const float* qnw, const float* knw, const int32_t* pos_n,
               const uint16_t* ibase, int n_base, uint16_t* itail, float* qi, cudaStream_t st) {
-    k_idx_prep<<<1, IDX_DIM, 0, st>>>(kraw, qraw, qnw, knw, pos_n, ibase, n_base, itail, qi);
+    q4d_launch(k_idx_prep, 1, IDX_DIM, 0, st, kraw, qraw, qnw, knw, pos_n, ibase, n_base, itail, qi);
 }
 void idx_score(const float* qi, const int32_t* pos_n, const uint16_t* ibase, int n_base, const uint16_t* itail, int max_pools,
                float* score, cudaStream_t st) {
-    k_idx_score<<<(max_pools + 7) / 8, 256, 0, st>>>(qi, pos_n, ibase, n_base, itail, score);
+    q4d_launch(k_idx_score, (max_pools + 7) / 8, 256, 0, st, qi, pos_n, ibase, n_base, itail, score);
 }
 void idx_select(const float* score, const int32_t* pos_n, int32_t* cells, int32_t* n_cells, cudaStream_t st) {
-    k_idx_select<<<1, 1024, 0, st>>>(score, pos_n, cells, n_cells);
+    q4d_launch(k_idx_select, 1, 1024, 0, st, score, pos_n, cells, n_cells);
 }
 
 }  // namespace q4d

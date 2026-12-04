@@ -1,3 +1,4 @@
+#include "launch.cuh"
 #include "gemv.cuh"
 #include "kernels.cuh"
 
@@ -6,6 +7,7 @@ namespace q4d {
 constexpr int GEMV_WARPS = 8;
 
 __global__ void __launch_bounds__(32 * GEMV_WARPS) gemv_kernel(GemvArgs a) {
+    pdl_sync();
     float sc4[HC];
     const float* scp = nullptr;
     if (a.xmode == XM_HCNORM) {
@@ -42,6 +44,7 @@ __global__ void __launch_bounds__(32 * GEMV_WARPS) gemv_kernel(GemvArgs a) {
 }
 
 __global__ void __launch_bounds__(32 * GEMV_WARPS) gemv_batch_kernel(const GemvArgs* jobs) {
+    pdl_sync();
     const GemvArgs& a = jobs[blockIdx.y];
     float sc4[HC];
     const float* scp = nullptr;
@@ -81,10 +84,11 @@ __global__ void __launch_bounds__(32 * GEMV_WARPS) gemv_batch_kernel(const GemvA
 void gemv_batch(const GemvArgs* d_jobs, int n_jobs, int max_blocks, cudaStream_t st, int smem_floats) {
     dim3 grid(max_blocks, n_jobs);
     (void) smem_floats;
-    gemv_batch_kernel<<<grid, 32 * GEMV_WARPS, 0, st>>>(d_jobs);
+    q4d_launch(gemv_batch_kernel, grid, 32 * GEMV_WARPS, 0, st, d_jobs);
 }
 
 __global__ void k_xform(GemvArgs a, float* out) {
+    pdl_sync();
     const int n = a.w.in;
     __shared__ float sc[HC];
     if (threadIdx.x < HC) {
@@ -95,7 +99,7 @@ __global__ void k_xform(GemvArgs a, float* out) {
     __syncthreads();
     for (int i = threadIdx.x; i < n; i += blockDim.x) out[i] = a.x[i] * sc[i / N_EMBD];
 }
-static void xform_x(const GemvArgs& a, float* out, cudaStream_t st) { k_xform<<<1, 1024, 0, st>>>(a, out); }
+static void xform_x(const GemvArgs& a, float* out, cudaStream_t st) { q4d_launch(k_xform, 1, 1024, 0, st, a, out); }
 
 static bool g_emulate_q8 = false;
 static float* g_qdq = nullptr;
@@ -116,7 +120,7 @@ void gemv(const GemvArgs& a0, cudaStream_t st) {
         }
         q8_qdq(a.x, g_qdq, a.w.in, st); a.x = g_qdq;
     }
-    gemv_kernel<<<gemv_blocks(a), 32 * GEMV_WARPS, 0, st>>>(a);
+    q4d_launch(gemv_kernel, gemv_blocks(a), 32 * GEMV_WARPS, 0, st, a);
 }
 
 }  // namespace q4d
