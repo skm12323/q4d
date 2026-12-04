@@ -14,6 +14,7 @@
 #include "log.h"
 #include "llama.h"
 
+#include <algorithm>
 #include <clocale>
 #include <cstdio>
 #include <cstdlib>
@@ -190,8 +191,10 @@ int main(int argc, char ** argv) {
                     s += ",\"q\":[";
                     for (size_t j = 0; j < q.size(); ++j) {
                         s += (j ? ",[" : "[");
-                        for (size_t k = 0; k < q[j].size() && k < 10; ++k) {
-                            char b[64]; snprintf(b, sizeof b, "%s[%d,%.4f]", k ? "," : "", q[j][k].id, q[j][k].p);
+                        auto qj = q[j];   // DFlash2 lattice candidates are not sorted: sort before truncating
+                        std::sort(qj.begin(), qj.end(), [](const llama_token_data & a, const llama_token_data & b) { return a.p > b.p; });
+                        for (size_t k = 0; k < qj.size() && k < 10; ++k) {
+                            char b[64]; snprintf(b, sizeof b, "%s[%d,%.4f]", k ? "," : "", qj[k].id, qj[k].p);
                             s += b;
                         }
                         s += "]";

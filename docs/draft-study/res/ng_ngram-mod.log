@@ -1,0 +1,59 @@
+0.01.201.341 W model has unused tensor blk.40.hc_attn_norm.weight (size = 32768 bytes) -- ignoring
+0.01.201.368 W model has unused tensor blk.40.hc_attn_up.weight (size = 1441792 bytes) -- ignoring
+0.01.201.405 W model has unused tensor blk.40.hc_attn_down_inject.weight (size = 1464320 bytes) -- ignoring
+0.01.201.493 W model has unused tensor blk.40.hc_ffn_norm.weight (size = 32768 bytes) -- ignoring
+0.01.201.511 W model has unused tensor blk.40.hc_ffn_up.weight (size = 1441792 bytes) -- ignoring
+0.01.201.546 W model has unused tensor blk.40.hc_ffn_down_inject.weight (size = 1464320 bytes) -- ignoring
+0.01.201.672 W model has unused tensor blk.40.attn_q.weight (size = 11534336 bytes) -- ignoring
+0.01.201.715 W model has unused tensor blk.40.attn_k.weight (size = 720896 bytes) -- ignoring
+0.01.201.756 W model has unused tensor blk.40.attn_v.weight (size = 720896 bytes) -- ignoring
+0.01.201.807 W model has unused tensor blk.40.attn_output.weight (size = 5767168 bytes) -- ignoring
+0.01.201.849 W model has unused tensor blk.40.attn_q_norm.weight (size = 1024 bytes) -- ignoring
+0.01.201.866 W model has unused tensor blk.40.attn_k_norm.weight (size = 1024 bytes) -- ignoring
+0.01.201.885 W model has unused tensor blk.40.indexer.q_proj.weight (size = 2097152 bytes) -- ignoring
+0.01.201.920 W model has unused tensor blk.40.indexer.k_proj.weight (size = 524288 bytes) -- ignoring
+0.01.201.962 W model has unused tensor blk.40.indexer.q_norm.weight (size = 512 bytes) -- ignoring
+0.01.201.979 W model has unused tensor blk.40.indexer.k_norm.weight (size = 512 bytes) -- ignoring
+0.01.201.999 W model has unused tensor blk.40.ffn_gate_inp.weight (size = 2097152 bytes) -- ignoring
+0.01.202.042 W model has unused tensor blk.40.ffn_down_exps.weight (size = 184549376 bytes) -- ignoring
+0.01.202.153 W model has unused tensor blk.40.ffn_gate_exps.weight (size = 184549376 bytes) -- ignoring
+0.01.202.194 W model has unused tensor blk.40.ffn_up_exps.weight (size = 184549376 bytes) -- ignoring
+0.01.202.237 W model has unused tensor blk.40.ffn_gate_inp_shexp.weight (size = 8192 bytes) -- ignoring
+0.01.202.278 W model has unused tensor blk.40.ffn_gate_shexp.weight (size = 720896 bytes) -- ignoring
+0.01.202.319 W model has unused tensor blk.40.ffn_up_shexp.weight (size = 720896 bytes) -- ignoring
+0.01.202.359 W model has unused tensor blk.40.ffn_down_shexp.weight (size = 720896 bytes) -- ignoring
+0.01.202.400 W model has unused tensor blk.40.nextn.eh_proj.weight (size = 5767168 bytes) -- ignoring
+0.01.202.442 W model has unused tensor blk.40.nextn.enorm.weight (size = 8192 bytes) -- ignoring
+0.01.202.460 W model has unused tensor blk.40.nextn.hnorm.weight (size = 32768 bytes) -- ignoring
+0.01.202.479 W model has unused tensor blk.40.nextn.hc_head_norm.weight (size = 32768 bytes) -- ignoring
+0.01.202.496 W model has unused tensor blk.40.nextn.hc_head_down.weight (size = 1441792 bytes) -- ignoring
+0.01.202.539 W model has unused tensor blk.40.nextn.hc_head_up.weight (size = 1441792 bytes) -- ignoring
+0.06.843.054 I cmn          init: llama threadpool init, n_threads = 14
+0.07.094.873 I probe: 25 prompts, n_predict=256, q=0
+0.09.215.199 I probe: prose_en/pe0 n_pred=256 cycles=256 tok/s=161.3
+0.10.807.143 I probe: prose_en/pe1 n_pred=256 cycles=256 tok/s=164.6
+0.12.401.202 I probe: prose_en/pe2 n_pred=256 cycles=256 tok/s=164.4
+0.14.000.358 I probe: prose_en/pe3 n_pred=256 cycles=256 tok/s=163.9
+0.15.588.616 I probe: prose_en/pe4 n_pred=256 cycles=256 tok/s=165.0
+0.17.175.655 I probe: prose_en/pe5 n_pred=256 cycles=256 tok/s=165.1
+0.18.753.876 I probe: prose_en/pe6 n_pred=256 cycles=256 tok/s=166.2
+0.20.357.154 I probe: prose_en/pe7 n_pred=256 cycles=256 tok/s=165.9
+0.21.918.323 I probe: prose_zh/pz0 n_pred=256 cycles=256 tok/s=167.9
+0.23.472.050 I probe: prose_zh/pz1 n_pred=256 cycles=256 tok/s=168.6
+0.25.051.508 I probe: prose_zh/pz2 n_pred=256 cycles=256 tok/s=165.7
+0.26.671.320 I probe: prose_zh/pz3 n_pred=256 cycles=256 tok/s=164.1
+0.28.209.998 I probe: prose_zh/pz4 n_pred=256 cycles=256 tok/s=170.3
+0.29.810.743 I probe: prose_zh/pz5 n_pred=256 cycles=256 tok/s=163.3
+0.31.352.398 I probe: code/c0 n_pred=256 cycles=256 tok/s=170.6
+0.32.910.240 I probe: code/c1 n_pred=256 cycles=256 tok/s=166.7
+0.34.503.517 I probe: code/c2 n_pred=256 cycles=256 tok/s=164.5
+0.36.108.335 I probe: code/c3 n_pred=256 cycles=256 tok/s=163.4
+0.37.695.165 I probe: code/c4 n_pred=256 cycles=256 tok/s=165.1
+0.39.230.995 I probe: code/c5 n_pred=256 cycles=256 tok/s=170.7
+0.40.137.029 I probe: agent/a0 n_pred=114 cycles=106 tok/s=139.8
+0.40.950.951 I probe: agent/a1 n_pred=114 cycles=114 tok/s=155.5
+0.41.365.281 I probe: agent/a2 n_pred=55 cycles=55 tok/s=158.7
+0.41.999.916 I probe: agent/a3 n_pred=86 cycles=86 tok/s=153.8
+0.43.101.064 I probe: agent/a4 n_pred=161 cycles=161 tok/s=157.9
+0.43.101.180 I probe: total n_pred=5650 cycles=5642 E(raw)=1.001 tok/s=164.5
+exit 0

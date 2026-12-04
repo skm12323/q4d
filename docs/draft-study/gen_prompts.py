@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Render the draft-study prompt set with the Qwen4 chat template (thinking off) -> prompts.jsonl.
-usage: python gen_prompts.py <chat_template.jinja> <out.jsonl>
+usage: python gen_prompts.py <chat_template.jinja> <out.jsonl> [think]   (think: reasoning_effort=high, cat prefixed think_)
 """
 import json, sys
 import jinja2
@@ -61,9 +61,13 @@ def main():
     def raise_exception(m):
         raise RuntimeError(m)
     out = open(sys.argv[2], "w", encoding="utf-8")
+    think = len(sys.argv) > 3 and sys.argv[3] == "think"
     def emit(pid, cat, msgs, tools=None):
-        text = tpl.render(messages=msgs, tools=tools, add_generation_prompt=True, enable_thinking=False,
-                          raise_exception=raise_exception)
+        kw = {"reasoning_effort": "high"} if think else {"enable_thinking": False}
+        if think:
+            cat = "think_" + cat
+        text = tpl.render(messages=msgs, tools=tools, add_generation_prompt=True,
+                          raise_exception=raise_exception, **kw)
         out.write(json.dumps({"id": pid, "cat": cat, "text": text}, ensure_ascii=False) + "\n")
     for i, p in enumerate(PROSE_EN): emit(f"pe{i}", "prose_en", [{"role": "user", "content": p}])
     for i, p in enumerate(PROSE_ZH): emit(f"pz{i}", "prose_zh", [{"role": "user", "content": p}])

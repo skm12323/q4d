@@ -1,0 +1,77 @@
+{
+ "tag": "df2-mixed-n7",
+ "url": "http://127.0.0.1:8090",
+ "n": 256,
+ "results": {
+  "code": {
+   "median_tps": 279.60066446275556,
+   "runs": [
+    {
+     "tps": 274.0152911278147,
+     "n": 256,
+     "draft_n": 388,
+     "draft_n_accepted": 199
+    },
+    {
+     "tps": 285.91835293088735,
+     "n": 256,
+     "draft_n": 388,
+     "draft_n_accepted": 199
+    },
+    {
+     "tps": 289.2451835005473,
+     "n": 256,
+     "draft_n": 388,
+     "draft_n_accepted": 199
+    },
+    {
+     "tps": 279.4970806255912,
+     "n": 256,
+     "draft_n": 388,
+     "draft_n_accepted": 199
+    },
+    {
+     "tps": 279.60066446275556,
+     "n": 256,
+     "draft_n": 388,
+     "draft_n_accepted": 199
+    }
+   ]
+  },
+  "prose": {
+   "median_tps": 135.04424685029153,
+   "runs": [
+    {
+     "tps": 132.64255173059516,
+     "n": 256,
+     "draft_n": 931,
+     "draft_n_accepted": 119
+    },
+    {
+     "tps": 132.81609710262984,
+     "n": 256,
+     "draft_n": 931,
+     "draft_n_accepted": 119
+    },
+    {
+     "tps": 135.04424685029153,
+     "n": 256,
+     "draft_n": 931,
+     "draft_n_accepted": 119
+    },
+    {
+     "tps": 136.1553259958961,
+     "n": 256,
+     "draft_n": 931,
+     "draft_n_accepted": 119
+    },
+    {
+     "tps": 136.5502062979097,
+     "n": 256,
+     "draft_n": 931,
+     "draft_n_accepted": 119
+    }
+   ]
+  }
+ }
+}

@@ -1,0 +1,54 @@
+0.08.210.442 I cmn          init: llama threadpool init, n_threads = 14
+0.08.436.292 I common_speculative_init_result: creating MTP draft context against the target model '/home/ubuntu/models/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf'
+0.08.505.386 I probe: 25 prompts, n_predict=256, q=0
+0.11.201.952 I probe: prose_en/pe0 n_pred=256 cycles=137 tok/s=127.6
+0.13.304.065 I probe: prose_en/pe1 n_pred=257 cycles=146 tok/s=124.7
+0.15.270.514 I probe: prose_en/pe2 n_pred=256 cycles=138 tok/s=133.2
+0.17.240.243 I probe: prose_en/pe3 n_pred=257 cycles=133 tok/s=133.2
+0.19.261.806 I probe: prose_en/pe4 n_pred=256 cycles=145 tok/s=129.2
+0.21.303.099 I probe: prose_en/pe5 n_pred=256 cycles=146 tok/s=128.0
+0.23.245.691 I probe: prose_en/pe6 n_pred=258 cycles=139 tok/s=135.7
+0.25.002.361 I probe: prose_en/pe7 n_pred=256 cycles=123 tok/s=151.8
+0.26.881.732 I probe: prose_zh/pz0 n_pred=256 cycles=136 tok/s=139.4
+0.28.901.110 I probe: prose_zh/pz1 n_pred=256 cycles=150 tok/s=129.3
+0.30.884.986 I probe: prose_zh/pz2 n_pred=256 cycles=146 tok/s=131.6
+0.32.803.872 I probe: prose_zh/pz3 n_pred=256 cycles=140 tok/s=136.1
+0.34.808.850 I probe: prose_zh/pz4 n_pred=257 cycles=147 tok/s=131.0
+0.36.940.974 I probe: prose_zh/pz5 n_pred=257 cycles=146 tok/s=123.1
+0.38.495.062 I probe: code/c0 n_pred=256 cycles=103 tok/s=169.9
+0.39.940.926 I probe: code/c1 n_pred=258 cycles=93 tok/s=183.7
+0.41.369.622 I probe: code/c2 n_pred=257 cycles=92 tok/s=185.6
+0.42.985.835 I probe: code/c3 n_pred=256 cycles=98 tok/s=162.7
+0.44.537.582 I probe: code/c4 n_pred=256 cycles=103 tok/s=169.5
+0.45.988.619 E init: the tokens of sequence 0 in the input batch have inconsistent sequence positions:
+ - the last position stored in the memory module of the context (i.e. the KV cache) for sequence 0 is X = 305
+ - the tokens for sequence 0 in the input batch have a starting position of Y = 273
+ for M-RoPE, it is required that the position satisfies: X < Y
+0.45.988.697 E decode: failed to initialize batch
+0.45.988.776 E init: the tokens of sequence 0 in the input batch have inconsistent sequence positions:
+ - the last position stored in the memory module of the context (i.e. the KV cache) for sequence 0 is X = 275
+ - the tokens for sequence 0 in the input batch have a starting position of Y = 273
+ for M-RoPE, it is required that the position satisfies: X < Y
+0.45.988.812 E decode: failed to initialize batch
+0.45.988.845 E spec      process: llama_process(ctx_dft) head=0 failed rc=-1 (pos=273)
+0.45.988.876 E spec process failed
+0.45.988.947 I probe: code/c5 n_pred=223 cycles=85 tok/s=157.6
+0.46.719.757 E init: the tokens of sequence 0 in the input batch have inconsistent sequence positions:
+ - the last position stored in the memory module of the context (i.e. the KV cache) for sequence 0 is X = 539
+ - the tokens for sequence 0 in the input batch have a starting position of Y = 481
+ for M-RoPE, it is required that the position satisfies: X < Y
+0.46.719.837 E decode: failed to initialize batch
+0.46.719.918 E init: the tokens of sequence 0 in the input batch have inconsistent sequence positions:
+ - the last position stored in the memory module of the context (i.e. the KV cache) for sequence 0 is X = 483
+ - the tokens for sequence 0 in the input batch have a starting position of Y = 481
+ for M-RoPE, it is required that the position satisfies: X < Y
+0.46.719.953 E decode: failed to initialize batch
+0.46.719.985 E spec      process: llama_process(ctx_dft) head=0 failed rc=-1 (pos=481)
+0.46.720.015 E spec process failed
+0.46.720.082 I probe: agent/a0 n_pred=90 cycles=29 tok/s=148.1
+0.47.801.903 I probe: agent/a1 n_pred=155 cycles=65 tok/s=159.3
+0.48.263.591 I probe: agent/a2 n_pred=47 cycles=20 tok/s=143.4
+0.48.866.789 I probe: agent/a3 n_pred=86 cycles=30 tok/s=176.0
+0.49.904.734 I probe: agent/a4 n_pred=161 cycles=59 tok/s=178.3
+0.49.904.765 I probe: total n_pred=5635 cycles=2749 E(raw)=2.050 tok/s=143.5
+exit 0

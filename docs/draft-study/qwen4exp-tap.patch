@@ -1,0 +1,33 @@
+--- /home/ubuntu/src/llama.cpp/src/models/qwen4exp.cpp	2026-12-04 15:15:12.627764723 +0800
++++ src/models/qwen4exp.cpp	2026-12-04 21:35:52.270251823 +0800
+@@ -1,3 +1,5 @@
++#include <string>
++#include <cstdlib>
+ #include "models.h"
+ #include "llama-impl.h"
+ #include "llama-memory-hybrid-idx.h"
+@@ -505,7 +507,10 @@
+     ggml_build_forward_expand(gf, res_hc);
+ 
+     for (int il = 0; il < n_layer; ++il) {
+-        if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
++        // draft-study patch: env QWEN4_TAP=mixed taps the hc-mixed, normed attention input (vLLM/SGLang block-input)
++        static const bool tap_mixed = getenv("QWEN4_TAP") && std::string(getenv("QWEN4_TAP")) == "mixed";
++        const bool want_tap = (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il];
++        if (want_tap && !tap_mixed) {
+             res->t_layer_inp[il] = hc_stream_mean(ctx0, res_hc);
+             cb(res->t_layer_inp[il], "layer_inp", il);
+             ggml_build_forward_expand(gf, res->t_layer_inp[il]);
+@@ -524,6 +529,12 @@
+                 il);
+         ggml_tensor * cur = attn_mix.cur;
+ 
++        if (want_tap && tap_mixed) {
++            res->t_layer_inp[il] = ggml_cont(ctx0, attn_mix.cur);
++            cb(res->t_layer_inp[il], "layer_inp", il);
++            ggml_build_forward_expand(gf, res->t_layer_inp[il]);
++        }
++
+         ggml_build_forward_expand(gf, cur);
+ 
+         if (hparams.is_recr(il)) {

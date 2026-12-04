@@ -1,0 +1,56 @@
+0.01.573.762 W model has unused tensor blk.40.hc_attn_norm.weight (size = 32768 bytes) -- ignoring
+0.01.573.789 W model has unused tensor blk.40.hc_attn_up.weight (size = 1441792 bytes) -- ignoring
+0.01.573.842 W model has unused tensor blk.40.hc_attn_down_inject.weight (size = 1464320 bytes) -- ignoring
+0.01.573.981 W model has unused tensor blk.40.hc_ffn_norm.weight (size = 32768 bytes) -- ignoring
+0.01.574.007 W model has unused tensor blk.40.hc_ffn_up.weight (size = 1441792 bytes) -- ignoring
+0.01.574.059 W model has unused tensor blk.40.hc_ffn_down_inject.weight (size = 1464320 bytes) -- ignoring
+0.01.574.244 W model has unused tensor blk.40.attn_q.weight (size = 11534336 bytes) -- ignoring
+0.01.574.303 W model has unused tensor blk.40.attn_k.weight (size = 720896 bytes) -- ignoring
+0.01.574.360 W model has unused tensor blk.40.attn_v.weight (size = 720896 bytes) -- ignoring
+0.01.574.490 W model has unused tensor blk.40.attn_output.weight (size = 5767168 bytes) -- ignoring
+0.01.574.548 W model has unused tensor blk.40.attn_q_norm.weight (size = 1024 bytes) -- ignoring
+0.01.574.569 W model has unused tensor blk.40.attn_k_norm.weight (size = 1024 bytes) -- ignoring
+0.01.574.588 W model has unused tensor blk.40.indexer.q_proj.weight (size = 2097152 bytes) -- ignoring
+0.01.574.649 W model has unused tensor blk.40.indexer.k_proj.weight (size = 524288 bytes) -- ignoring
+0.01.574.720 W model has unused tensor blk.40.indexer.q_norm.weight (size = 512 bytes) -- ignoring
+0.01.574.742 W model has unused tensor blk.40.indexer.k_norm.weight (size = 512 bytes) -- ignoring
+0.01.574.761 W model has unused tensor blk.40.ffn_gate_inp.weight (size = 2097152 bytes) -- ignoring
+0.01.574.814 W model has unused tensor blk.40.ffn_down_exps.weight (size = 184549376 bytes) -- ignoring
+0.01.574.913 W model has unused tensor blk.40.ffn_gate_exps.weight (size = 184549376 bytes) -- ignoring
+0.01.574.970 W model has unused tensor blk.40.ffn_up_exps.weight (size = 184549376 bytes) -- ignoring
+0.01.575.028 W model has unused tensor blk.40.ffn_gate_inp_shexp.weight (size = 8192 bytes) -- ignoring
+0.01.575.086 W model has unused tensor blk.40.ffn_gate_shexp.weight (size = 720896 bytes) -- ignoring
+0.01.575.145 W model has unused tensor blk.40.ffn_up_shexp.weight (size = 720896 bytes) -- ignoring
+0.01.575.203 W model has unused tensor blk.40.ffn_down_shexp.weight (size = 720896 bytes) -- ignoring
+0.01.575.262 W model has unused tensor blk.40.nextn.eh_proj.weight (size = 5767168 bytes) -- ignoring
+0.01.575.323 W model has unused tensor blk.40.nextn.enorm.weight (size = 8192 bytes) -- ignoring
+0.01.575.347 W model has unused tensor blk.40.nextn.hnorm.weight (size = 32768 bytes) -- ignoring
+0.01.575.370 W model has unused tensor blk.40.nextn.hc_head_norm.weight (size = 32768 bytes) -- ignoring
+0.01.575.389 W model has unused tensor blk.40.nextn.hc_head_down.weight (size = 1441792 bytes) -- ignoring
+0.01.575.482 W model has unused tensor blk.40.nextn.hc_head_up.weight (size = 1441792 bytes) -- ignoring
+0.07.105.595 I cmn          init: llama threadpool init, n_threads = 14
+0.07.863.293 I router_dump: pe0 n_tok=317 n_gen=257 layers=40
+0.07.994.532 I router_dump: pe1 n_tok=303 n_gen=259 layers=40
+0.08.112.159 I router_dump: pe2 n_tok=296 n_gen=257 layers=40
+0.08.232.288 I router_dump: pe3 n_tok=294 n_gen=257 layers=40
+0.08.342.372 I router_dump: pe4 n_tok=295 n_gen=257 layers=40
+0.08.478.206 I router_dump: pe5 n_tok=304 n_gen=259 layers=40
+0.08.658.630 I router_dump: pe6 n_tok=304 n_gen=257 layers=40
+0.08.783.159 I router_dump: pe7 n_tok=305 n_gen=258 layers=40
+0.08.931.186 I router_dump: pz0 n_tok=307 n_gen=257 layers=40
+0.09.083.264 I router_dump: pz1 n_tok=304 n_gen=259 layers=40
+0.09.216.866 I router_dump: pz2 n_tok=291 n_gen=257 layers=40
+0.09.334.915 I router_dump: pz3 n_tok=292 n_gen=257 layers=40
+0.09.448.521 I router_dump: pz4 n_tok=293 n_gen=261 layers=40
+0.09.590.152 I router_dump: pz5 n_tok=293 n_gen=257 layers=40
+0.09.703.181 I router_dump: c0 n_tok=323 n_gen=257 layers=40
+0.09.823.347 I router_dump: c1 n_tok=302 n_gen=257 layers=40
+0.09.960.724 I router_dump: c2 n_tok=300 n_gen=259 layers=40
+0.10.087.299 I router_dump: c3 n_tok=305 n_gen=257 layers=40
+0.10.213.049 I router_dump: c4 n_tok=304 n_gen=257 layers=40
+0.10.350.131 I router_dump: c5 n_tok=307 n_gen=257 layers=40
+0.10.532.498 I router_dump: a0 n_tok=506 n_gen=115 layers=40
+0.10.736.954 I router_dump: a1 n_tok=517 n_gen=115 layers=40
+0.10.899.051 I router_dump: a2 n_tok=438 n_gen=46 layers=40
+0.11.091.966 I router_dump: a3 n_tok=576 n_gen=87 layers=40
+0.11.282.307 I router_dump: a4 n_tok=653 n_gen=162 layers=40
