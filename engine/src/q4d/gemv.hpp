@@ -18,7 +18,12 @@ void gemv(const GemvArgs& a, cudaStream_t st);
 // jobs 数组需在设备内存里（指针在 CUDA graph 捕获后不能变，所以由调用方预先建好并保持存活）。
 void gemv_batch(const GemvArgs* d_jobs, int n_jobs, int max_blocks, cudaStream_t st);
 // 每行分给几个 warp（按输入长度）；一个块 8 个 warp，处理 8/wpr 行
-inline int gemv_wpr(int in) { return in >= 8192 ? 8 : in >= 4096 ? 4 : in >= 2048 ? 2 : 1; }
+#ifdef __CUDACC__
+#define Q4D_HD __host__ __device__
+#else
+#define Q4D_HD
+#endif
+Q4D_HD inline int gemv_wpr(int in) { return in >= 8192 ? 8 : in >= 4096 ? 4 : in >= 2048 ? 2 : 1; }
 inline int gemv_blocks(const GemvArgs& a) {
     const int rows = a.nrows < 0 ? a.w.out - a.r0 : a.nrows;
     const int rpb = 8 / gemv_wpr(a.w.in);
