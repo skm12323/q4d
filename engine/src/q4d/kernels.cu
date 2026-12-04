@@ -334,7 +334,37 @@ __global__ void __launch_bounds__(256) k_gdn_recur(const float* S, const float* 
     for (int i = t; i < GDN_ROWS * GDN_S; i += 256) obase[i] = M[i / GDN_S][i % GDN_S];
     (void) part;
 }
-__global__ void k_gdn_out_norm(const float* o, const float* z, const float* w, float* on, Q8_1Block* q) {
+// 多行版（M3 verify）：状态片只读一次，按行顺序推进，每行都把状态写到自己的快照槽。每步运算与单行 kernel 相同 -> 逐位一致。
+__global__ void __launch_bounds__(256) k_gdn_recur_rows(const float* S, GdnRows gr) {
+    pdl_sync();
+    const int h = blockIdx.x, j0 = blockIdx.y * GDN_ROWS, kh = h % GDN_HK, t = threadIdx.x;
+    __shared__ float q[GDN_S], k[GDN_S];
+    __shared__ float M[GDN_ROWS][GDN_S + 1];
+    const float* base = S + (size_t) h * GDN_S * GDN_S + (size_t) j0 * GDN_S;
+    for (int i = t; i < GDN_ROWS * GDN_S; i += 256) M[i / GDN_S][i % GDN_S] = base[i];
+    const int row = t / 8, pt = t % 8, j = j0 + row;
+    for (int r = 0; r < gr.n; ++r) {
+        const float* c = gr.c + r * gr.sc;
+        __syncthreads();
+        if (t < GDN_S) { q[t] = c[kh * GDN_S + t]; k[t] = c[GDN_HK * GDN_S + kh * GDN_S + t]; }
+        const float e = expf(gr.g[r * gr.sb + h]);
+        for (int i = t; i < GDN_ROWS * GDN_S; i += 256) M[i / GDN_S][i % GDN_S] *= e;
+        __syncthreads();
+        float dk = 0.f;
+        for (int i = pt; i < GDN_S; i += 8) dk += M[row][i] * k[i];
+        dk += __shfl_xor_sync(0xffffffffu, dk, 1); dk += __shfl_xor_sync(0xffffffffu, dk, 2); dk += __shfl_xor_sync(0xffffffffu, dk, 4);
+        const float d = (c[2 * GDN_HK * GDN_S + h * GDN_S + j] - dk) * gr.beta[r * gr.sb + h];
+        float acc = 0.f;
+        for (int i = pt; i < GDN_S; i += 8) { const float m = M[row][i] + k[i] * d; M[row][i] = m; acc += m * q[i]; }
+        acc += __shfl_xor_sync(0xffffffffu, acc, 1); acc += __shfl_xor_sync(0xffffffffu, acc, 2); acc += __shfl_xor_sync(0xffffffffu, acc, 4);
+        if (pt == 0) gr.o[r * gr.so + h * GDN_S + j] = acc * (1.f / sqrtf((float) GDN_S));
+        __syncthreads();
+        float* obase = gr.So[r] + (size_t) h * GDN_S * GDN_S + (size_t) j0 * GDN_S;
+        for (int i = t; i < GDN_ROWS * GDN_S; i += 256) obase[i] = M[i / GDN_S][i % GDN_S];
+    }
+}
+__global__ void k_gdn_out_norm(const float* o, const float* z, const float* w, float* on, Q8_1Block* q, size_t so, size_t sz, size_t sq) {
+    o += blockIdx.y * so; z += blockIdx.y * sz; on += blockIdx.y * so; if (q) q += blockIdx.y * sq;
     pdl_sync();
     const int h = blockIdx.x, i = threadIdx.x;
     const float x = o[h * GDN_S + i];
@@ -468,17 +498,26 @@ __global__ void k_router(const float* l, int32_t* ids, float* wout) {
 // umap[r*8+k] = 槽号，uw[u*VMAX + r] = 行 r 对该专家的路由权重（没选为 0）。1 个线程串行即可（≤ 32 项）。
 __global__ void k_moe_union(const int32_t* ids, const float* rw, int T, int vmax, int umax, int32_t* uids, int32_t* umap, float* uw) {
     pdl_sync();
-    if (threadIdx.x != 0) return;
-    int n = 0;
-    for (int u = 0; u < umax; ++u) uids[u] = -1;
-    for (int i = 0; i < umax * vmax; ++i) uw[i] = 0.f;
-    for (int r = 0; r < T; ++r)
-        for (int k = 0; k < TOPK; ++k) {
-            const int e = ids[r * 8 + k];
-            int u = 0; while (u < n && uids[u] != e) ++u;
-            if (u == n) uids[n++] = e;
-            umap[r * 8 + k] = u; uw[u * vmax + r] = rw[r * 8 + k];
+    __shared__ int su[64], sm[64]; __shared__ float sw[64]; __shared__ int sn;
+    const int t = threadIdx.x;   // 32 线程；T*8 <= 32
+    const int nin = T * TOPK;
+    if (t < nin) { su[t] = ids[(t / TOPK) * 8 + t % TOPK]; sw[t] = rw[(t / TOPK) * 8 + t % TOPK]; }
+    __syncwarp();
+    if (t == 0) {   // 首次出现顺序去重（smem 上串行，≤ 32 项）
+        int n = 0; int uu[32];
+        for (int i = 0; i < nin; ++i) {
+            int u = 0; while (u < n && uu[u] != su[i]) ++u;
+            if (u == n) uu[n++] = su[i];
+            sm[i] = u;
         }
+        for (int u = 0; u < n; ++u) su[32 + u] = uu[u];
+        sn = n;
+    }
+    __syncwarp();
+    for (int u = t; u < umax; u += 32) uids[u] = u < sn ? su[32 + u] : -1;
+    for (int i = t; i < umax * vmax; i += 32) uw[i] = 0.f;
+    __syncwarp();
+    if (t < nin) { umap[(t / TOPK) * 8 + t % TOPK] = sm[t]; uw[sm[t] * vmax + t / TOPK] = sw[t]; }
 }
 // ye[r][k] = yd[umap[r][k]][r]（逐位拷贝），块 (r, k)
 __global__ void k_moe_gather(const float* yd, const int32_t* umap, int vmax, float* ye, size_t ye_stride) {
@@ -648,8 +687,12 @@ void gdn_gates(const float* ba, const float* dt, const float* a, float* beta, fl
 void gdn_recur(float* S, const float* c, const float* beta, const float* g, float* o, cudaStream_t st, float* S_out) {
     q4d_launch(k_gdn_recur, dim3(GDN_HV, GDN_S / GDN_ROWS), 256, 0, st, (const float*) S, c, beta, g, o, S_out ? S_out : S);
 }
-void gdn_out_norm(const float* o, const float* z, const float* w, float* on, cudaStream_t st, Q8_1Block* q) {
-    q4d_launch(k_gdn_out_norm, GDN_HV, GDN_S, 0, st, o, z, w, on, q);
+void gdn_out_norm(const float* o, const float* z, const float* w, float* on, cudaStream_t st, Q8_1Block* q,
+                  int rows, size_t so, size_t sz, size_t sq) {
+    q4d_launch(k_gdn_out_norm, dim3(GDN_HV, rows), GDN_S, 0, st, o, z, w, on, q, so, sz, sq);
+}
+void gdn_recur_rows(const float* S, const GdnRows& gr, cudaStream_t st) {
+    q4d_launch(k_gdn_recur_rows, dim3(GDN_HV, GDN_S / GDN_ROWS), 256, 0, st, S, gr);
 }
 void qsa_prep(const float* qg, const float* k, const float* v, const float* qnw, const float* knw, const int32_t* pos_n,
               float* qn, float* gate, uint16_t* kd, uint16_t* vd, cudaStream_t st, float* kf, int r) {

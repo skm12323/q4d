@@ -111,15 +111,18 @@ void Decoder::verify_forward(int T) {
         }
         hc_mix_v(L.hc_attn, false, 2 * il, T);
         gemv2_batch(bv_attn_[il].d, (int) bv_attn_[il].h.size(), bv_attn_[il].total, T, st_);
-        for (int r = 0; r < T; ++r) {
-            if (!is_qsa(il)) {
-                float* qkvz = v_qkvz_ + r * SQKVZ;
-                gdn_pre(qkvz, r == 0 ? d_cs_[il] : cs_slot_[il][r - 1], L.ssm_conv1d, v_c_ + r * SC, v_ba_ + r * SBA, L.ssm_dt, L.ssm_a,
-                        v_beta_ + r * SG, v_g_ + r * SG, st_, cs_slot_[il][r]);
-                gdn_recur(r == 0 ? d_S_[il] : S_slot_[il][r - 1], v_c_ + r * SC, v_beta_ + r * SG, v_g_ + r * SG, v_o_ + r * SO, st_,
-                          S_slot_[il][r]);
-                gdn_out_norm(v_o_ + r * SO, qkvz + GDN_QKV, L.ssm_norm, v_on_ + r * SO, st_, v_qon_ + r * QON);
-            } else {
+        if (!is_qsa(il)) {
+            for (int r = 0; r < T; ++r)
+                gdn_pre(v_qkvz_ + r * SQKVZ, r == 0 ? d_cs_[il] : cs_slot_[il][r - 1], L.ssm_conv1d, v_c_ + r * SC, v_ba_ + r * SBA,
+                        L.ssm_dt, L.ssm_a, v_beta_ + r * SG, v_g_ + r * SG, st_, cs_slot_[il][r]);
+            static_assert(VMAX <= 4, "GdnRows::So");
+            GdnRows gr; gr.n = T; gr.c = v_c_; gr.beta = v_beta_; gr.g = v_g_; gr.o = v_o_; gr.sc = SC; gr.sb = SG; gr.so = SO;
+            for (int r = 0; r < T; ++r) gr.So[r] = S_slot_[il][r];
+            gdn_recur_rows(d_S_[il], gr, st_);
+            gdn_out_norm(v_o_, v_qkvz_ + GDN_QKV, L.ssm_norm, v_on_, st_, v_qon_, T, SO, SQKVZ, QON);
+        }
+        for (int r = 0; r < T && is_qsa(il); ++r) {
+            {
                 idx_prep(v_kraw_ + r * SKR, v_qraw_ + r * SQR, L.idx_q_norm, L.idx_k_norm, d_posn_, idx_base_[il], n_base_,
                          idx_tail_[il], v_qi_ + r * SQR, st_, r);
                 idx_score(v_qi_ + r * SQR, d_posn_, idx_base_[il], n_base_, idx_tail_[il], (n_base_ + max_tail_) / KPOOL,

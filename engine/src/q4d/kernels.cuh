@@ -43,7 +43,12 @@ void gdn_conv(const float* qkv, float* cs, const float* w, float* c, cudaStream_
 void gdn_gates(const float* ba, const float* dt, const float* a, float* beta, float* g, cudaStream_t st);
 // 递归：S[32][128][128]（转置存放），q/k=c[0:2048]/c[2048:4096]，v=c[4096:8192] -> o[32][128]
 void gdn_recur(float* S, const float* c, const float* beta, const float* g, float* o, cudaStream_t st, float* S_out = nullptr);
-void gdn_out_norm(const float* o, const float* z, const float* w, float* on, cudaStream_t st, Q8_1Block* q = nullptr); // rmsnorm*w*sigmoid(z)
+void gdn_out_norm(const float* o, const float* z, const float* w, float* on, cudaStream_t st, Q8_1Block* q = nullptr,
+                  int rows = 1, size_t so = 0, size_t sz = 0, size_t sq = 0);   // rmsnorm*w*sigmoid(z)；多行：各指针行距
+// M3 verify 多行 GDN 递推：行 r 读 c/beta/g 的第 r 行，o 写第 r 行，状态写快照 So[r]
+struct GdnRows { int n = 1; const float* c = nullptr; const float* beta = nullptr; const float* g = nullptr; float* o = nullptr;
+                 float* So[4] = {}; size_t sc = 0, sb = 0, so = 0; };
+void gdn_recur_rows(const float* S, const GdnRows& gr, cudaStream_t st);
 
 // ---- QSA（≤ 2051 个可见 cell 时等价于全注意力；M1 只做这一段）
 // qg[8192]、k[512]、v[512] -> qn[16][256]（norm+rope）、gate[4096]；k/v norm+rope 后写 f16 到 tail 槽
