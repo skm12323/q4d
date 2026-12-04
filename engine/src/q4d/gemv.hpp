@@ -10,13 +10,11 @@ struct GemvArgs {
     WView w; const float* x; float* y; int r0 = 0; int nrows = -1; int mode = 0;
     const int32_t* mat_ids = nullptr; int mat_slot = 0; int mat = 0;
     const float* y_scale = nullptr; int y_scale_idx = 0;   // 输出乘以 y_scale[idx]（专家路由权重）
-    // 输入变换（非 0 时先在 smem 里物化 x）：
-    //   1 SILU_MUL: x = silu(x[i]) * x2[i]
-    //   2 SILU_Q  : x = silu(x[i] / 4)
-    //   3 HCNORM  : x = x[i] * x2[i] * scale(stream)，scale 由 x3 里每路 8 个平方和分片算出（RMS，eps 1e-6）
+    // xmode = XM_HCNORM：x 是 R*w（8192 = 4 路 x 2048），每路再乘 RMS 缩放 scale_s（由 x3 里每路 8 个平方和分片算出）。
+    // 缩放因子在点积外按路相乘，不物化输入。仅支持 Q8_0 权重。
     int xmode = 0; const float* x2 = nullptr; const float* x3 = nullptr;
 };
-enum { XM_PLAIN = 0, XM_SILU_MUL = 1, XM_SILU_Q = 2, XM_HCNORM = 3 };
+enum { XM_PLAIN = 0, XM_HCNORM = 3 };
 
 void gemv(const GemvArgs& a, cudaStream_t st);
 

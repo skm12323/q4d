@@ -11,13 +11,15 @@ void hc_mix_out(const float* xn, const float* gate, float* mixed, cudaStream_t s
 void hc_combine(float* R, const float* y, const float* inj, cudaStream_t st);              // R[s] += y*2*sigmoid(inj[s])
 void hc_init(float* R, const float* x0, cudaStream_t st);
 // ---- HC 融合版：ss = 每路 8 个平方和分片（[4][8]），由产出 R 的 kernel 写，供下一次 HC_MIX 的归一化用
-void hc_init_ss(float* R, const float* x0, float* ss, cudaStream_t st);
+// 以下 *_ss kernel 同时写出 xw = R * w_next（下一次 HC_MIX 的归一化权重），供降维矩阵乘与 mix_out 使用
+void hc_init_ss(float* R, const float* x0, float* ss, const float* w_next, float* xw, cudaStream_t st);
 // y 给定时 R += y*2σ(v[256+s]/4)；y == nullptr 时 y = Σ_k ye[k] + ye[8]*σ(shg)（MoE 汇总）
-void hc_combine_ss(float* R, const float* y, const float* ye, const float* shg, const float* v, float* ss, cudaStream_t st);
+void hc_combine_ss(float* R, const float* y, const float* ye, const float* shg, const float* v, float* ss,
+                   const float* w_next, float* xw, cudaStream_t st);
 // 只重算分片（调试：teacher forcing 注入 R 之后）
-void hc_ss(const float* R, float* ss, cudaStream_t st);
+void hc_ss(const float* R, float* ss, const float* w_next, float* xw, cudaStream_t st);
 // mixed = mean_s (R*w*scale_s) * σ(gate)，scale 由 ss 算
-void hc_mix_out_ss(const float* R, const float* w, const float* ss, const float* gate, float* mixed, cudaStream_t st);
+void hc_mix_out_ss(const float* xw, const float* ss, const float* gate, float* mixed, cudaStream_t st);
 // GDN 前处理合一：gates + conv + silu + q/k 的 l2 norm
 void gdn_pre(const float* qkv, float* cs, const float* convw, float* c, const float* ba, const float* dt, const float* a,
              float* beta, float* g, cudaStream_t st);
@@ -49,7 +51,8 @@ void moe_combine(const float* ye, const float* ysh, const float* sh_gate, float*
 
 // ---- PLE（第 1 层）
 void ple_apply(float* R, const float* key, const float* value, const float* nk, const float* nq, const float* nc,
-               const uint16_t* convw, float* hist, cudaStream_t st, float* ss = nullptr);
+               const uint16_t* convw, float* hist, cudaStream_t st, float* ss = nullptr, const float* w_next = nullptr,
+               float* xw = nullptr);
 
 // ---- 杂项
 void argmax(const float* x, int n, int32_t* out, float* tmp_val, int32_t* tmp_idx, cudaStream_t st);

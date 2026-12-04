@@ -78,7 +78,7 @@ __device__ __forceinline__ float warp_sum(float v) {
 
 // 一行与 x 的点积（整 warp 参与）；按块把一行分给 nparts 个 warp，本 warp 处理第 part 份
 __device__ __forceinline__ float row_dot(const uint8_t* row, WType t, int n, const float* x, int lane,
-                                         int part = 0, int nparts = 1) {
+                                         int part = 0, int nparts = 1, const float* sc4 = nullptr) {
     float s = 0.f;
     switch (t) {
     case WType::Q4_K: for (int b = part; b < n / 256; b += nparts) s += dot_q4_K(row + b * 144, x + b * 256, lane); break;

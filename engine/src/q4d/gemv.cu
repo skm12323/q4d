@@ -6,26 +6,16 @@ namespace q4d {
 constexpr int GEMV_WARPS = 8;
 
 __global__ void __launch_bounds__(32 * GEMV_WARPS) gemv_kernel(GemvArgs a) {
-    extern __shared__ float xs[];
-    const float* xin = a.x;
-    if (a.xmode != XM_PLAIN) {
-        const int n = a.w.in;
-        if (a.xmode == XM_HCNORM) {
-            __shared__ float sc[HC];
-            if (threadIdx.x < HC) {
-                float t = 0.f;
-                for (int p = 0; p < 8; ++p) t += a.x3[threadIdx.x * 8 + p];
-                sc[threadIdx.x] = 1.f / sqrtf(t / N_EMBD + RMS_EPS);
-            }
-            __syncthreads();
-            for (int i = threadIdx.x; i < n; i += blockDim.x) xs[i] = a.x[i] * a.x2[i] * sc[i / N_EMBD];
-        } else if (a.xmode == XM_SILU_MUL) {
-            for (int i = threadIdx.x; i < n; i += blockDim.x) { const float g = a.x[i]; xs[i] = g / (1.f + expf(-g)) * a.x2[i]; }
-        } else {
-            for (int i = threadIdx.x; i < n; i += blockDim.x) { const float g = a.x[i] * 0.25f; xs[i] = g / (1.f + expf(-g)); }
+    float sc4[HC];
+    const float* scp = nullptr;
+    if (a.xmode == XM_HCNORM) {
+#pragma unroll
+        for (int s = 0; s < HC; ++s) {
+            float t = 0.f;
+            for (int p = 0; p < 8; ++p) t += a.x3[s * 8 + p];
+            sc4[s] = 1.f / sqrtf(t / N_EMBD + RMS_EPS);
         }
-        __syncthreads();
-        xin = xs;
+        scp = sc4;
     }
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     const int wpr = gemv_wpr(a.w.in), rpb = GEMV_WARPS / wpr;
@@ -36,7 +26,7 @@ __global__ void __launch_bounds__(32 * GEMV_WARPS) gemv_kernel(GemvArgs a) {
     if (r < nrows) {
         const int mat = a.mat_ids ? a.mat_ids[a.mat_slot] : a.mat;
         const uint8_t* row = a.w.p + (size_t) mat * a.w.mat_bytes + (size_t) (a.r0 + r) * a.w.row_bytes;
-        s = row_dot(row, a.w.type, a.w.in, xin, lane, part, wpr);
+        s = row_dot(row, a.w.type, a.w.in, a.x, lane, part, wpr, scp);
     }
     if (wpr > 1) {
         if (lane == 0) red[warp] = s;
@@ -53,26 +43,16 @@ __global__ void __launch_bounds__(32 * GEMV_WARPS) gemv_kernel(GemvArgs a) {
 
 __global__ void __launch_bounds__(32 * GEMV_WARPS) gemv_batch_kernel(const GemvArgs* jobs) {
     const GemvArgs& a = jobs[blockIdx.y];
-    extern __shared__ float xs[];
-    const float* xin = a.x;
-    if (a.xmode != XM_PLAIN) {
-        const int n = a.w.in;
-        if (a.xmode == XM_HCNORM) {
-            __shared__ float sc[HC];
-            if (threadIdx.x < HC) {
-                float t = 0.f;
-                for (int p = 0; p < 8; ++p) t += a.x3[threadIdx.x * 8 + p];
-                sc[threadIdx.x] = 1.f / sqrtf(t / N_EMBD + RMS_EPS);
-            }
-            __syncthreads();
-            for (int i = threadIdx.x; i < n; i += blockDim.x) xs[i] = a.x[i] * a.x2[i] * sc[i / N_EMBD];
-        } else if (a.xmode == XM_SILU_MUL) {
-            for (int i = threadIdx.x; i < n; i += blockDim.x) { const float g = a.x[i]; xs[i] = g / (1.f + expf(-g)) * a.x2[i]; }
-        } else {
-            for (int i = threadIdx.x; i < n; i += blockDim.x) { const float g = a.x[i] * 0.25f; xs[i] = g / (1.f + expf(-g)); }
+    float sc4[HC];
+    const float* scp = nullptr;
+    if (a.xmode == XM_HCNORM) {
+#pragma unroll
+        for (int s = 0; s < HC; ++s) {
+            float t = 0.f;
+            for (int p = 0; p < 8; ++p) t += a.x3[s * 8 + p];
+            sc4[s] = 1.f / sqrtf(t / N_EMBD + RMS_EPS);
         }
-        __syncthreads();
-        xin = xs;
+        scp = sc4;
     }
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     const int wpr = gemv_wpr(a.w.in), rpb = GEMV_WARPS / wpr;
@@ -83,7 +63,7 @@ __global__ void __launch_bounds__(32 * GEMV_WARPS) gemv_batch_kernel(const GemvA
     if (r < nrows) {
         const int mat = a.mat_ids ? a.mat_ids[a.mat_slot] : a.mat;
         const uint8_t* row = a.w.p + (size_t) mat * a.w.mat_bytes + (size_t) (a.r0 + r) * a.w.row_bytes;
-        s = row_dot(row, a.w.type, a.w.in, xin, lane, part, wpr);
+        s = row_dot(row, a.w.type, a.w.in, a.x, lane, part, wpr, scp);
     }
     if (wpr > 1) {
         if (lane == 0) red[warp] = s;
@@ -100,24 +80,20 @@ __global__ void __launch_bounds__(32 * GEMV_WARPS) gemv_batch_kernel(const GemvA
 
 void gemv_batch(const GemvArgs* d_jobs, int n_jobs, int max_blocks, cudaStream_t st, int smem_floats) {
     dim3 grid(max_blocks, n_jobs);
-    gemv_batch_kernel<<<grid, 32 * GEMV_WARPS, (size_t) smem_floats * 4, st>>>(d_jobs);
+    (void) smem_floats;
+    gemv_batch_kernel<<<grid, 32 * GEMV_WARPS, 0, st>>>(d_jobs);
 }
 
 __global__ void k_xform(GemvArgs a, float* out) {
     const int n = a.w.in;
     __shared__ float sc[HC];
-    if (a.xmode == XM_HCNORM && threadIdx.x < HC) {
+    if (threadIdx.x < HC) {
         float t = 0.f;
         for (int p = 0; p < 8; ++p) t += a.x3[threadIdx.x * 8 + p];
         sc[threadIdx.x] = 1.f / sqrtf(t / N_EMBD + RMS_EPS);
     }
     __syncthreads();
-    for (int i = threadIdx.x; i < n; i += blockDim.x) {
-        const float v = a.x[i];
-        if (a.xmode == XM_HCNORM) out[i] = v * a.x2[i] * sc[i / N_EMBD];
-        else if (a.xmode == XM_SILU_MUL) out[i] = v / (1.f + expf(-v)) * a.x2[i];
-        else { const float g = v * 0.25f; out[i] = g / (1.f + expf(-g)); }
-    }
+    for (int i = threadIdx.x; i < n; i += blockDim.x) out[i] = a.x[i] * sc[i / N_EMBD];
 }
 static void xform_x(const GemvArgs& a, float* out, cudaStream_t st) { k_xform<<<1, 1024, 0, st>>>(a, out); }
 
@@ -135,13 +111,12 @@ void gemv(const GemvArgs& a0, cudaStream_t st) {
     const bool quant = a.w.type == WType::Q8_0 || a.w.type == WType::Q4_K || a.w.type == WType::Q5_K || a.w.type == WType::Q6_K;
     if (g_emulate_q8 && quant) {
         if (a.xmode != XM_PLAIN) {   // 先把变换后的 x 物化，再量化
-            GemvArgs m = a; m.w.type = WType::F32;   // 仅借用变换逻辑
             xform_x(a, g_qdq + 8192, st);
             a.x = g_qdq + 8192; a.xmode = XM_PLAIN;
         }
         q8_qdq(a.x, g_qdq, a.w.in, st); a.x = g_qdq;
     }
-    gemv_kernel<<<gemv_blocks(a), 32 * GEMV_WARPS, a.xmode != XM_PLAIN ? (size_t) a.w.in * 4 : 0, st>>>(a);
+    gemv_kernel<<<gemv_blocks(a), 32 * GEMV_WARPS, 0, st>>>(a);
 }
 
 }  // namespace q4d
