@@ -78,7 +78,7 @@ void Decoder::attach(llama_context* ctx, int n_past, const std::vector<int32_t>&
     }
     Q4D_CK(cudaMemcpy(d_ple_hist_, rec->p_l[1]->data, (size_t) HC * N_EMBD * 9 * 4, cudaMemcpyDeviceToDevice));
     n_base_ = n_past; n_tail_ = 0; hist_ = hist;
-    if (n_base_ + max_tail_ > 4096) { std::fprintf(stderr, "q4d: M1 attention supports <= 4096 cells (n_past %d + tail %d)\n", n_base_, max_tail_); std::abort(); }
+    if (n_base_ + max_tail_ > 8192) { std::fprintf(stderr, "q4d: M1 attention supports <= 8192 cells (n_past %d + tail %d)\n", n_base_, max_tail_); std::abort(); }
     const int32_t pn[2] = {n_past, 0};
     Q4D_CK(cudaMemcpy(d_posn_, pn, sizeof pn, cudaMemcpyHostToDevice));
     if (gexec_) { cudaGraphExecDestroy(gexec_); gexec_ = nullptr; }   // 指针（KV 基址、n_base）变了，重新捕获

@@ -159,7 +159,7 @@ __global__ void k_qsa_prep(const float* qg, const float* kk, const float* vv, co
         vd[j * HEAD_DIM + t] = __half_as_ushort(__float2half(vv[j * HEAD_DIM + t]));
     }
 }
-constexpr int QSA_MAXC = 4096;
+constexpr int QSA_MAXC = 8192;
 __global__ void __launch_bounds__(256) k_qsa_attn(const float* qn, const uint16_t* kb, const uint16_t* vb, int n_base,
                                                   const uint16_t* kt, const uint16_t* vt, const int32_t* pos_n,
                                                   const float* gate, float* o, float* opre) {
