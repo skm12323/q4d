@@ -8,7 +8,10 @@
 #include "llama-context.h"
 #include "llama-memory-hybrid.h"
 #include "llama-memory-recurrent.h"
+// 探针专用：直接看 KV 的私有 layers（正式引擎会改用固定 commit 下的薄访问层）
+#define private public
 #include "llama-kv-cache.h"
+#undef private
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
 #include "gguf.h"
@@ -104,14 +107,14 @@ int main(int argc, char** argv) {
             std::snprintf(tag, sizeof tag, "s_l[%d]", il); tensor_info(tag, rec->s_l[il]);
         }
         llama_kv_cache* kv = hyb->get_mem_attn();
-        ggml_init_params ip = {16 * ggml_tensor_overhead(), nullptr, true};
-        ggml_context* vctx = ggml_init(ip);
-        for (int il : {3, 7}) {
+        std::printf("  kv layers: %zu, v_trans=%d
+", kv->layers.size(), (int) kv->v_trans);
+        for (auto& L : kv->layers) {
+            if (L.il != 3 && L.il != 39 && L.il != 40) continue;
             char tag[32];
-            std::snprintf(tag, sizeof tag, "K view L%d", il); tensor_info(tag, kv->get_k(vctx, il));
-            std::snprintf(tag, sizeof tag, "V view L%d", il); tensor_info(tag, kv->get_v(vctx, il));
+            std::snprintf(tag, sizeof tag, "K L%u", L.il); tensor_info(tag, L.k);
+            std::snprintf(tag, sizeof tag, "V L%u", L.il); tensor_info(tag, L.v);
         }
-        ggml_free(vctx);
     }
     const float* logits = llama_get_logits_ith(ctx, -1);
     int best = 0; for (int i = 1; i < llama_vocab_n_tokens(vocab); ++i) if (logits[i] > logits[best]) best = i;
