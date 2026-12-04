@@ -1,6 +1,7 @@
 #pragma once
 // M1 朴素 kernel：语义见 docs/MODEL-SEMANTICS.md。全部 FP32，正确优先。
 #include "common.hpp"
+#include "gemv.hpp"
 
 namespace q4d {
 
@@ -21,8 +22,9 @@ void hc_combine_ss(float* R, const float* y, const float* ye, const float* shg, 
 // 只重算分片（调试：teacher forcing 注入 R 之后）
 void hc_ss(const float* R, float* ss, const float* w_next, float* xw, cudaStream_t st);
 // HC_MIX 后半合一：lo = silu(Σ_s sc_s P_s / 4) -> gate = up·lo（Q8_0 256→8192）-> mixed[d] = mean_s xw*sc_s*σ(gate)
-// 每块负责 8 个 d 的 4 路共 32 行；块 0 顺带写出 v[0..rows)（inject 行供 combine 用）
-void hc_up_mix(const WView& up, const float* P, int rows, const float* ss, const float* xw, float* mixed, float* v, cudaStream_t st);
+// 每块负责 32 个 d（32 个 warp，每 warp 一个 d 的 4 路行）；块 0 顺带写出 v[0..rows)；qmixed 非空时块内量化成 q8_1
+void hc_up_mix(const WView& up, const float* P, int rows, const float* ss, const float* xw, float* mixed, float* v, cudaStream_t st,
+               Q8_1Block* qmixed = nullptr);
 // mixed = mean_s (R*w*scale_s) * σ(gate)，scale 由 ss 算
 void hc_mix_out_ss(const float* xw, const float* ss, const float* gate, float* mixed, cudaStream_t st);
 // GDN 前处理合一：gates + conv + silu + q/k 的 l2 norm
@@ -35,7 +37,7 @@ void gdn_conv(const float* qkv, float* cs, const float* w, float* c, cudaStream_
 void gdn_gates(const float* ba, const float* dt, const float* a, float* beta, float* g, cudaStream_t st);
 // 递归：S[32][128][128]（转置存放），q/k=c[0:2048]/c[2048:4096]，v=c[4096:8192] -> o[32][128]
 void gdn_recur(float* S, const float* c, const float* beta, const float* g, float* o, cudaStream_t st);
-void gdn_out_norm(const float* o, const float* z, const float* w, float* on, cudaStream_t st); // rmsnorm*w*sigmoid(z)
+void gdn_out_norm(const float* o, const float* z, const float* w, float* on, cudaStream_t st, Q8_1Block* q = nullptr); // rmsnorm*w*sigmoid(z)
 
 // ---- QSA（≤ 2051 个可见 cell 时等价于全注意力；M1 只做这一段）
 // qg[8192]、k[512]、v[512] -> qn[16][256]（norm+rope）、gate[4096]；k/v norm+rope 后写 f16 到 tail 槽
@@ -46,12 +48,12 @@ void qsa_prep(const float* qg, const float* k, const float* v, const float* qnw,
 // 注意 cells[0..*n_cells) 这些 cell（< n_base 的在 base K/V，其余在 tail）
 void qsa_attn(const float* qn, const uint16_t* kb, const uint16_t* vb, int n_base, const uint16_t* kt,
               const uint16_t* vt, const int32_t* cells, const int32_t* n_cells, const float* gate, float* o,
-              cudaStream_t st, float* o_pregate = nullptr);
+              cudaStream_t st, float* o_pregate = nullptr, Q8_1Block* q = nullptr);
 void advance_pos(int32_t* pos_n, cudaStream_t st);   // pos++, n_tail++
 
 // ---- MoE
 void router_top8(const float* logits, int32_t* ids, float* w, cudaStream_t st);            // softmax + top8 + 归一化
-void swiglu(const float* g, const float* u, float* h, int n, cudaStream_t st);             // silu(g)*u
+void swiglu(const float* g, const float* u, float* h, int n, cudaStream_t st, Q8_1Block* q = nullptr);   // silu(g)*u
 void moe_combine(const float* ye, const float* ysh, const float* sh_gate, float* y, cudaStream_t st);
 
 // ---- PLE（第 1 层）

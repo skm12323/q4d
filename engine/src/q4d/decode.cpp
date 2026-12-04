@@ -229,7 +229,7 @@ void Decoder::hc_mix(const HcW& hw, bool head, int slot, int il) {
         hc_mix_out_ss(d_xn_, ss(slot), d_gate_, d_mixed_, st_);
     } else {
         gemv_hc_split(a, d_P_, st_);
-        hc_up_mix(hw.up, d_P_, a.w.out, ss(slot), d_xn_, d_mixed_, d_v_, st_);
+        hc_up_mix(hw.up, d_P_, a.w.out, ss(slot), d_xn_, d_mixed_, d_v_, st_, qx_mixed_);
     }
     if (!head) emit("hc_mixed-" + std::to_string(il), d_mixed_, N_EMBD);
 }
@@ -249,17 +249,17 @@ void Decoder::layer(int il) {
     hc_mix(L.hc_attn, false, 2 * il, il);
     if (!is_qsa(il)) {
         if (gemv_emulate_q8()) run(b_attn_[il]);
-        else { gemv2_quantize(d_mixed_, qx_mixed_, N_EMBD, 1, st_); run2(b2_attn_[il]); }
+        else run2(b2_attn_[il]);
         gdn_pre(d_qkvz_, d_cs_[il], L.ssm_conv1d, d_c_, d_ba_, L.ssm_dt, L.ssm_a, d_beta_, d_g_, st_);
         gdn_recur(d_S_[il], d_c_, d_beta_, d_g_, d_o_, st_);
         emit("attn_output" + sfx, d_o_, GDN_INNER);
-        gdn_out_norm(d_o_, d_qkvz_ + GDN_QKV, L.ssm_norm, d_on_, st_);
+        gdn_out_norm(d_o_, d_qkvz_ + GDN_QKV, L.ssm_norm, d_on_, st_, gemv_emulate_q8() ? nullptr : qx_on_);
         if (gemv_emulate_q8()) { GemvArgs c; c.w = L.ssm_out; c.x = d_on_; c.y = d_y_; gemv(c, st_); }
-        else { gemv2_quantize(d_on_, qx_on_, GDN_INNER, 1, st_); gemv2(j2_out_[il], 1, st_); }
+        else gemv2(j2_out_[il], 1, st_);
         emit("linear_attn_out" + sfx, d_y_, N_EMBD);
     } else {
         if (gemv_emulate_q8()) run(b_attn_[il]);
-        else { gemv2_quantize(d_mixed_, qx_mixed_, N_EMBD, 1, st_); run2(b2_attn_[il]); }
+        else run2(b2_attn_[il]);
         idx_prep(d_kraw_, d_qraw_, L.idx_q_norm, L.idx_k_norm, d_posn_, idx_base_[il], n_base_, idx_tail_[il], d_qi_, st_);
         idx_score(d_qi_, d_posn_, idx_base_[il], n_base_, idx_tail_[il], (n_base_ + max_tail_) / KPOOL, d_score_, st_);
         idx_select(d_score_, d_posn_, d_cells_, d_ncells_, st_);
@@ -269,10 +269,10 @@ void Decoder::layer(int il) {
         emit("Kcur" + sfx, d_on_, N_HEAD_KV * HEAD_DIM);
         emit("Vcur" + sfx, d_vv_, N_HEAD_KV * HEAD_DIM);
         qsa_attn(d_qn_, kv_k_[il], kv_v_[il], n_base_, tail_k_[il], tail_v_[il], d_cells_, d_ncells_, d_agate_, d_o_, st_,
-                 on_tensor ? d_on_ : nullptr);
+                 on_tensor ? d_on_ : nullptr, gemv_emulate_q8() ? nullptr : qx_o_);
         emit("kqv_out" + sfx, d_on_, N_HEAD * HEAD_DIM);
         if (gemv_emulate_q8()) { GemvArgs d; d.w = L.attn_out; d.x = d_o_; d.y = d_y_; gemv(d, st_); }
-        else { gemv2_quantize(d_o_, qx_o_, N_HEAD * HEAD_DIM, 1, st_); gemv2(j2_out_[il], 1, st_); }
+        else gemv2(j2_out_[il], 1, st_);
         emit("attn_output" + sfx, d_y_, N_EMBD);
     }
     hc_combine_ss(d_R_, d_y_, nullptr, nullptr, d_v_, ss(2 * il + 1), L.hc_ffn.norm, d_xn_, st_);
@@ -298,10 +298,8 @@ void Decoder::layer(int il) {
         swiglu(d_ge_, d_ue_, d_he_, (TOPK + 1) * FF_EXP, st_);
         run(b_ffn_down_[il]);
     } else {
-        gemv2_quantize(d_mixed_, qx_mixed_, N_EMBD, 1, st_);
         run2(b2_gu_[il]);
-        swiglu(d_ge_, d_ue_, d_he_, (TOPK + 1) * FF_EXP, st_);
-        gemv2_quantize(d_he_, qx_he_, (TOPK + 1) * FF_EXP, 1, st_);
+        swiglu(d_ge_, d_ue_, d_he_, (TOPK + 1) * FF_EXP, st_, qx_he_);
         run2(b2_down_[il]);
     }
     if (on_tensor) moe_combine(d_ye_, d_ye_ + TOPK * N_EMBD, d_shg_, d_y_, st_);   // 仅调试时物化 ffn_out
@@ -321,7 +319,7 @@ void Decoder::forward() {
     hc_mix(w_.hc_head, true, 2 * N_LAYER, -1);
     emit("result_norm", d_mixed_, N_EMBD);
     if (gemv_emulate_q8()) { GemvArgs o; o.w = w_.output; o.x = d_mixed_; o.y = d_logits_; gemv(o, st_); }
-    else { gemv2_quantize(d_mixed_, qx_mixed_, N_EMBD, 1, st_); gemv2(j2_head_, 1, st_); }
+    else gemv2(j2_head_, 1, st_);
     emit("result_output", d_logits_, N_VOCAB);
     argmax(d_logits_, N_VOCAB, d_tok_, d_tv_, d_ti_, st_);
     Q4D_CK(cudaMemcpyAsync(h_tok_, d_tok_, 4, cudaMemcpyDeviceToHost, st_));

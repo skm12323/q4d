@@ -36,6 +36,22 @@ __device__ float block_max(float v) {
     return t;
 }
 
+
+// 与 gemv2 的 k_quantize_q8_1 逐位一致的 warp 级量化（32 个连续元素 -> 一个 Q8_1Block）
+__device__ __forceinline__ void quant_warp_q8_1(float v, Q8_1Block* out) {
+    const int lane = threadIdx.x & 31;
+    float amax = fabsf(v);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    const float d = __fdiv_rn(amax, 127.f);
+    const int q = d == 0.f ? 0 : (int) roundf(__fdiv_rn(v, d));
+    reinterpret_cast<unsigned char*>(out->qs)[lane] = (unsigned char) q;
+    int sum = q;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    if (lane == 0) { out->d = d; out->s = d * sum; }
+}
+
 // ---------------------------------------------------------------- HC
 __global__ void k_hc_norm(const float* R, const float* w, float* xn) {
     pdl_sync();
@@ -70,12 +86,12 @@ __global__ void k_hc_lo_ss(const float* P, int rows, const float* ss, float* lo,
         if (i < HC_LR) lo[i] = silu(x * (1.f / HC));
     }
 }
-__global__ void __launch_bounds__(256) k_hc_up_mix(const uint8_t* W, size_t row_bytes, const float* P, int rows,
-                                                   const float* ss, const float* xw, float* mixed, float* v) {
-    // 权重不依赖上游：先预取本块 32 行
-    const int d0 = blockIdx.x * 8;
-    for (int i = threadIdx.x; i < 32; i += blockDim.x) {
-        const int s = i / 8, d = d0 + i % 8;
+__global__ void __launch_bounds__(1024) k_hc_up_mix(const uint8_t* W, size_t row_bytes, const float* P, int rows,
+                                                    const float* ss, const float* xw, float* mixed, float* v, Q8_1Block* qm) {
+    // 权重不依赖上游：先预取本块 128 行
+    const int d0 = blockIdx.x * 32;
+    for (int i = threadIdx.x; i < 128; i += blockDim.x) {
+        const int s = i / 32, d = d0 + i % 32;
         const char* p = (const char*) (W + (size_t) (s * N_EMBD + d) * row_bytes);
         asm volatile("prefetch.global.L2 [%0];" :: "l"(p));
         asm volatile("prefetch.global.L2 [%0];" :: "l"(p + 128));
@@ -84,14 +100,15 @@ __global__ void __launch_bounds__(256) k_hc_up_mix(const uint8_t* W, size_t row_
     pdl_sync();
     __shared__ float sc[HC];
     __shared__ float lo[HC_LR];
+    __shared__ float mo[32];
     if (threadIdx.x < HC) {
         float t = 0.f;
         for (int p = 0; p < 8; ++p) t += ss[threadIdx.x * 8 + p];
         sc[threadIdx.x] = 1.f / sqrtf(t / N_EMBD + RMS_EPS);
     }
     __syncthreads();
-    {
-        const int i = threadIdx.x;   // 256 线程 = 256 个 lo
+    if (threadIdx.x < HC_LR) {
+        const int i = threadIdx.x;   // 前 256 线程算 256 个 lo
         float x = 0.f;
 #pragma unroll
         for (int s = 0; s < HC; ++s) x += sc[s] * P[s * rows + i];
@@ -116,7 +133,11 @@ __global__ void __launch_bounds__(256) k_hc_up_mix(const uint8_t* W, size_t row_
         const int i = s * N_EMBD + d;
         m += xw[i] * sc[s] * sigm(g);
     }
-    if (lane == 0) mixed[d] = m * (1.f / HC);
+    if (lane == 0) { mixed[d] = m * (1.f / HC); mo[warp] = m * (1.f / HC); }
+    if (qm) {
+        __syncthreads();
+        if (warp == 0) quant_warp_q8_1(mo[lane], qm + blockIdx.x);
+    }
 }
 __global__ void k_hc_mix_out(const float* xn, const float* gate, float* mixed) {
     pdl_sync();
@@ -272,13 +293,15 @@ __global__ void __launch_bounds__(256) k_gdn_recur(float* S, const float* c, con
     for (int i = t; i < GDN_ROWS * GDN_S; i += 256) base[i] = M[i / GDN_S][i % GDN_S];
     (void) part;
 }
-__global__ void k_gdn_out_norm(const float* o, const float* z, const float* w, float* on) {
+__global__ void k_gdn_out_norm(const float* o, const float* z, const float* w, float* on, Q8_1Block* q) {
     pdl_sync();
     const int h = blockIdx.x, i = threadIdx.x;
     const float x = o[h * GDN_S + i];
     const float ss = block_sum(x * x);
     const float sc = 1.f / sqrtf(ss / GDN_S + RMS_EPS);
-    on[h * GDN_S + i] = x * sc * w[i] * sigm(z[h * GDN_S + i]);
+    const float r = x * sc * w[i] * sigm(z[h * GDN_S + i]);
+    on[h * GDN_S + i] = r;
+    if (q) quant_warp_q8_1(r, q + (h * GDN_S + i) / 32);
 }
 
 // ---------------------------------------------------------------- QSA
@@ -359,7 +382,9 @@ __global__ void __launch_bounds__(256) k_qsa_attn(const float* qn, const uint16_
         acc += p[c] * __half2float(__ushort_as_half(vr[t]));
     }
     if (opre) opre[h * HEAD_DIM + t] = acc / sum;
-    o[h * HEAD_DIM + t] = acc / sum * sigm(gate[h * HEAD_DIM + t]);
+    const float ov = acc / sum * sigm(gate[h * HEAD_DIM + t]);
+    o[h * HEAD_DIM + t] = ov;
+    if (qo) quant_warp_q8_1(ov, qo + (h * HEAD_DIM + t) / 32);
 }
 
 // ---------------------------------------------------------------- MoE
@@ -396,10 +421,13 @@ __global__ void k_router(const float* l, int32_t* ids, float* wout) {
         for (int k = 0; k < TOPK; ++k) wout[k] /= s;
     }
 }
-__global__ void k_swiglu(const float* g, const float* u, float* h, int n) {
+__global__ void k_swiglu(const float* g, const float* u, float* h, int n, Q8_1Block* q) {
     pdl_sync();
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) h[i] = silu(g[i]) * u[i];
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;   // n 为 32 的倍数
+    if (i >= n) return;
+    const float v = silu(g[i]) * u[i];
+    h[i] = v;
+    if (q) quant_warp_q8_1(v, q + i / 32);
 }
 __global__ void k_moe_combine(const float* ye, const float* ysh, const float* shg, float* y) {
     pdl_sync();
@@ -514,8 +542,9 @@ void hc_lo(const float* v, int n_lo, float* lo, float* inj, cudaStream_t st) { q
 void hc_lo_ss(const float* P, int rows, const float* ss, float* lo, float* v, cudaStream_t st) {
     q4d_launch(k_hc_lo_ss, 1, 288, 0, st, P, rows, ss, lo, v);
 }
-void hc_up_mix(const WView& up, const float* P, int rows, const float* ss, const float* xw, float* mixed, float* v, cudaStream_t st) {
-    q4d_launch(k_hc_up_mix, N_EMBD / 8, 256, 0, st, up.p, up.row_bytes, P, rows, ss, xw, mixed, v);
+void hc_up_mix(const WView& up, const float* P, int rows, const float* ss, const float* xw, float* mixed, float* v, cudaStream_t st,
+               Q8_1Block* qm) {
+    q4d_launch(k_hc_up_mix, N_EMBD / 32, 1024, 0, st, up.p, up.row_bytes, P, rows, ss, xw, mixed, v, qm);
 }
 void hc_mix_out(const float* xn, const float* gate, float* mixed, cudaStream_t st) {
     q4d_launch(k_hc_mix_out, N_EMBD / 256, 256, 0, st, xn, gate, mixed);
@@ -547,23 +576,24 @@ void gdn_gates(const float* ba, const float* dt, const float* a, float* beta, fl
 void gdn_recur(float* S, const float* c, const float* beta, const float* g, float* o, cudaStream_t st) {
     q4d_launch(k_gdn_recur, dim3(GDN_HV, GDN_S / GDN_ROWS), 256, 0, st, S, c, beta, g, o);
 }
-void gdn_out_norm(const float* o, const float* z, const float* w, float* on, cudaStream_t st) {
-    q4d_launch(k_gdn_out_norm, GDN_HV, GDN_S, 0, st, o, z, w, on);
+void gdn_out_norm(const float* o, const float* z, const float* w, float* on, cudaStream_t st, Q8_1Block* q) {
+    q4d_launch(k_gdn_out_norm, GDN_HV, GDN_S, 0, st, o, z, w, on, q);
 }
 void qsa_prep(const float* qg, const float* k, const float* v, const float* qnw, const float* knw, const int32_t* pos_n,
               float* qn, float* gate, uint16_t* kd, uint16_t* vd, cudaStream_t st, float* kf) {
     q4d_launch(k_qsa_prep, N_HEAD + N_HEAD_KV, HEAD_DIM, 0, st, qg, k, v, qnw, knw, pos_n, qn, gate, kd, vd, kf);
 }
 void qsa_attn(const float* qn, const uint16_t* kb, const uint16_t* vb, int n_base, const uint16_t* kt, const uint16_t* vt,
-              const int32_t* cells, const int32_t* n_cells, const float* gate, float* o, cudaStream_t st, float* opre) {
-    q4d_launch(k_qsa_attn, N_HEAD, 256, 0, st, qn, kb, vb, n_base, kt, vt, cells, n_cells, gate, o, opre);
+              const int32_t* cells, const int32_t* n_cells, const float* gate, float* o, cudaStream_t st, float* opre,
+              Q8_1Block* qo) {
+    q4d_launch(k_qsa_attn, N_HEAD, 256, 0, st, qn, kb, vb, n_base, kt, vt, cells, n_cells, gate, o, opre, qo);
 }
 __global__ void k_advance(int32_t* p) {
     pdl_sync(); p[0] += 1; p[1] += 1; }
 void advance_pos(int32_t* pos_n, cudaStream_t st) { q4d_launch(k_advance, 1, 1, 0, st, pos_n); }
 void router_top8(const float* logits, int32_t* ids, float* w, cudaStream_t st) { q4d_launch(k_router, 1, N_EXPERT, 0, st, logits, ids, w); }
-void swiglu(const float* g, const float* u, float* h, int n, cudaStream_t st) {
-    q4d_launch(k_swiglu, (n + 255) / 256, 256, 0, st, g, u, h, n);
+void swiglu(const float* g, const float* u, float* h, int n, cudaStream_t st, Q8_1Block* q) {
+    q4d_launch(k_swiglu, (n + 255) / 256, 256, 0, st, g, u, h, n, q);
 }
 void moe_combine(const float* ye, const float* ysh, const float* shg, float* y, cudaStream_t st) {
     q4d_launch(k_moe_combine, N_EMBD / 256, 256, 0, st, ye, ysh, shg, y);
