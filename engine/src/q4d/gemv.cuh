@@ -71,22 +71,23 @@ __device__ __forceinline__ float warp_sum(float v) {
     return v;
 }
 
-// 一行与 x 的点积（整 warp 参与，结果在所有 lane 上）
-__device__ __forceinline__ float row_dot(const uint8_t* row, WType t, int n, const float* x, int lane) {
+// 一行与 x 的点积（整 warp 参与）；按块把一行分给 nparts 个 warp，本 warp 处理第 part 份
+__device__ __forceinline__ float row_dot(const uint8_t* row, WType t, int n, const float* x, int lane,
+                                         int part = 0, int nparts = 1) {
     float s = 0.f;
     switch (t) {
-    case WType::Q4_K: for (int b = 0; b < n / 256; ++b) s += dot_q4_K(row + b * 144, x + b * 256, lane); break;
-    case WType::Q5_K: for (int b = 0; b < n / 256; ++b) s += dot_q5_K(row + b * 176, x + b * 256, lane); break;
-    case WType::Q6_K: for (int b = 0; b < n / 256; ++b) s += dot_q6_K(row + b * 210, x + b * 256, lane); break;
+    case WType::Q4_K: for (int b = part; b < n / 256; b += nparts) s += dot_q4_K(row + b * 144, x + b * 256, lane); break;
+    case WType::Q5_K: for (int b = part; b < n / 256; b += nparts) s += dot_q5_K(row + b * 176, x + b * 256, lane); break;
+    case WType::Q6_K: for (int b = part; b < n / 256; b += nparts) s += dot_q6_K(row + b * 210, x + b * 256, lane); break;
     case WType::Q8_0:
-        for (int b = 0; b < n / 32; ++b) {
+        for (int b = part; b < n / 32; b += nparts) {
             const uint8_t* blk = row + b * 34;
             s += h2f(*(const uint16_t*) blk) * (float) ((const int8_t*) (blk + 2))[lane] * x[b * 32 + lane];
         }
         break;
-    case WType::F32: for (int i = lane; i < n; i += 32) s += ((const float*) row)[i] * x[i]; break;
-    case WType::BF16: for (int i = lane; i < n; i += 32) s += bf2f(((const uint16_t*) row)[i]) * x[i]; break;
-    case WType::F16: for (int i = lane; i < n; i += 32) s += h2f(((const uint16_t*) row)[i]) * x[i]; break;
+    case WType::F32: for (int i = lane + 32 * part; i < n; i += 32 * nparts) s += ((const float*) row)[i] * x[i]; break;
+    case WType::BF16: for (int i = lane + 32 * part; i < n; i += 32 * nparts) s += bf2f(((const uint16_t*) row)[i]) * x[i]; break;
+    case WType::F16: for (int i = lane + 32 * part; i < n; i += 32 * nparts) s += h2f(((const uint16_t*) row)[i]) * x[i]; break;
     default: break;
     }
     return warp_sum(s);

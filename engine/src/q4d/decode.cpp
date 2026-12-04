@@ -63,7 +63,7 @@ Decoder::Decoder(const ModelW& w, int max_tail) : w_(w), max_tail_(max_tail) {
 void Decoder::make_batch(Batch& b, std::vector<GemvArgs> jobs) {
     b.h = std::move(jobs);
     b.max_rows = 0;
-    for (auto& j : b.h) b.max_rows = std::max(b.max_rows, j.nrows < 0 ? j.w.out - j.r0 : j.nrows);
+    for (auto& j : b.h) b.max_rows = std::max(b.max_rows, gemv_blocks(j));   // 这里存的是块数
     Q4D_CK(cudaMalloc(&b.d, b.h.size() * sizeof(GemvArgs)));
     Q4D_CK(cudaMemcpy(b.d, b.h.data(), b.h.size() * sizeof(GemvArgs), cudaMemcpyHostToDevice));
 }
