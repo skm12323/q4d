@@ -18,3 +18,9 @@
 1. Claude 自己实现一版。
 2. 同一份任务说明交给本机 Codex（`scripts/codex_attempt.sh`），默认 `gpt-6.2-sol`、思考强度 `high`；只有特别难且 sol 结果不理想时才用 `gpt-6.2-astra`（额度消耗快），强度 `high`，不用 max/ultra。
 3. 两版都在 5090 上跑正确性对齐与性能测试，取较好者（或合并优点），记录到 `docs/attempts/`。
+
+## 网络（2026-12-04 实测）
+- 服务器出口限速 100Mbps（按流量计费）。hf-mirror 单连接会中途卡死；用 aria2 16 连接从 ModelScope（`modelscope.cn/models/<repo>/resolve/master/<file>`）下载可跑满约 11 MB/s，下完用 HF 的 sha256 校验（`~/models/*/SHA256SUMS`）。
+- GitHub 直连极慢：本机运行 `scripts/tunnel.sh`（自动重连的反向隧道），服务器 git 对 github.com 走 `127.0.0.1:17897` → 本机 Clash 7897。
+- pip 用阿里云镜像（`~/.config/pip/pip.conf`）。
+- 注意：远程 `pkill -f`/`pgrep -f` 的模式若出现在自身命令行里会杀掉 ssh 会话本身，用 `pidof` 或 `[x]` 括号技巧。
