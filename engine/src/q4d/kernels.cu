@@ -725,6 +725,18 @@ void ple_apply(float* R, const float* key, const float* value, const float* nk, 
                const uint16_t* convw, float* hist, cudaStream_t st, float* ss, const float* wn, float* xw, float* hist_out) {
     q4d_launch(k_ple, HC, 256, 0, st, R, key, value, nk, nq, nc, convw, (const float*) hist, ss, wn, xw, hist_out ? hist_out : hist);
 }
+namespace {
+__global__ void k_gather_rows(const uint8_t* src, size_t row_bytes, const int32_t* ids, uint8_t* dst) {
+    const uint8_t* a = src + (size_t) ids[blockIdx.x] * row_bytes;
+    uint8_t* b = dst + (size_t) blockIdx.x * row_bytes;
+    for (size_t i = threadIdx.x; i < row_bytes; i += blockDim.x) b[i] = a[i];
+}
+__global__ void k_remap(int32_t* v, const int32_t* table) { pdl_sync(); if (threadIdx.x == 0) *v = table[*v]; }
+}  // namespace
+void gather_rows(const uint8_t* src, size_t row_bytes, const int32_t* d_ids, int n, uint8_t* dst, cudaStream_t st) {
+    k_gather_rows<<<n, 256, 0, st>>>(src, row_bytes, d_ids, dst);
+}
+void remap_index(int32_t* v, const int32_t* table, cudaStream_t st) { q4d_launch(k_remap, 1, 32, 0, st, v, table); }
 void argmax(const float* x, int n, int32_t* out, float* tv, int32_t* ti, cudaStream_t st) {
     q4d_launch(k_argmax1, 256, 256, 0, st, x, n, tv, ti);
     q4d_launch(k_argmax2, 1, 32, 0, st, tv, ti, 256, out);

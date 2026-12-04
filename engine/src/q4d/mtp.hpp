@@ -3,8 +3,10 @@
 //   X[s] = [rmsnorm(emb(x))*enorm, rmsnorm(h[s])*hnorm[s]] -> R[s] = eh_proj·X[s]
 //   QSA 层（自有 KV + 索引器缓存）+ MoE，与主干同结构 -> 残差 R（下一步草稿的 h）
 //   头：HC_MIX(R, nextn.hc_head_*) -> output·mixed -> argmax
-// 权重是 Q5_K，走通用 FP32 GEMV。
+// 投影与专家走 int8 gemv2（激活 q8_1）；HC 小矩阵与 gate_inp 仍走 FP32 GEMV。
+// 可选草稿子词表：头只算子词表的行（打包的 Q6_K），argmax 后映射回词表 id。草稿只影响接受率，不影响输出正确性。
 #include "model.hpp"
+#include "gemv.hpp"
 #include <string>
 #include <vector>
 
@@ -19,6 +21,9 @@ public:
     const float* r_dev() const { return d_R_; }
     void set_pos(int pos);   // 回退/设定下一步的位置（KV 写入位置）
     int pos() const { return pos_; }
+    // 草稿子词表（升序 token id）；须在第一次 step(with_head) 之前调用。空 = 全词表
+    void set_subvocab(const std::vector<int32_t>& ids);
+    int vocab_size() const { return n_head_; }
 
 private:
     void forward(bool with_head);
@@ -36,6 +41,15 @@ private:
     float *d_qg_, *d_k_, *d_vv_, *d_kraw_, *d_qraw_, *d_qi_, *d_score_, *d_qn_, *d_agate_, *d_o_;
     float *d_rl_, *d_rw_, *d_ge_, *d_ue_, *d_he_, *d_ye_, *d_shg_, *d_logits_, *d_tv_;
     int32_t *d_ids_, *d_cells_, *d_ncells_, *d_ti_, *d_tok_;
+    // gemv2
+    struct B2 { Gemv2Args* d = nullptr; int n = 0; int total = 0; };
+    B2 make_b2(std::vector<Gemv2Args> jobs);
+    void run_b2(const B2& b, int tokens);
+    void build_batches();
+    B2 b_eh_, b_attn_, b_out_, b_gu_, b_down_, b_head_;
+    Q8_1Block *q_X_ = nullptr, *q_mix_ = nullptr, *q_o_ = nullptr, *q_he_ = nullptr;
+    // 子词表头
+    uint8_t* d_subw_ = nullptr; int32_t* d_subids_ = nullptr; int n_head_ = N_VOCAB;
 };
 
 }  // namespace q4d

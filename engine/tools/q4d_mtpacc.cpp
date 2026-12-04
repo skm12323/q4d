@@ -49,6 +49,13 @@ int main(int argc, char** argv) {
 
     q4d::ModelW w; q4d::load_model_views(model, w);
     q4d::Mtp mtp(w, 8192);
+    if (const char* sv = std::getenv("Q4D_SUBVOCAB")) {   // 草稿子词表：int32 小端 token id 列表
+        std::vector<int32_t> ids;
+        if (FILE* f = std::fopen(sv, "rb")) { int32_t v; while (std::fread(&v, 4, 1, f) == 1) ids.push_back(v); std::fclose(f); }
+        if (ids.empty()) { std::fprintf(stderr, "cannot read subvocab %s\n", sv); return 1; }
+        mtp.set_subvocab(ids);
+        std::fprintf(stderr, "draft sub-vocab: %zu tokens\n", ids.size());
+    }
     float* dh; Q4D_CK(cudaMalloc(&dh, (size_t) HW * 4)); Q4D_CK(cudaMemset(dh, 0, (size_t) HW * 4));
     // MTP 追赶提示：位置 p 处理 (x_p, h_{p-1})，h_{-1} = 0
     const auto t0 = std::chrono::steady_clock::now();

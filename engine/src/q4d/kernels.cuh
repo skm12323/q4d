@@ -77,6 +77,10 @@ void ple_apply(float* R, const float* key, const float* value, const float* nk, 
 
 // ---- 杂项
 void argmax(const float* x, int n, int32_t* out, float* tmp_val, int32_t* tmp_idx, cudaStream_t st);
+// dst[i] = src 的第 ids[i] 行（字节拷贝；用于打包草稿子词表的 LM head 行）
+void gather_rows(const uint8_t* src, size_t row_bytes, const int32_t* d_ids, int n, uint8_t* dst, cudaStream_t st);
+// *v = table[*v]（子词表下标 -> 词表 id）
+void remap_index(int32_t* v, const int32_t* table, cudaStream_t st);
 // llama.cpp mmvq 的激活量化仿真：x -> 每 32 个一块 q8_1 量化再反量化
 void q8_qdq(const float* x, float* y, int n, cudaStream_t st);
 void scale_add(float* y, const float* x, float s, int n, cudaStream_t st);
