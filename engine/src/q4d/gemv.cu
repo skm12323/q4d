@@ -6,7 +6,22 @@ namespace q4d {
 
 constexpr int GEMV_WARPS = 8;
 
+// 在等上游之前把本块要读的权重行预取进 L2（稠密矩阵；专家矩阵要等路由结果）
+__device__ __forceinline__ void prefetch_rows(const GemvArgs& a) {
+    if (a.mat_ids) return;
+    const int wpr = gemv_wpr(a.w.in), rpb = GEMV_WARPS / wpr;
+    const int nrows = a.nrows < 0 ? a.w.out - a.r0 : a.nrows;
+    const int r0 = blockIdx.x * rpb;
+    if (r0 >= nrows) return;
+    const int nr = min(rpb, nrows - r0);
+    const char* p = (const char*) (a.w.p + (size_t) a.mat * a.w.mat_bytes + (size_t) (a.r0 + r0) * a.w.row_bytes);
+    const size_t bytes = (size_t) nr * a.w.row_bytes;
+    for (size_t o = (size_t) threadIdx.x * 128; o < bytes; o += (size_t) blockDim.x * 128)
+        asm volatile("prefetch.global.L2 [%0];" :: "l"(p + o));
+}
+
 __global__ void __launch_bounds__(32 * GEMV_WARPS) gemv_kernel(GemvArgs a) {
+    prefetch_rows(a);
     pdl_sync();
     float sc4[HC];
     const float* scp = nullptr;
@@ -44,8 +59,9 @@ __global__ void __launch_bounds__(32 * GEMV_WARPS) gemv_kernel(GemvArgs a) {
 }
 
 __global__ void __launch_bounds__(32 * GEMV_WARPS) gemv_batch_kernel(const GemvArgs* jobs) {
+    const GemvArgs& a = jobs[blockIdx.y];   // job 表是静态的，可在等待前读
+    prefetch_rows(a);
     pdl_sync();
-    const GemvArgs& a = jobs[blockIdx.y];
     float sc4[HC];
     const float* scp = nullptr;
     if (a.xmode == XM_HCNORM) {
