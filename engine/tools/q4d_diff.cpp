@@ -94,8 +94,7 @@ int main(int argc, char** argv) {
 
     q4d::ModelW w;
     q4d::load_model_views(model, w);
-    if (std::getenv("Q4D_EMULATE_Q8")) { q4d::gemv_set_emulate_q8(true); std::printf("emulating q8_1 activations
-"); }
+    if (std::getenv("Q4D_EMULATE_Q8")) { q4d::gemv_set_emulate_q8(true); std::printf("emulating q8_1 activations\n"); }
     q4d::Decoder dec(w, 4096);
     std::vector<int32_t> hist(toks.begin(), toks.end());
     dec.attach(ctx, nt, hist);
