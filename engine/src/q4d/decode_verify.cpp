@@ -35,6 +35,12 @@ void Decoder::alloc_verify() {
     Q4D_CK(cudaMalloc(&v_qmixed_, V * QM * sizeof(Q8_1Block))); Q4D_CK(cudaMalloc(&v_qon_, V * QON * sizeof(Q8_1Block)));
     Q4D_CK(cudaMalloc(&v_qo_, V * QO * sizeof(Q8_1Block))); Q4D_CK(cudaMalloc(&v_qhe_, V * QHE * sizeof(Q8_1Block)));
     d_vhrow_ = vz(V * SR);
+    {
+        const size_t nu = (size_t) (UMAX + 1) * V;
+        u_ge_ = vz(nu * FF_EXP); u_ue_ = vz(nu * FF_EXP); u_he_ = vz(nu * FF_EXP); u_yd_ = vz(nu * N_EMBD); u_w_ = vz(nu);
+        Q4D_CK(cudaMalloc(&u_qhe_, nu * (FF_EXP / 32) * sizeof(Q8_1Block)));
+        u_ids_ = vzi(UMAX + 1); u_map_ = vzi(V * 8);
+    }
     Q4D_CK(cudaMallocHost(&h_vx0_, V * SM * 4)); Q4D_CK(cudaMallocHost(&h_vpemb_, V * SM * 4)); Q4D_CK(cudaMallocHost(&h_vtok_, V * 4));
     for (int il = 0; il < N_LAYER; ++il)
         if (!is_qsa(il))
@@ -53,36 +59,38 @@ void Decoder::alloc_verify() {
                                        J2(L.attn_v, v_mixed_, v_qmixed_, v_vv_, SK), J2(L.idx_k, v_mixed_, v_qmixed_, v_kraw_, SKR),
                                        J2(L.idx_q, v_mixed_, v_qmixed_, v_qraw_, SQR)});
         jv_out_[il] = is_qsa(il) ? J2(L.attn_out, v_o_, v_qo_, v_y_, SY) : J2(L.ssm_out, v_on_, v_qon_, v_y_, SY);
-        for (int r = 0; r < V; ++r) {
-            float* mixed = v_mixed_ + r * SM; Q8_1Block* qm = v_qmixed_ + r * QM;
-            float* ge = v_ge_ + r * SE; float* ue = v_ue_ + r * SE; float* he = v_he_ + r * SE; float* ye = v_ye_ + r * SYE;
-            int32_t* ids = v_ids_ + r * 8; float* rw = v_rw_ + r * 8; Q8_1Block* qhe = v_qhe_ + r * QHE;
-            std::vector<Gemv2Args> gu;
-            for (int k = 0; k < TOPK; ++k) {
-                Gemv2Args g = J2(L.gate_exps, mixed, qm, ge + k * FF_EXP, 0); g.a.mat_ids = ids; g.a.mat_slot = k; gu.push_back(g);
-                Gemv2Args u = J2(L.up_exps, mixed, qm, ue + k * FF_EXP, 0); u.a.mat_ids = ids; u.a.mat_slot = k; gu.push_back(u);
+        {   // MoE 并集表：每个并集槽一个 job，算全部列（gemv2 列间批不变，所以每行结果与 T=1 逐位相同）
+            constexpr int FQ = FF_EXP / 32;
+            std::vector<Gemv2Args> gu, dn;
+            for (int u = 0; u <= UMAX; ++u) {
+                float* ge = u_ge_ + (size_t) u * V * FF_EXP; float* ue = u_ue_ + (size_t) u * V * FF_EXP;
+                Gemv2Args g = J2(u < UMAX ? L.gate_exps : L.gate_sh, v_mixed_, v_qmixed_, ge, FF_EXP);
+                Gemv2Args up = J2(u < UMAX ? L.up_exps : L.up_sh, v_mixed_, v_qmixed_, ue, FF_EXP);
+                const Q8_1Block* qh = u_qhe_ + (size_t) u * V * FQ;
+                Gemv2Args d;
+                if (u < UMAX) {
+                    g.a.mat_ids = up.a.mat_ids = u_ids_; g.a.mat_slot = up.a.mat_slot = u;
+                    d = J2(L.down_exps, nullptr, qh, u_yd_ + (size_t) u * V * N_EMBD, N_EMBD);
+                    d.a.mat_ids = u_ids_; d.a.mat_slot = u; d.a.y_scale = u_w_ + u * V; d.a.y_scale_idx = 0; d.y_scale_stride = 1;
+                } else {
+                    d = J2(L.down_sh, nullptr, qh, v_ye_ + TOPK * N_EMBD, SYE);
+                }
+                gu.push_back(g); gu.push_back(up); dn.push_back(d);
             }
-            gu.push_back(J2(L.gate_sh, mixed, qm, ge + TOPK * FF_EXP, 0));
-            gu.push_back(J2(L.up_sh, mixed, qm, ue + TOPK * FF_EXP, 0));
-            gu.push_back(J2(L.gate_inp_sh, mixed, qm, v_shg_ + r * 8, 0));
-            make_batch2(bv_gu_[il][r], gu);
-            std::vector<Gemv2Args> dn;
-            for (int k = 0; k < TOPK; ++k) {
-                Gemv2Args a = J2(L.down_exps, he + k * FF_EXP, qhe + k * (FF_EXP / 32), ye + k * N_EMBD, 0);
-                a.a.mat_ids = ids; a.a.mat_slot = k; a.a.y_scale = rw; a.a.y_scale_idx = k; dn.push_back(a);
-            }
-            dn.push_back(J2(L.down_sh, he + TOPK * FF_EXP, qhe + TOPK * (FF_EXP / 32), ye + TOPK * N_EMBD, 0));
-            make_batch2(bv_down_[il][r], dn);
+            gu.push_back(J2(L.gate_inp_sh, v_mixed_, v_qmixed_, v_shg_, 8));
+            make_batch2(bv_gu_[il], gu);
+            make_batch2(bv_down_[il], dn);
         }
     }
     jv_head_ = J2(w_.output, v_mixed_, v_qmixed_, v_logits_, N_VOCAB);
 }
 
-void Decoder::hc_mix_v(const HcW& hw, bool head, int slot, int r) {
-    float* xw = v_xw_ + r * SR; float* ssr = v_ss_ + r * SSS + slot * 32; float* P = v_P_ + r * SP;
-    GemvArgs a; a.w = head ? hw.down : hw.down_inject; a.x = xw; a.x3 = ssr; a.xmode = XM_HCNORM;
-    gemv_hc_split(a, P, st_);
-    hc_up_mix(hw.up, P, a.w.out, ssr, xw, v_mixed_ + r * SM, v_v_ + r * SV, st_, v_qmixed_ + r * QM);
+// T 行一起做 HC_MIX（每行与 T=1 的同一 kernel 逐位相同）
+void Decoder::hc_mix_v(const HcW& hw, bool head, int slot, int T) {
+    GemvArgs a; a.w = head ? hw.down : hw.down_inject; a.x = v_xw_; a.x3 = v_ss_ + slot * 32; a.xmode = XM_HCNORM;
+    gemv_hc_split(a, v_P_, st_, T, SR, SP);
+    HcRows ro; ro.n = T; ro.P = SP; ro.ss = SSS; ro.xw = SR; ro.mixed = SM; ro.v = SV; ro.qm = QM;
+    hc_up_mix(hw.up, v_P_, a.w.out, v_ss_ + slot * 32, v_xw_, v_mixed_, v_v_, st_, v_qmixed_, ro);
 }
 
 void Decoder::verify_forward(int T) {
@@ -100,8 +108,8 @@ void Decoder::verify_forward(int T) {
                           L.ple_conv1d, r == 0 ? d_ple_hist_ : ple_slot_[r - 1], st_, SS(r, 2 * il), L.hc_attn.norm,
                           v_xw_ + r * SR, ple_slot_[r]);
             }
-            hc_mix_v(L.hc_attn, false, 2 * il, r);
         }
+        hc_mix_v(L.hc_attn, false, 2 * il, T);
         gemv2_batch(bv_attn_[il].d, (int) bv_attn_[il].h.size(), bv_attn_[il].total, T, st_);
         for (int r = 0; r < T; ++r) {
             if (!is_qsa(il)) {
@@ -124,23 +132,21 @@ void Decoder::verify_forward(int T) {
             }
         }
         gemv2(jv_out_[il], T, st_);
-        for (int r = 0; r < T; ++r) {
-            float* R = v_R_ + r * SR; float* xw = v_xw_ + r * SR; float* vv = v_v_ + r * SV;
-            hc_combine_ss(R, v_y_ + r * SY, nullptr, nullptr, vv, SS(r, 2 * il + 1), L.hc_ffn.norm, xw, st_);
-            hc_mix_v(L.hc_ffn, false, 2 * il + 1, r);
-            { GemvArgs a; a.w = L.gate_inp; a.x = v_mixed_ + r * SM; a.y = v_rl_ + r * SRL; gemv(a, st_); }
-            router_top8(v_rl_ + r * SRL, v_ids_ + r * 8, v_rw_ + r * 8, st_);
-            gemv2_batch(bv_gu_[il][r].d, (int) bv_gu_[il][r].h.size(), bv_gu_[il][r].total, 1, st_);
-            swiglu(v_ge_ + r * SE, v_ue_ + r * SE, v_he_ + r * SE, SE, st_, v_qhe_ + r * QHE);
-            gemv2_batch(bv_down_[il][r].d, (int) bv_down_[il][r].h.size(), bv_down_[il][r].total, 1, st_);
-            hc_combine_ss(R, nullptr, v_ye_ + r * SYE, v_shg_ + r * 8, vv, SS(r, 2 * il + 2),
-                          il + 1 < N_LAYER ? w_.L[il + 1].hc_attn.norm : w_.hc_head.norm, xw, st_);
-        }
+        HcRows rc; rc.n = T; rc.R = SR; rc.y = SY; rc.ye = SYE; rc.shg = 8; rc.v = SV; rc.ss = SSS; rc.xw = SR;
+        hc_combine_ss(v_R_, v_y_, nullptr, nullptr, v_v_, SS(0, 2 * il + 1), L.hc_ffn.norm, v_xw_, st_, rc);
+        hc_mix_v(L.hc_ffn, false, 2 * il + 1, T);
+        { GemvArgs a; a.w = L.gate_inp; a.x = v_mixed_; a.y = v_rl_; gemv_rows(a, T, SM, SRL, st_); }
+        router_top8(v_rl_, v_ids_, v_rw_, st_, T);
+        moe_union(v_ids_, v_rw_, T, VMAX, UMAX, u_ids_, u_map_, u_w_, st_);
+        gemv2_batch(bv_gu_[il].d, (int) bv_gu_[il].h.size(), bv_gu_[il].total, T, st_);
+        swiglu(u_ge_, u_ue_, u_he_, (UMAX + 1) * VMAX * FF_EXP, st_, u_qhe_);
+        gemv2_batch(bv_down_[il].d, (int) bv_down_[il].h.size(), bv_down_[il].total, T, st_);
+        moe_gather(u_yd_, u_map_, T, VMAX, v_ye_, SYE, st_);
+        hc_combine_ss(v_R_, nullptr, v_ye_, v_shg_, v_v_, SS(0, 2 * il + 2),
+                      il + 1 < N_LAYER ? w_.L[il + 1].hc_attn.norm : w_.hc_head.norm, v_xw_, st_, rc);
     }
-    for (int r = 0; r < T; ++r) {
-        Q4D_CK(cudaMemcpyAsync(d_vhrow_ + r * SR, v_R_ + r * SR, SR * 4, cudaMemcpyDeviceToDevice, st_));
-        hc_mix_v(w_.hc_head, true, 2 * N_LAYER, r);
-    }
+    Q4D_CK(cudaMemcpyAsync(d_vhrow_, v_R_, (size_t) T * SR * 4, cudaMemcpyDeviceToDevice, st_));
+    hc_mix_v(w_.hc_head, true, 2 * N_LAYER, T);
     gemv2(jv_head_, T, st_);
     for (int r = 0; r < T; ++r) argmax(v_logits_ + (size_t) r * N_VOCAB, N_VOCAB, v_tok_ + r, v_tv_ + r * 256, v_ti_ + r * 256, st_);
     Q4D_CK(cudaMemcpyAsync(h_vtok_, v_tok_, (size_t) T * 4, cudaMemcpyDeviceToHost, st_));

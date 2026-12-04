@@ -20,7 +20,8 @@ __device__ __forceinline__ void prefetch_rows(const GemvArgs& a) {
         asm volatile("prefetch.global.L2 [%0];" :: "l"(p + o));
 }
 
-__global__ void __launch_bounds__(32 * GEMV_WARPS) gemv_kernel(GemvArgs a) {
+__global__ void __launch_bounds__(32 * GEMV_WARPS) gemv_kernel(GemvArgs a, size_t xs, size_t ys) {
+    a.x += blockIdx.y * xs; a.y += blockIdx.y * ys;   // 多行（M3 verify）：每行独立，结果与单行逐位相同
     prefetch_rows(a);
     pdl_sync();
     float sc4[HC];
@@ -90,7 +91,8 @@ __global__ void __launch_bounds__(32 * GEMV_WARPS) gemv_batch_kernel(const GemvA
 }
 
 // HC 降维按路拆 K：块 (row 组, 路 s) 只算该路 2048 维的部分和（不乘缩放），写 P[s*out + r]
-__global__ void __launch_bounds__(32 * GEMV_WARPS) gemv_hc_split_kernel(GemvArgs a, float* P) {
+__global__ void __launch_bounds__(32 * GEMV_WARPS) gemv_hc_split_kernel(GemvArgs a, float* P, size_t xs, size_t ps) {
+    a.x += blockIdx.z * xs; P += blockIdx.z * ps;   // 多行：blockIdx.z = 行
     prefetch_rows(a);
     pdl_sync();
     const int s = blockIdx.y;
@@ -109,8 +111,8 @@ __global__ void __launch_bounds__(32 * GEMV_WARPS) gemv_hc_split_kernel(GemvArgs
     if (lane == 0) P[s * a.w.out + r] = acc + red[warp + 1];
 }
 
-void gemv_hc_split(const GemvArgs& a, float* P, cudaStream_t st) {
-    q4d_launch(gemv_hc_split_kernel, dim3((a.w.out + 3) / 4, HC), 32 * GEMV_WARPS, 0, st, a, P);
+void gemv_hc_split(const GemvArgs& a, float* P, cudaStream_t st, int rows, size_t x_stride, size_t p_stride) {
+    q4d_launch(gemv_hc_split_kernel, dim3((a.w.out + 3) / 4, HC, rows), 32 * GEMV_WARPS, 0, st, a, P, x_stride, p_stride);
 }
 
 void gemv_batch(const GemvArgs* d_jobs, int n_jobs, int max_blocks, cudaStream_t st, int smem_floats) {
@@ -148,7 +150,11 @@ void gemv(const GemvArgs& a0, cudaStream_t st) {
         }
         q8_qdq(a.x, g_qdq, a.w.in, st); a.x = g_qdq;
     }
-    q4d_launch(gemv_kernel, gemv_blocks(a), 32 * GEMV_WARPS, 0, st, a);
+    q4d_launch(gemv_kernel, gemv_blocks(a), 32 * GEMV_WARPS, 0, st, a, (size_t) 0, (size_t) 0);
+}
+
+void gemv_rows(const GemvArgs& a, int rows, size_t x_stride, size_t y_stride, cudaStream_t st) {
+    q4d_launch(gemv_kernel, dim3(gemv_blocks(a), rows), 32 * GEMV_WARPS, 0, st, a, x_stride, y_stride);
 }
 
 namespace {
@@ -288,6 +294,7 @@ __global__ void __launch_bounds__(32 * GEMV_WARPS) k_gemv2(const __grid_constant
     const Gemv2Args& j = jobs ? jobs[job] : single;
     if (jobs) block -= j.block0;
     const GemvArgs& a = j.a;
+    if (a.mat_ids && a.mat_ids[a.mat_slot] < 0) return;   // 未用的专家槽（M3 并集表），整块退出
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     const int wpr = gemv2_wpr(a.w.type, a.w.in), rpb = GEMV_WARPS / wpr;
     const int r = block * rpb + warp / wpr, part = warp % wpr;

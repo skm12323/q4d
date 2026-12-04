@@ -45,7 +45,7 @@ private:
     // ---- M3 验证路径
     void alloc_verify();
     void verify_forward(int T);
-    void hc_mix_v(const HcW& hw, bool head, int slot, int r);
+    void hc_mix_v(const HcW& hw, bool head, int slot, int T);
     int vT_ = 0;                                     // 最近一次 verify 的 T
     std::vector<int32_t> vtok_;                      // 最近一次 verify 的 token
     cudaGraphExec_t vgraph_[VMAX + 1] = {};
@@ -73,7 +73,11 @@ private:
     Batch2 b2_attn_[N_LAYER], b2_gu_[N_LAYER], b2_down_[N_LAYER];
     Gemv2Args j2_out_[N_LAYER], j2_head_;
     // M3 verify 批量表：稠密投影/输出投影/LM head 按 T 列；专家按行
-    Batch2 bv_attn_[N_LAYER], bv_gu_[N_LAYER][VMAX], bv_down_[N_LAYER][VMAX];
+    Batch2 bv_attn_[N_LAYER], bv_gu_[N_LAYER], bv_down_[N_LAYER];
+    // MoE 并集：槽 u（0..UMAX-1 路由专家，UMAX = 共享专家），每槽 VMAX 列
+    static constexpr int UMAX = VMAX * TOPK;
+    float *u_ge_ = nullptr, *u_ue_ = nullptr, *u_he_ = nullptr, *u_yd_ = nullptr, *u_w_ = nullptr;
+    Q8_1Block* u_qhe_ = nullptr; int32_t *u_ids_ = nullptr, *u_map_ = nullptr;
     Gemv2Args jv_out_[N_LAYER], jv_head_;
     Q8_1Block *qx_mixed_ = nullptr, *qx_on_ = nullptr, *qx_o_ = nullptr, *qx_he_ = nullptr;
     void hc_mix(const HcW& hw, bool head, int slot, int il);

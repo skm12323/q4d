@@ -17,6 +17,8 @@ struct GemvArgs {
 enum { XM_PLAIN = 0, XM_HCNORM = 3 };
 
 void gemv(const GemvArgs& a, cudaStream_t st);
+// 多行（M3 verify）：rows 个独立 GEMV，x/y 每行前进 x_stride/y_stride；与单行逐位相同
+void gemv_rows(const GemvArgs& a, int rows, size_t x_stride, size_t y_stride, cudaStream_t st);
 
 // 批量 GEMV：一次发射处理若干个互相独立的 GemvArgs（每个 job 占 gridDim.y 的一格）。
 // jobs 数组需在设备内存里（指针在 CUDA graph 捕获后不能变，所以由调用方预先建好并保持存活）。
@@ -35,7 +37,7 @@ inline int gemv_blocks(const GemvArgs& a) {
 }
 // 调试开关：对量化权重的 GEMV，先把激活按 q8_1 量化再反量化（仿真 llama.cpp mmvq），便于逐层严格对齐
 // HC 降维（Q8_0，in = 4×2048，x = R*w）：按路拆 K，P[s*out + r] 为第 s 路的部分和，缩放与求和由 hc_lo_ss 完成
-void gemv_hc_split(const GemvArgs& a, float* P, cudaStream_t st);
+void gemv_hc_split(const GemvArgs& a, float* P, cudaStream_t st, int rows = 1, size_t x_stride = 0, size_t p_stride = 0);
 void gemv_set_emulate_q8(bool on);
 bool gemv_emulate_q8();
 

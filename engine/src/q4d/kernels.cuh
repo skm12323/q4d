@@ -13,12 +13,14 @@ void hc_lo_ss(const float* P, int rows, const float* ss, float* lo, float* v, cu
 void hc_mix_out(const float* xn, const float* gate, float* mixed, cudaStream_t st);        // mean_s xn*sigmoid(gate)
 void hc_combine(float* R, const float* y, const float* inj, cudaStream_t st);              // R[s] += y*2*sigmoid(inj[s])
 void hc_init(float* R, const float* x0, cudaStream_t st);
+// 多行发射（M3 verify）：n 行，各指针每行前进对应步长（float / Q8_1Block 个数）；默认单行
+struct HcRows { int n = 1; size_t P = 0, ss = 0, xw = 0, mixed = 0, v = 0, qm = 0, R = 0, y = 0, ye = 0, shg = 0; };
 // ---- HC 融合版：ss = 每路 8 个平方和分片（[4][8]），由产出 R 的 kernel 写，供下一次 HC_MIX 的归一化用
 // 以下 *_ss kernel 同时写出 xw = R * w_next（下一次 HC_MIX 的归一化权重），供降维矩阵乘与 mix_out 使用
 void hc_init_ss(float* R, const float* x0, float* ss, const float* w_next, float* xw, cudaStream_t st);
 // y 给定时 R += y*2σ(v[256+s]/4)；y == nullptr 时 y = Σ_k ye[k] + ye[8]*σ(shg)（MoE 汇总）
 void hc_combine_ss(float* R, const float* y, const float* ye, const float* shg, const float* v, float* ss,
-                   const float* w_next, float* xw, cudaStream_t st);
+                   const float* w_next, float* xw, cudaStream_t st, HcRows ro = HcRows());
 // xn = xw * scale_s（物化 HC 归一化后的输入，供通用 GEMV 用；MTP 层的 HC 权重是 Q5_K）
 void hc_xn(const float* xw, const float* ss, float* xn, cudaStream_t st);
 // MTP 输入：X[s] = [rmsnorm(e)*enorm, rmsnorm(h[s])*hnorm[s]]（4 路，每路 4096）
@@ -28,7 +30,7 @@ void hc_ss(const float* R, float* ss, const float* w_next, float* xw, cudaStream
 // HC_MIX 后半合一：lo = silu(Σ_s sc_s P_s / 4) -> gate = up·lo（Q8_0 256→8192）-> mixed[d] = mean_s xw*sc_s*σ(gate)
 // 每块负责 32 个 d（32 个 warp，每 warp 一个 d 的 4 路行）；块 0 顺带写出 v[0..rows)；qmixed 非空时块内量化成 q8_1
 void hc_up_mix(const WView& up, const float* P, int rows, const float* ss, const float* xw, float* mixed, float* v, cudaStream_t st,
-               Q8_1Block* qmixed = nullptr);
+               Q8_1Block* qmixed = nullptr, HcRows ro = HcRows());
 // mixed = mean_s (R*w*scale_s) * σ(gate)，scale 由 ss 算
 void hc_mix_out_ss(const float* xw, const float* ss, const float* gate, float* mixed, cudaStream_t st);
 // GDN 前处理合一：gates + conv + silu + q/k 的 l2 norm
@@ -56,7 +58,10 @@ void qsa_attn(const float* qn, const uint16_t* kb, const uint16_t* vb, int n_bas
 void advance_pos(int32_t* pos_n, cudaStream_t st);   // pos++, n_tail++
 
 // ---- MoE
-void router_top8(const float* logits, int32_t* ids, float* w, cudaStream_t st);            // softmax + top8 + 归一化
+void router_top8(const float* logits, int32_t* ids, float* w, cudaStream_t st, int rows = 1);   // 多行：logits 行距 N_EXPERT，ids/w 行距 8            // softmax + top8 + 归一化
+// M3 MoE 并集（见 kernels.cu）
+void moe_union(const int32_t* ids, const float* rw, int T, int vmax, int umax, int32_t* uids, int32_t* umap, float* uw, cudaStream_t st);
+void moe_gather(const float* yd, const int32_t* umap, int T, int vmax, float* ye, size_t ye_stride, cudaStream_t st);
 void swiglu(const float* g, const float* u, float* h, int n, cudaStream_t st, Q8_1Block* q = nullptr);   // silu(g)*u
 void moe_combine(const float* ye, const float* ysh, const float* sh_gate, float* y, cudaStream_t st);
 
