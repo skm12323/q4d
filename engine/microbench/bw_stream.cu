@@ -51,10 +51,8 @@ __global__ void __launch_bounds__(512) lsu_kernel(const uint8_t* __restrict__ ba
         const uint4* p = (const uint4*) (base + regs[r].off);
         const uint64_t n16 = regs[r].nbytes / 16;
         for (uint64_t i = gtid; i < n16; i += gthreads) {
-            uint4 v;
-            asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];"
-                         : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p + i));
-            acc.x ^= v.x; acc.y ^= v.y; acc.z ^= v.z; acc.w ^= v.w;
+            const uint4 v = __ldcs(p + i);   // 流式读，不在 L1 驻留
+            acc.x += v.x; acc.y ^= v.y; acc.z += v.z; acc.w ^= v.w;
         }
         if (SYNC && (r + 1 == nregs || regs[r + 1].phase != regs[r].phase)) {
             __syncthreads();
@@ -62,8 +60,8 @@ __global__ void __launch_bounds__(512) lsu_kernel(const uint8_t* __restrict__ ba
             __syncthreads();
         }
     }
-    const unsigned long long x = (unsigned long long) (acc.x ^ acc.y ^ acc.z ^ acc.w);
-    if (x == 0x123456789abcdefULL) atomicAdd(sink, x);  // 防止被优化掉
+    // 每线程无条件写出结果，保证读取不会被编译器删掉
+    reinterpret_cast<uint4*>(sink)[gtid] = acc;
 }
 
 // ---------------------------------------------------------------- TMA (cp.async.bulk + mbarrier)
@@ -188,7 +186,7 @@ int main(int argc, char** argv) {
             chunks.push_back({regs[ri].off + o, (uint32_t) std::min<uint64_t>(chunk_bytes, regs[ri].nbytes - o), (uint32_t) regs[ri].phase});
     Chunk* dch; CK(cudaMalloc(&dch, chunks.size() * sizeof(Chunk)));
     CK(cudaMemcpy(dch, chunks.data(), chunks.size() * sizeof(Chunk), cudaMemcpyHostToDevice));
-    unsigned* ctr; unsigned long long* sink; CK(cudaMalloc(&ctr, 4)); CK(cudaMalloc(&sink, 8));
+    unsigned* ctr; unsigned long long* sink; CK(cudaMalloc(&ctr, 4)); CK(cudaMalloc(&sink, 8 << 20));
     cudaEvent_t e0, e1; CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
 
     auto run = [&](const char* name, auto launch) {
