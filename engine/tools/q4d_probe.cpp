@@ -3,18 +3,28 @@
 //   2. 抽查若干 CUDA 上的权重：从显存拷回前 N 字节，与 GGUF 文件同一偏移比较 -> 是否原始布局、无重排
 //   3. 跑一次预填充，取循环状态 r_l/s_l 和 KV 视图的设备指针与形状
 // 用法: q4d_probe <shard1.gguf> ["prompt"]
+#include <cuda_runtime.h>
+#include <cstdio>
+#include <cstring>
+#include <map>
+#include <memory>
+#include <string>
+#include <typeinfo>
+#include <unordered_map>
+#include <vector>
+#include <set>
+#include <functional>
+// 探针专用：直接看 KV 的私有 layers（正式引擎会改用固定 commit 下的薄访问层）
+#define private public
 #include "llama.h"
 #include "llama-model.h"
 #include "llama-context.h"
 #include "llama-memory-hybrid.h"
 #include "llama-memory-recurrent.h"
-// 探针专用：直接看 KV 的私有 layers（正式引擎会改用固定 commit 下的薄访问层）
-#define private public
-#include "llama-kv-cache.h"
-#undef private
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
 #include "gguf.h"
+#undef private
 
 #include <cuda_runtime.h>
 #include <cstdio>
