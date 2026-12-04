@@ -107,8 +107,7 @@ int main(int argc, char** argv) {
             std::snprintf(tag, sizeof tag, "s_l[%d]", il); tensor_info(tag, rec->s_l[il]);
         }
         llama_kv_cache* kv = hyb->get_mem_attn();
-        std::printf("  kv layers: %zu, v_trans=%d
-", kv->layers.size(), (int) kv->v_trans);
+        std::printf("  kv layers: %zu, v_trans=%d\n", kv->layers.size(), (int) kv->v_trans);
         for (auto& L : kv->layers) {
             if (L.il != 3 && L.il != 39 && L.il != 40) continue;
             char tag[32];
