@@ -86,10 +86,10 @@ __global__ void k_hc_lo_ss(const float* P, int rows, const float* ss, float* lo,
         if (i < HC_LR) lo[i] = silu(x * (1.f / HC));
     }
 }
-__global__ void __launch_bounds__(1024) k_hc_up_mix(const uint8_t* W, size_t row_bytes, const float* P, int rows,
+template <bool MR> __global__ void __launch_bounds__(1024) k_hc_up_mix(const uint8_t* W, size_t row_bytes, const float* P, int rows,
                                                     const float* ss, const float* xw, float* mixed, float* v, Q8_1Block* qm,
                                                     HcRows ro) {
-    {   // 多行（M3 verify）：blockIdx.y = 行
+    if constexpr (MR) {   // 多行（M3 verify）：blockIdx.y = 行；T=1 实例不含这段
         const size_t y = blockIdx.y;
         P += y * ro.P; ss += y * ro.ss; xw += y * ro.xw; mixed += y * ro.mixed; v += y * ro.v;
         if (qm) qm += y * ro.qm;
@@ -178,9 +178,9 @@ __global__ void k_hc_init_ss(float* R, const float* x0, float* ss, const float* 
     const float t = block_sum(v * v);
     if (threadIdx.x == 0) ss[blockIdx.x] = t;
 }
-__global__ void k_hc_combine_ss(float* R, const float* y, const float* ye, const float* shg, const float* v, float* ss,
+template <bool MR> __global__ void k_hc_combine_ss(float* R, const float* y, const float* ye, const float* shg, const float* v, float* ss,
                                 const float* wn, float* xw, HcRows ro) {
-    {
+    if constexpr (MR) {
         const size_t r = blockIdx.y;
         R += r * ro.R; v += r * ro.v; ss += r * ro.ss; xw += r * ro.xw;
         if (y) y += r * ro.y;
@@ -363,8 +363,8 @@ __global__ void __launch_bounds__(256) k_gdn_recur_rows(const float* S, GdnRows 
         for (int i = t; i < GDN_ROWS * GDN_S; i += 256) obase[i] = M[i / GDN_S][i % GDN_S];
     }
 }
-__global__ void k_gdn_out_norm(const float* o, const float* z, const float* w, float* on, Q8_1Block* q, size_t so, size_t sz, size_t sq) {
-    o += blockIdx.y * so; z += blockIdx.y * sz; on += blockIdx.y * so; if (q) q += blockIdx.y * sq;
+template <bool MR> __global__ void k_gdn_out_norm(const float* o, const float* z, const float* w, float* on, Q8_1Block* q, size_t so, size_t sz, size_t sq) {
+    if constexpr (MR) { o += blockIdx.y * so; z += blockIdx.y * sz; on += blockIdx.y * so; if (q) q += blockIdx.y * sq; }
     pdl_sync();
     const int h = blockIdx.x, i = threadIdx.x;
     const float x = o[h * GDN_S + i];
@@ -651,7 +651,7 @@ void hc_lo_ss(const float* P, int rows, const float* ss, float* lo, float* v, cu
 }
 void hc_up_mix(const WView& up, const float* P, int rows, const float* ss, const float* xw, float* mixed, float* v, cudaStream_t st,
                Q8_1Block* qm, HcRows ro) {
-    q4d_launch(k_hc_up_mix, dim3(N_EMBD / 32, ro.n), 1024, 0, st, up.p, up.row_bytes, P, rows, ss, xw, mixed, v, qm, ro);
+    q4d_launch(ro.n > 1 ? k_hc_up_mix<true> : k_hc_up_mix<false>, dim3(N_EMBD / 32, ro.n), 1024, 0, st, up.p, up.row_bytes, P, rows, ss, xw, mixed, v, qm, ro);
 }
 void hc_mix_out(const float* xn, const float* gate, float* mixed, cudaStream_t st) {
     q4d_launch(k_hc_mix_out, N_EMBD / 256, 256, 0, st, xn, gate, mixed);
@@ -663,7 +663,7 @@ void hc_init(float* R, const float* x0, cudaStream_t st) { q4d_launch(k_hc_init,
 void hc_init_ss(float* R, const float* x0, float* ss, const float* wn, float* xw, cudaStream_t st) { q4d_launch(k_hc_init_ss, 32, 256, 0, st, R, x0, ss, wn, xw); }
 void hc_combine_ss(float* R, const float* y, const float* ye, const float* shg, const float* v, float* ss,
                    const float* wn, float* xw, cudaStream_t st, HcRows ro) {
-    q4d_launch(k_hc_combine_ss, dim3(32, ro.n), 256, 0, st, R, y, ye, shg, v, ss, wn, xw, ro);
+    q4d_launch(ro.n > 1 ? k_hc_combine_ss<true> : k_hc_combine_ss<false>, dim3(32, ro.n), 256, 0, st, R, y, ye, shg, v, ss, wn, xw, ro);
 }
 void hc_xn(const float* xw, const float* ss, float* xn, cudaStream_t st) { q4d_launch(k_hc_xn, HC * N_EMBD / 256, 256, 0, st, xw, ss, xn); }
 void mtp_input(const float* e, const float* h, const float* enorm, const float* hnorm, float* X, cudaStream_t st) {
@@ -689,7 +689,7 @@ void gdn_recur(float* S, const float* c, const float* beta, const float* g, floa
 }
 void gdn_out_norm(const float* o, const float* z, const float* w, float* on, cudaStream_t st, Q8_1Block* q,
                   int rows, size_t so, size_t sz, size_t sq) {
-    q4d_launch(k_gdn_out_norm, dim3(GDN_HV, rows), GDN_S, 0, st, o, z, w, on, q, so, sz, sq);
+    q4d_launch(rows > 1 ? k_gdn_out_norm<true> : k_gdn_out_norm<false>, dim3(GDN_HV, rows), GDN_S, 0, st, o, z, w, on, q, so, sz, sq);
 }
 void gdn_recur_rows(const float* S, const GdnRows& gr, cudaStream_t st) {
     q4d_launch(k_gdn_recur_rows, dim3(GDN_HV, GDN_S / GDN_ROWS), 256, 0, st, S, gr);
