@@ -93,28 +93,9 @@ __device__ __forceinline__ float row_dot(const uint8_t* row, WType t, int n, con
         break; }
     case WType::Q8_0: {
         const int nb = n / 32;
-        if (nb / nparts >= 32) {
-            // 长行：每个 lane 负责整块（34 字节），块按 lane 交错
-            for (int b = part * 32 + lane; b < nb; b += 32 * nparts) {
-                const uint8_t* blk = row + (size_t) b * 34;
-                const float d = h2f(*(const uint16_t*) blk);
-                const uint16_t* q2 = (const uint16_t*) (blk + 2);
-                const float4* xv = (const float4*) (x + b * 32);
-                float acc = 0.f;
-#pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    const uint16_t a = q2[2 * i], c = q2[2 * i + 1];
-                    const float4 xx = xv[i];
-                    acc += (float) (int8_t) (a & 0xFF) * xx.x + (float) (int8_t) (a >> 8) * xx.y
-                         + (float) (int8_t) (c & 0xFF) * xx.z + (float) (int8_t) (c >> 8) * xx.w;
-                }
-                s += d * acc;
-            }
-        } else {
-            for (int b = part; b < nb; b += nparts) {
-                const uint8_t* blk = row + b * 34;
-                s += h2f(*(const uint16_t*) blk) * (float) ((const int8_t*) (blk + 2))[lane] * x[b * 32 + lane];
-            }
+        for (int b = part; b < nb; b += nparts) {
+            const uint8_t* blk = row + b * 34;
+            s += h2f(*(const uint16_t*) blk) * (float) ((const int8_t*) (blk + 2))[lane] * x[b * 32 + lane];
         }
         break; }
     case WType::F32: for (int i = lane + 32 * part; i < n; i += 32 * nparts) s += ((const float*) row)[i] * x[i]; break;
