@@ -20,6 +20,9 @@ void hc_combine_ss(float* R, const float* y, const float* ye, const float* shg, 
                    const float* w_next, float* xw, cudaStream_t st);
 // 只重算分片（调试：teacher forcing 注入 R 之后）
 void hc_ss(const float* R, float* ss, const float* w_next, float* xw, cudaStream_t st);
+// HC_MIX 后半合一：lo = silu(Σ_s sc_s P_s / 4) -> gate = up·lo（Q8_0 256→8192）-> mixed[d] = mean_s xw*sc_s*σ(gate)
+// 每块负责 8 个 d 的 4 路共 32 行；块 0 顺带写出 v[0..rows)（inject 行供 combine 用）
+void hc_up_mix(const WView& up, const float* P, int rows, const float* ss, const float* xw, float* mixed, float* v, cudaStream_t st);
 // mixed = mean_s (R*w*scale_s) * σ(gate)，scale 由 ss 算
 void hc_mix_out_ss(const float* xw, const float* ss, const float* gate, float* mixed, cudaStream_t st);
 // GDN 前处理合一：gates + conv + silu + q/k 的 l2 norm

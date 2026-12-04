@@ -70,6 +70,54 @@ __global__ void k_hc_lo_ss(const float* P, int rows, const float* ss, float* lo,
         if (i < HC_LR) lo[i] = silu(x * (1.f / HC));
     }
 }
+__global__ void __launch_bounds__(256) k_hc_up_mix(const uint8_t* W, size_t row_bytes, const float* P, int rows,
+                                                   const float* ss, const float* xw, float* mixed, float* v) {
+    // 权重不依赖上游：先预取本块 32 行
+    const int d0 = blockIdx.x * 8;
+    for (int i = threadIdx.x; i < 32; i += blockDim.x) {
+        const int s = i / 8, d = d0 + i % 8;
+        const char* p = (const char*) (W + (size_t) (s * N_EMBD + d) * row_bytes);
+        asm volatile("prefetch.global.L2 [%0];" :: "l"(p));
+        asm volatile("prefetch.global.L2 [%0];" :: "l"(p + 128));
+        asm volatile("prefetch.global.L2 [%0];" :: "l"(p + 256));
+    }
+    pdl_sync();
+    __shared__ float sc[HC];
+    __shared__ float lo[HC_LR];
+    if (threadIdx.x < HC) {
+        float t = 0.f;
+        for (int p = 0; p < 8; ++p) t += ss[threadIdx.x * 8 + p];
+        sc[threadIdx.x] = 1.f / sqrtf(t / N_EMBD + RMS_EPS);
+    }
+    __syncthreads();
+    {
+        const int i = threadIdx.x;   // 256 线程 = 256 个 lo
+        float x = 0.f;
+#pragma unroll
+        for (int s = 0; s < HC; ++s) x += sc[s] * P[s * rows + i];
+        lo[i] = silu(x * (1.f / HC));
+        if (blockIdx.x == 0) { v[i] = x; if (i < rows - HC_LR) { float y = 0.f; for (int s = 0; s < HC; ++s) y += sc[s] * P[s * rows + HC_LR + i]; v[HC_LR + i] = y; } }
+    }
+    __syncthreads();
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int d = d0 + warp;
+    float m = 0.f;
+#pragma unroll
+    for (int s = 0; s < HC; ++s) {
+        const uint8_t* row = W + (size_t) (s * N_EMBD + d) * row_bytes;
+        float g = 0.f;
+#pragma unroll
+        for (int b = 0; b < HC_LR / 32; ++b) {
+            const uint8_t* blk = row + b * 34;
+            g += __half2float(__ushort_as_half(*(const uint16_t*) blk)) * (float) ((const int8_t*) (blk + 2))[lane] * lo[b * 32 + lane];
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) g += __shfl_xor_sync(0xffffffffu, g, o);
+        const int i = s * N_EMBD + d;
+        m += xw[i] * sc[s] * sigm(g);
+    }
+    if (lane == 0) mixed[d] = m * (1.f / HC);
+}
 __global__ void k_hc_mix_out(const float* xn, const float* gate, float* mixed) {
     pdl_sync();
     const int d = blockIdx.x * blockDim.x + threadIdx.x;
@@ -465,6 +513,9 @@ void hc_norm(const float* R, const float* w, float* xn, cudaStream_t st) { q4d_l
 void hc_lo(const float* v, int n_lo, float* lo, float* inj, cudaStream_t st) { q4d_launch(k_hc_lo, 1, n_lo, 0, st, v, n_lo, lo, inj); }
 void hc_lo_ss(const float* P, int rows, const float* ss, float* lo, float* v, cudaStream_t st) {
     q4d_launch(k_hc_lo_ss, 1, 288, 0, st, P, rows, ss, lo, v);
+}
+void hc_up_mix(const WView& up, const float* P, int rows, const float* ss, const float* xw, float* mixed, float* v, cudaStream_t st) {
+    q4d_launch(k_hc_up_mix, N_EMBD / 8, 256, 0, st, up.p, up.row_bytes, P, rows, ss, xw, mixed, v);
 }
 void hc_mix_out(const float* xn, const float* gate, float* mixed, cudaStream_t st) {
     q4d_launch(k_hc_mix_out, N_EMBD / 256, 256, 0, st, xn, gate, mixed);
