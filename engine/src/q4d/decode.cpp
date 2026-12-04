@@ -4,6 +4,7 @@
 
 #include <cstring>
 #include <cstdlib>
+#include <chrono>
 #include <map>
 #include <memory>
 #include <set>
@@ -211,10 +212,14 @@ void Decoder::forward() {
 
 int32_t Decoder::step(int32_t token) {
     if (n_tail_ >= max_tail_) { std::fprintf(stderr, "q4d: tail full\n"); std::abort(); }
+    static const bool timing = std::getenv("Q4D_TIMING") != nullptr;
+    static double t_host = 0, t_gpu = 0; static int n_t = 0;
+    const auto t0 = std::chrono::steady_clock::now();
     std::vector<float> x0, pe;
     host_embed(token, x0, pe);
     std::memcpy(h_x0_, x0.data(), N_EMBD * 4);
     std::memcpy(h_pemb_, pe.data(), N_EMBD * 4);
+    const auto t1 = std::chrono::steady_clock::now();
     const bool debug = on_tensor || on_inject || std::getenv("Q4D_NO_GRAPH");
     if (debug) {
         forward();
@@ -230,6 +235,12 @@ int32_t Decoder::step(int32_t token) {
         Q4D_CK(cudaGraphLaunch(gexec_, st_));
     }
     Q4D_CK(cudaStreamSynchronize(st_));
+    if (timing) {
+        const auto t2 = std::chrono::steady_clock::now();
+        t_host += std::chrono::duration<double, std::micro>(t1 - t0).count();
+        t_gpu += std::chrono::duration<double, std::micro>(t2 - t1).count();
+        if (++n_t % 64 == 0) std::fprintf(stderr, "q4d timing: host_embed %.1f us, gpu %.1f us per token\n", t_host / n_t, t_gpu / n_t);
+    }
     hist_.push_back(token);
     ++n_tail_;
     return *h_tok_;
