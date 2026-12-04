@@ -13,7 +13,12 @@ struct GemvArgs {
 };
 
 void gemv(const GemvArgs& a, cudaStream_t st);
+
+// 批量 GEMV：一次发射处理若干个互相独立的 GemvArgs（每个 job 占 gridDim.y 的一格）。
+// jobs 数组需在设备内存里（指针在 CUDA graph 捕获后不能变，所以由调用方预先建好并保持存活）。
+void gemv_batch(const GemvArgs* d_jobs, int n_jobs, int max_rows, cudaStream_t st);
 // 调试开关：对量化权重的 GEMV，先把激活按 q8_1 量化再反量化（仿真 llama.cpp mmvq），便于逐层严格对齐
 void gemv_set_emulate_q8(bool on);
+bool gemv_emulate_q8();
 
 }  // namespace q4d

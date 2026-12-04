@@ -2,6 +2,7 @@
 #include "gemv.hpp"
 #include "kernels.cuh"
 
+#include <algorithm>
 #include <cstring>
 #include <cstdlib>
 #include <chrono>
@@ -47,15 +48,54 @@ Decoder::Decoder(const ModelW& w, int max_tail) : w_(w), max_tail_(max_tail) {
     d_g_ = dalloc(GDN_HV); d_o_ = dalloc(GDN_INNER); d_on_ = dalloc(GDN_INNER);
     d_qg_ = dalloc(2 * N_HEAD * HEAD_DIM); d_k_ = dalloc(512); d_vv_ = dalloc(512); d_qn_ = dalloc(N_HEAD * HEAD_DIM);
     d_agate_ = dalloc(N_HEAD * HEAD_DIM);
-    d_rl_ = dalloc(N_EXPERT); d_ge_ = dalloc(TOPK * FF_EXP); d_ue_ = dalloc(TOPK * FF_EXP); d_he_ = dalloc(TOPK * FF_EXP);
-    d_ye_ = dalloc(TOPK * N_EMBD); d_gs_ = dalloc(FF_EXP); d_us_ = dalloc(FF_EXP); d_hs_ = dalloc(FF_EXP);
+    d_rl_ = dalloc(N_EXPERT); d_ge_ = dalloc((TOPK + 1) * FF_EXP); d_ue_ = dalloc((TOPK + 1) * FF_EXP); d_he_ = dalloc((TOPK + 1) * FF_EXP);
+    d_ye_ = dalloc((TOPK + 1) * N_EMBD); d_gs_ = dalloc(FF_EXP); d_us_ = dalloc(FF_EXP); d_hs_ = dalloc(FF_EXP);
     d_ys_ = dalloc(N_EMBD); d_shg_ = dalloc(1);
     Q4D_CK(cudaMalloc(&d_ids_, TOPK * 4)); d_rw_ = dalloc(TOPK);
     d_x0_ = dalloc(N_EMBD); d_pemb_ = dalloc(N_EMBD); d_pkey_ = dalloc(HC * N_EMBD); d_pval_ = dalloc(N_EMBD);
     d_logits_ = dalloc(N_VOCAB); d_tv_ = dalloc(256);
     Q4D_CK(cudaMalloc(&d_ti_, 256 * 4)); Q4D_CK(cudaMalloc(&d_tok_, 4));
     Q4D_CK(cudaMalloc(&d_posn_, 2 * 4));
+    build_batches();
     Q4D_CK(cudaMallocHost(&h_x0_, N_EMBD * 4)); Q4D_CK(cudaMallocHost(&h_pemb_, N_EMBD * 4)); Q4D_CK(cudaMallocHost(&h_tok_, 4));
+}
+
+void Decoder::make_batch(Batch& b, std::vector<GemvArgs> jobs) {
+    b.h = std::move(jobs);
+    b.max_rows = 0;
+    for (auto& j : b.h) b.max_rows = std::max(b.max_rows, j.nrows < 0 ? j.w.out - j.r0 : j.nrows);
+    Q4D_CK(cudaMalloc(&b.d, b.h.size() * sizeof(GemvArgs)));
+    Q4D_CK(cudaMemcpy(b.d, b.h.data(), b.h.size() * sizeof(GemvArgs), cudaMemcpyHostToDevice));
+}
+
+void Decoder::run(const Batch& b) {
+    if (gemv_emulate_q8()) { for (auto& j : b.h) gemv(j, st_); return; }
+    gemv_batch(b.d, (int) b.h.size(), b.max_rows, st_);
+}
+
+void Decoder::build_batches() {
+    auto J = [](const WView& w, const float* x, float* y) { GemvArgs a; a.w = w; a.x = x; a.y = y; return a; };
+    for (int il = 0; il < N_LAYER; ++il) {
+        const LayerW& L = w_.L[il];
+        if (!is_qsa(il)) make_batch(b_attn_[il], {J(L.qkv_gate, d_mixed_, d_qkvz_), J(L.beta_alpha, d_mixed_, d_ba_)});
+        else make_batch(b_attn_[il], {J(L.attn_q, d_mixed_, d_qg_), J(L.attn_k, d_mixed_, d_k_), J(L.attn_v, d_mixed_, d_vv_)});
+        std::vector<GemvArgs> gu;
+        for (int k = 0; k < TOPK; ++k) {
+            GemvArgs g = J(L.gate_exps, d_mixed_, d_ge_ + k * FF_EXP); g.mat_ids = d_ids_; g.mat_slot = k; gu.push_back(g);
+            GemvArgs u = J(L.up_exps, d_mixed_, d_ue_ + k * FF_EXP); u.mat_ids = d_ids_; u.mat_slot = k; gu.push_back(u);
+        }
+        gu.push_back(J(L.gate_sh, d_mixed_, d_ge_ + TOPK * FF_EXP));
+        gu.push_back(J(L.up_sh, d_mixed_, d_ue_ + TOPK * FF_EXP));
+        gu.push_back(J(L.gate_inp_sh, d_mixed_, d_shg_));
+        make_batch(b_ffn_gu_[il], gu);
+        std::vector<GemvArgs> dn;
+        for (int k = 0; k < TOPK; ++k) {
+            GemvArgs a = J(L.down_exps, d_he_ + k * FF_EXP, d_ye_ + k * N_EMBD);
+            a.mat_ids = d_ids_; a.mat_slot = k; a.y_scale = d_rw_; a.y_scale_idx = k; dn.push_back(a);
+        }
+        dn.push_back(J(L.down_sh, d_he_ + TOPK * FF_EXP, d_ye_ + TOPK * N_EMBD));
+        make_batch(b_ffn_down_[il], dn);
+    }
 }
 
 Decoder::~Decoder() { if (gexec_) cudaGraphExecDestroy(gexec_); cudaStreamDestroy(st_); }
@@ -135,8 +175,7 @@ void Decoder::layer(int il) {
     }
     hc_mix(L.hc_attn, false, "attn", il);
     if (!is_qsa(il)) {
-        GemvArgs a; a.w = L.qkv_gate; a.x = d_mixed_; a.y = d_qkvz_; gemv(a, st_);
-        GemvArgs b; b.w = L.beta_alpha; b.x = d_mixed_; b.y = d_ba_; gemv(b, st_);
+        run(b_attn_[il]);
         gdn_gates(d_ba_, L.ssm_dt, L.ssm_a, d_beta_, d_g_, st_);
         gdn_conv(d_qkvz_, d_cs_[il], L.ssm_conv1d, d_c_, st_);
         gdn_recur(d_S_[il], d_c_, d_beta_, d_g_, d_o_, st_);
@@ -145,9 +184,7 @@ void Decoder::layer(int il) {
         GemvArgs c; c.w = L.ssm_out; c.x = d_on_; c.y = d_y_; gemv(c, st_);
         emit("linear_attn_out" + sfx, d_y_, N_EMBD);
     } else {
-        GemvArgs a; a.w = L.attn_q; a.x = d_mixed_; a.y = d_qg_; gemv(a, st_);
-        GemvArgs b; b.w = L.attn_k; b.x = d_mixed_; b.y = d_k_; gemv(b, st_);
-        GemvArgs c; c.w = L.attn_v; c.x = d_mixed_; c.y = d_vv_; gemv(c, st_);
+        run(b_attn_[il]);
         qsa_prep(d_qg_, d_k_, d_vv_, L.q_norm, L.k_norm, d_posn_, d_qn_, d_agate_, tail_k_[il], tail_v_[il], st_,
                  on_tensor ? d_on_ : nullptr);
         emit("Qcur" + sfx, d_qn_, N_HEAD * HEAD_DIM);
@@ -174,21 +211,10 @@ void Decoder::layer(int il) {
         emit("ffn_moe_topk" + sfx, tmp, TOPK); cudaFree(tmp);
         emit("ffn_moe_logits" + sfx, d_rl_, N_EXPERT);
     }
-    for (int k = 0; k < TOPK; ++k) {
-        GemvArgs g; g.w = L.gate_exps; g.x = d_mixed_; g.y = d_ge_ + k * FF_EXP; g.mat_ids = d_ids_; g.mat_slot = k; gemv(g, st_);
-        GemvArgs u; u.w = L.up_exps; u.x = d_mixed_; u.y = d_ue_ + k * FF_EXP; u.mat_ids = d_ids_; u.mat_slot = k; gemv(u, st_);
-    }
-    swiglu(d_ge_, d_ue_, d_he_, TOPK * FF_EXP, st_);
-    for (int k = 0; k < TOPK; ++k) {
-        GemvArgs dn; dn.w = L.down_exps; dn.x = d_he_ + k * FF_EXP; dn.y = d_ye_ + k * N_EMBD; dn.mat_ids = d_ids_;
-        dn.mat_slot = k; dn.y_scale = d_rw_; dn.y_scale_idx = k; gemv(dn, st_);
-    }
-    { GemvArgs g; g.w = L.gate_sh; g.x = d_mixed_; g.y = d_gs_; gemv(g, st_); }
-    { GemvArgs u; u.w = L.up_sh; u.x = d_mixed_; u.y = d_us_; gemv(u, st_); }
-    swiglu(d_gs_, d_us_, d_hs_, FF_EXP, st_);
-    { GemvArgs dn; dn.w = L.down_sh; dn.x = d_hs_; dn.y = d_ys_; gemv(dn, st_); }
-    { GemvArgs sg; sg.w = L.gate_inp_sh; sg.x = d_mixed_; sg.y = d_shg_; gemv(sg, st_); }
-    moe_combine(d_ye_, d_ys_, d_shg_, d_y_, st_);
+    run(b_ffn_gu_[il]);
+    swiglu(d_ge_, d_ue_, d_he_, (TOPK + 1) * FF_EXP, st_);
+    run(b_ffn_down_[il]);
+    moe_combine(d_ye_, d_ye_ + TOPK * N_EMBD, d_shg_, d_y_, st_);
     emit("ffn_out" + sfx, d_y_, N_EMBD);
     hc_combine(d_R_, d_y_, d_inj_, st_);
     emit("l_last" + sfx, d_R_, HC * N_EMBD);

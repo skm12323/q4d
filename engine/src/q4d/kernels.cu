@@ -93,21 +93,32 @@ __global__ void k_gdn_gates(const float* ba, const float* dt, const float* a, fl
     const float sp = x > 20.f ? x : logf(1.f + expf(x));
     g[h] = sp * a[h];
 }
-__global__ void k_gdn_recur(float* S, const float* c, const float* beta, const float* g, float* o) {
-    const int h = blockIdx.x, j = threadIdx.x, kh = h % GDN_HK;
+// 每个块处理一个 v 头的 32 行（行之间相互独立）；状态片先合并读入 smem（行距 129 避免 bank 冲突）
+constexpr int GDN_ROWS = 32;
+__global__ void __launch_bounds__(256) k_gdn_recur(float* S, const float* c, const float* beta, const float* g, float* o) {
+    const int h = blockIdx.x, j0 = blockIdx.y * GDN_ROWS, kh = h % GDN_HK, t = threadIdx.x;
     __shared__ float q[GDN_S], k[GDN_S];
-    q[j] = c[kh * GDN_S + j];
-    k[j] = c[GDN_HK * GDN_S + kh * GDN_S + j];
-    __syncthreads();
-    const float v = c[2 * GDN_HK * GDN_S + h * GDN_S + j];
-    float* row = S + (size_t) h * GDN_S * GDN_S + (size_t) j * GDN_S;   // row j = M[j][:] = S[:][j]
+    __shared__ float M[GDN_ROWS][GDN_S + 1];
+    __shared__ float part[GDN_ROWS][8];
+    if (t < GDN_S) { q[t] = c[kh * GDN_S + t]; k[t] = c[GDN_HK * GDN_S + kh * GDN_S + t]; }
+    float* base = S + (size_t) h * GDN_S * GDN_S + (size_t) j0 * GDN_S;
     const float e = expf(g[h]);
+    for (int i = t; i < GDN_ROWS * GDN_S; i += 256) M[i / GDN_S][i % GDN_S] = base[i] * e;
+    __syncthreads();
+    // 每行 8 个线程分担 128 列：线程 (row = t/8, part = t%8) 处理列 part, part+8, ...
+    const int row = t / 8, pt = t % 8;
     float dk = 0.f;
-    for (int i = 0; i < GDN_S; ++i) { const float m = row[i] * e; row[i] = m; dk += m * k[i]; }
-    const float d = (v - dk) * beta[h];
+    for (int i = pt; i < GDN_S; i += 8) dk += M[row][i] * k[i];
+    dk += __shfl_xor_sync(0xffffffffu, dk, 1); dk += __shfl_xor_sync(0xffffffffu, dk, 2); dk += __shfl_xor_sync(0xffffffffu, dk, 4);
+    const int j = j0 + row;
+    const float d = (c[2 * GDN_HK * GDN_S + h * GDN_S + j] - dk) * beta[h];
     float acc = 0.f;
-    for (int i = 0; i < GDN_S; ++i) { const float m = row[i] + k[i] * d; row[i] = m; acc += m * q[i]; }
-    o[h * GDN_S + j] = acc * (1.f / sqrtf((float) GDN_S));
+    for (int i = pt; i < GDN_S; i += 8) { const float m = M[row][i] + k[i] * d; M[row][i] = m; acc += m * q[i]; }
+    acc += __shfl_xor_sync(0xffffffffu, acc, 1); acc += __shfl_xor_sync(0xffffffffu, acc, 2); acc += __shfl_xor_sync(0xffffffffu, acc, 4);
+    if (pt == 0) o[h * GDN_S + j] = acc * (1.f / sqrtf((float) GDN_S));
+    __syncthreads();
+    for (int i = t; i < GDN_ROWS * GDN_S; i += 256) base[i] = M[i / GDN_S][i % GDN_S];
+    (void) part;
 }
 __global__ void k_gdn_out_norm(const float* o, const float* z, const float* w, float* on) {
     const int h = blockIdx.x, i = threadIdx.x;
@@ -343,7 +354,7 @@ void gdn_gates(const float* ba, const float* dt, const float* a, float* beta, fl
     k_gdn_gates<<<1, 32, 0, st>>>(ba, dt, a, beta, g);
 }
 void gdn_recur(float* S, const float* c, const float* beta, const float* g, float* o, cudaStream_t st) {
-    k_gdn_recur<<<GDN_HV, GDN_S, 0, st>>>(S, c, beta, g, o);
+    k_gdn_recur<<<dim3(GDN_HV, GDN_S / GDN_ROWS), 256, 0, st>>>(S, c, beta, g, o);
 }
 void gdn_out_norm(const float* o, const float* z, const float* w, float* on, cudaStream_t st) {
     k_gdn_out_norm<<<GDN_HV, GDN_S, 0, st>>>(o, z, w, on);

@@ -2,6 +2,7 @@
 // M1：单 token decode（T=1）。llama.cpp 持有规范状态；本引擎在 attach() 时拷贝 GDN/conv/PLE 状态，
 // KV 的已有部分原地只读，新 token 的 K/V 写进自己的 tail 缓冲。
 #include "model.hpp"
+#include "gemv.hpp"
 #include <functional>
 #include <map>
 #include <string>
@@ -33,6 +34,11 @@ public:
 private:
     void layer(int il);
     void forward();   // 一步前向（可被 CUDA graph 捕获）
+    struct Batch { std::vector<GemvArgs> h; GemvArgs* d = nullptr; int max_rows = 0; };
+    void make_batch(Batch& b, std::vector<GemvArgs> jobs);
+    void run(const Batch& b);
+    void build_batches();
+    Batch b_attn_[N_LAYER], b_ffn_gu_[N_LAYER], b_ffn_down_[N_LAYER];
     void hc_mix(const HcW& hw, bool head, const char* tag, int il);
     void emit(const std::string& name, const float* d, int n);
     void host_embed(int32_t token, std::vector<float>& x0, std::vector<float>& ple_emb);
