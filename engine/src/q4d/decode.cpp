@@ -45,6 +45,7 @@ Decoder::Decoder(const ModelW& w, int max_tail) : w_(w), max_tail_(max_tail) {
         }
     }
     d_ple_hist_ = dalloc((size_t) HC * N_EMBD * 9);
+    d_ss_ = dalloc(2 * N_LAYER * 32 + 32);
     d_kraw_ = dalloc(IDX_DIM); d_qraw_ = dalloc(IDX_HEADS * IDX_DIM); d_qi_ = dalloc(IDX_HEADS * IDX_DIM);
     d_score_ = dalloc(IDX_MAX_POOLS);
     Q4D_CK(cudaMalloc(&d_cells_, (IDX_TOPK + KPOOL) * 4)); Q4D_CK(cudaMalloc(&d_ncells_, 4));
@@ -70,13 +71,14 @@ void Decoder::make_batch(Batch& b, std::vector<GemvArgs> jobs) {
     b.h = std::move(jobs);
     b.max_rows = 0;
     for (auto& j : b.h) b.max_rows = std::max(b.max_rows, gemv_blocks(j));   // 这里存的是块数
+    for (auto& j : b.h) if (j.xmode != XM_PLAIN) b.smem = std::max(b.smem, j.w.in);
     Q4D_CK(cudaMalloc(&b.d, b.h.size() * sizeof(GemvArgs)));
     Q4D_CK(cudaMemcpy(b.d, b.h.data(), b.h.size() * sizeof(GemvArgs), cudaMemcpyHostToDevice));
 }
 
 void Decoder::run(const Batch& b) {
     if (gemv_emulate_q8()) { for (auto& j : b.h) gemv(j, st_); return; }
-    gemv_batch(b.d, (int) b.h.size(), b.max_rows, st_);
+    gemv_batch(b.d, (int) b.h.size(), b.max_rows, st_, b.smem);
 }
 
 void Decoder::build_batches() {
@@ -97,10 +99,11 @@ void Decoder::build_batches() {
         make_batch(b_ffn_gu_[il], gu);
         std::vector<GemvArgs> dn;
         for (int k = 0; k < TOPK; ++k) {
-            GemvArgs a = J(L.down_exps, d_he_ + k * FF_EXP, d_ye_ + k * N_EMBD);
+            GemvArgs a = J(L.down_exps, d_ge_ + k * FF_EXP, d_ye_ + k * N_EMBD);
+            a.xmode = XM_SILU_MUL; a.x2 = d_ue_ + k * FF_EXP;
             a.mat_ids = d_ids_; a.mat_slot = k; a.y_scale = d_rw_; a.y_scale_idx = k; dn.push_back(a);
         }
-        dn.push_back(J(L.down_sh, d_he_ + TOPK * FF_EXP, d_ye_ + TOPK * N_EMBD));
+        { GemvArgs a = J(L.down_sh, d_ge_ + TOPK * FF_EXP, d_ye_ + TOPK * N_EMBD); a.xmode = XM_SILU_MUL; a.x2 = d_ue_ + TOPK * FF_EXP; dn.push_back(a); }
         make_batch(b_ffn_down_[il], dn);
     }
 }
@@ -173,30 +176,30 @@ void Decoder::host_embed(int32_t token, std::vector<float>& x0, std::vector<floa
     if (w_.ple_scale != 1.f) for (auto& v : pe) v *= w_.ple_scale;
 }
 
-void Decoder::hc_mix(const HcW& hw, bool head, const char* tag, int il) {
-    hc_norm(d_R_, hw.norm, d_xn_, st_);
-    GemvArgs a; a.w = head ? hw.down : hw.down_inject; a.x = d_xn_; a.y = d_v_; gemv(a, st_);
-    hc_lo(d_v_, HC_LR, d_lo_, head ? nullptr : d_inj_, st_);
-    GemvArgs b; b.w = hw.up; b.x = d_lo_; b.y = d_gate_; gemv(b, st_);
-    hc_mix_out(d_xn_, d_gate_, d_mixed_, st_);
-    (void) tag;
+void Decoder::hc_mix(const HcW& hw, bool head, int slot, int il) {
+    GemvArgs a; a.w = head ? hw.down : hw.down_inject; a.x = d_R_; a.x2 = hw.norm; a.x3 = ss(slot); a.xmode = XM_HCNORM;
+    a.y = d_v_; gemv(a, st_);
+    GemvArgs b; b.w = hw.up; b.x = d_v_; b.xmode = XM_SILU_Q; b.y = d_gate_; gemv(b, st_);
+    hc_mix_out_ss(d_R_, hw.norm, ss(slot), d_gate_, d_mixed_, st_);
     if (!head) emit("hc_mixed-" + std::to_string(il), d_mixed_, N_EMBD);
 }
 
 void Decoder::layer(int il) {
     const LayerW& L = w_.L[il];
     const std::string sfx = "-" + std::to_string(il);
-    if (on_inject && il > 0) { Q4D_CK(cudaStreamSynchronize(st_)); on_inject("l_last-" + std::to_string(il - 1), d_R_, HC * N_EMBD); }
+    if (on_inject && il > 0) {
+        Q4D_CK(cudaStreamSynchronize(st_));
+        if (on_inject("l_last-" + std::to_string(il - 1), d_R_, HC * N_EMBD)) hc_ss(d_R_, ss(2 * il), st_);
+    }
     if (il == 1) {
         GemvArgs a; a.w = L.ple_key; a.x = d_pemb_; a.y = d_pkey_; gemv(a, st_);
         GemvArgs b; b.w = L.ple_value; b.x = d_pemb_; b.y = d_pval_; gemv(b, st_);
-        ple_apply(d_R_, d_pkey_, d_pval_, L.ple_norm_key, L.ple_norm_query, L.ple_norm_conv, L.ple_conv1d, d_ple_hist_, st_);
+        ple_apply(d_R_, d_pkey_, d_pval_, L.ple_norm_key, L.ple_norm_query, L.ple_norm_conv, L.ple_conv1d, d_ple_hist_, st_, ss(2 * il));
     }
-    hc_mix(L.hc_attn, false, "attn", il);
+    hc_mix(L.hc_attn, false, 2 * il, il);
     if (!is_qsa(il)) {
         run(b_attn_[il]);
-        gdn_gates(d_ba_, L.ssm_dt, L.ssm_a, d_beta_, d_g_, st_);
-        gdn_conv(d_qkvz_, d_cs_[il], L.ssm_conv1d, d_c_, st_);
+        gdn_pre(d_qkvz_, d_cs_[il], L.ssm_conv1d, d_c_, d_ba_, L.ssm_dt, L.ssm_a, d_beta_, d_g_, st_);
         gdn_recur(d_S_[il], d_c_, d_beta_, d_g_, d_o_, st_);
         emit("attn_output" + sfx, d_o_, GDN_INNER);
         gdn_out_norm(d_o_, d_qkvz_ + GDN_QKV, L.ssm_norm, d_on_, st_);
@@ -218,10 +221,13 @@ void Decoder::layer(int il) {
         GemvArgs d; d.w = L.attn_out; d.x = d_o_; d.y = d_y_; gemv(d, st_);
         emit("attn_output" + sfx, d_y_, N_EMBD);
     }
-    hc_combine(d_R_, d_y_, d_inj_, st_);
+    hc_combine_ss(d_R_, d_y_, nullptr, nullptr, d_v_, ss(2 * il + 1), st_);
     emit("hc_combine" + sfx, d_R_, HC * N_EMBD);
-    if (on_inject) { Q4D_CK(cudaStreamSynchronize(st_)); on_inject("hc_combine" + sfx, d_R_, HC * N_EMBD); }
-    hc_mix(L.hc_ffn, false, "ffn", il);
+    if (on_inject) {
+        Q4D_CK(cudaStreamSynchronize(st_));
+        if (on_inject("hc_combine" + sfx, d_R_, HC * N_EMBD)) hc_ss(d_R_, ss(2 * il + 1), st_);
+    }
+    hc_mix(L.hc_ffn, false, 2 * il + 1, il);
     // MoE
     { GemvArgs a; a.w = L.gate_inp; a.x = d_mixed_; a.y = d_rl_; gemv(a, st_); }
     router_top8(d_rl_, d_ids_, d_rw_, st_);
@@ -234,11 +240,10 @@ void Decoder::layer(int il) {
         emit("ffn_moe_logits" + sfx, d_rl_, N_EXPERT);
     }
     run(b_ffn_gu_[il]);
-    swiglu(d_ge_, d_ue_, d_he_, (TOPK + 1) * FF_EXP, st_);
     run(b_ffn_down_[il]);
-    moe_combine(d_ye_, d_ye_ + TOPK * N_EMBD, d_shg_, d_y_, st_);
+    if (on_tensor) moe_combine(d_ye_, d_ye_ + TOPK * N_EMBD, d_shg_, d_y_, st_);   // 仅调试时物化 ffn_out
     emit("ffn_out" + sfx, d_y_, N_EMBD);
-    hc_combine(d_R_, d_y_, d_inj_, st_);
+    hc_combine_ss(d_R_, nullptr, d_ye_, d_shg_, d_v_, ss(2 * il + 2), st_);
     emit("l_last" + sfx, d_R_, HC * N_EMBD);
 }
 
@@ -246,10 +251,10 @@ void Decoder::forward() {
     Q4D_CK(cudaMemcpyAsync(d_x0_, h_x0_, N_EMBD * 4, cudaMemcpyHostToDevice, st_));
     Q4D_CK(cudaMemcpyAsync(d_pemb_, h_pemb_, N_EMBD * 4, cudaMemcpyHostToDevice, st_));
     emit("ple_embd", d_pemb_, N_EMBD);
-    hc_init(d_R_, d_x0_, st_);
+    hc_init_ss(d_R_, d_x0_, ss(0), st_);
     for (int il = 0; il < N_LAYER; ++il) layer(il);
     emit("h_nextn", d_R_, HC * N_EMBD);
-    hc_mix(w_.hc_head, true, "head", -1);
+    hc_mix(w_.hc_head, true, 2 * N_LAYER, -1);
     emit("result_norm", d_mixed_, N_EMBD);
     GemvArgs o; o.w = w_.output; o.x = d_mixed_; o.y = d_logits_; gemv(o, st_);
     emit("result_output", d_logits_, N_VOCAB);

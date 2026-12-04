@@ -34,12 +34,13 @@ public:
 private:
     void layer(int il);
     void forward();   // 一步前向（可被 CUDA graph 捕获）
-    struct Batch { std::vector<GemvArgs> h; GemvArgs* d = nullptr; int max_rows = 0; };
+    struct Batch { std::vector<GemvArgs> h; GemvArgs* d = nullptr; int max_rows = 0; int smem = 0; };
     void make_batch(Batch& b, std::vector<GemvArgs> jobs);
     void run(const Batch& b);
     void build_batches();
     Batch b_attn_[N_LAYER], b_ffn_gu_[N_LAYER], b_ffn_down_[N_LAYER];
-    void hc_mix(const HcW& hw, bool head, const char* tag, int il);
+    void hc_mix(const HcW& hw, bool head, int slot, int il);
+    float* ss(int slot) { return d_ss_ + slot * 32; }
     void emit(const std::string& name, const float* d, int n);
     void host_embed(int32_t token, std::vector<float>& x0, std::vector<float>& ple_emb);
 
@@ -69,6 +70,7 @@ private:
     float *d_x0_, *d_pemb_, *d_pkey_, *d_pval_;
     float* d_logits_; float* d_tv_; int32_t *d_ti_, *d_tok_;
     int32_t* d_posn_ = nullptr;                 // [pos, n_tail]
+    float* d_ss_ = nullptr;                     // HC 平方和分片：[81 个 HC_MIX][4 路][8 片]
     float *h_x0_ = nullptr, *h_pemb_ = nullptr; // pinned 输入
     int32_t* h_tok_ = nullptr;                  // pinned 输出
     cudaGraphExec_t gexec_ = nullptr;

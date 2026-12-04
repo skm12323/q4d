@@ -69,6 +69,75 @@ __global__ void k_hc_init(float* R, const float* x0) {
     if (i < HC * N_EMBD) R[i] = x0[i % N_EMBD];
 }
 
+
+// ---------------------------------------------------------------- HC 融合版
+// grid 32 x 256：块 b 覆盖元素 [256b, 256b+256)，属于第 b/8 路的第 b%8 片
+__global__ void k_hc_init_ss(float* R, const float* x0, float* ss) {
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    const float v = x0[i % N_EMBD];
+    R[i] = v;
+    const float t = block_sum(v * v);
+    if (threadIdx.x == 0) ss[blockIdx.x] = t;
+}
+__global__ void k_hc_combine_ss(float* R, const float* y, const float* ye, const float* shg, const float* v, float* ss) {
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    const int s = i / N_EMBD, d = i % N_EMBD;
+    float yy;
+    if (y) yy = y[d];
+    else {
+        yy = 0.f;
+#pragma unroll
+        for (int k = 0; k < TOPK; ++k) yy += ye[k * N_EMBD + d];
+        yy += ye[TOPK * N_EMBD + d] * sigm(shg[0]);
+    }
+    const float r = R[i] + yy * 2.f * sigm(v[HC_LR + s] * (1.f / HC));
+    R[i] = r;
+    const float t = block_sum(r * r);
+    if (threadIdx.x == 0) ss[blockIdx.x] = t;
+}
+__global__ void k_hc_ss(const float* R, float* ss) {
+    const float r = R[blockIdx.x * 256 + threadIdx.x];
+    const float t = block_sum(r * r);
+    if (threadIdx.x == 0) ss[blockIdx.x] = t;
+}
+__global__ void k_hc_mix_out_ss(const float* R, const float* w, const float* ss, const float* gate, float* mixed) {
+    __shared__ float sc[HC];
+    if (threadIdx.x < HC) {
+        float t = 0.f;
+        for (int p = 0; p < 8; ++p) t += ss[threadIdx.x * 8 + p];
+        sc[threadIdx.x] = 1.f / sqrtf(t / N_EMBD + RMS_EPS);
+    }
+    __syncthreads();
+    const int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= N_EMBD) return;
+    float m = 0.f;
+#pragma unroll
+    for (int s = 0; s < HC; ++s) { const int i = s * N_EMBD + d; m += R[i] * w[i] * sc[s] * sigm(gate[i]); }
+    mixed[d] = m * (1.f / HC);
+}
+// 64 个块 x 128 线程：块 0..31 为 q/k 头（conv+silu+l2norm），32..63 为 v 通道组（conv+silu）；块 0 顺带算 gates
+__global__ void k_gdn_pre(const float* qkv, float* cs, const float* w, float* c, const float* ba, const float* dt,
+                          const float* a, float* beta, float* g) {
+    const int b = blockIdx.x, t = threadIdx.x;
+    const int ch = b * GDN_S + t;
+    const float s0 = cs[ch * 3 + 0], s1 = cs[ch * 3 + 1], s2 = cs[ch * 3 + 2], x = qkv[ch];
+    const float* ww = w + ch * GDN_CONV;
+    const float o = silu(s0 * ww[0] + s1 * ww[1] + s2 * ww[2] + x * ww[3]);
+    cs[ch * 3 + 0] = s1; cs[ch * 3 + 1] = s2; cs[ch * 3 + 2] = x;
+    if (b < 2 * GDN_HK) {
+        const float ssq = block_sum(o * o);
+        c[ch] = o / sqrtf(ssq + RMS_EPS);
+    } else {
+        c[ch] = o;
+    }
+    if (b == 0 && t < GDN_HV) {
+        beta[t] = sigm(ba[t]);
+        const float xx = ba[GDN_HV + t] + dt[t];
+        const float sp = xx > 20.f ? xx : logf(1.f + expf(xx));
+        g[t] = sp * a[t];
+    }
+}
+
 // ---------------------------------------------------------------- GDN
 __global__ void k_gdn_conv(const float* qkv, float* cs, const float* w, float* c) {
     const int ch = blockIdx.x * blockDim.x + threadIdx.x;
@@ -255,7 +324,7 @@ __global__ void k_moe_combine(const float* ye, const float* ysh, const float* sh
 
 // ---------------------------------------------------------------- PLE
 __global__ void k_ple(float* R, const float* key, const float* value, const float* nk, const float* nq, const float* nc,
-                      const uint16_t* convw, float* hist) {
+                      const uint16_t* convw, float* hist, float* ss) {
     const int r = blockIdx.x;   // stream
     float* Rr = R + r * N_EMBD;
     const float* kr = key + r * N_EMBD;
@@ -273,6 +342,7 @@ __global__ void k_ple(float* R, const float* key, const float* value, const floa
     for (int d = threadIdx.x; d < N_EMBD; d += blockDim.x) { const float gv = value[d] * gate; sg2 += gv * gv; }
     sg2 = block_sum(sg2);
     const float rg = 1.f / sqrtf(sg2 / N_EMBD + RMS_EPS);
+    float sr = 0.f;
     for (int d = threadIdx.x; d < N_EMBD; d += blockDim.x) {
         const int ch = r * N_EMBD + d;
         const float gv = value[d] * gate;
@@ -287,7 +357,13 @@ __global__ void k_ple(float* R, const float* key, const float* value, const floa
         for (int k = 0; k < 4; ++k) y += __half2float(__ushort_as_half(convw[ch * 4 + k])) * pad[k * 3];
 #pragma unroll
         for (int t = 0; t < 9; ++t) hh[t] = pad[t + 1];
-        Rr[d] += gv + silu(y);
+        const float rn = Rr[d] + gv + silu(y);
+        Rr[d] = rn;
+        sr += rn * rn;
+    }
+    if (ss) {
+        sr = block_sum(sr);
+        if (threadIdx.x < 8) ss[r * 8 + threadIdx.x] = threadIdx.x == 0 ? sr : 0.f;
     }
 }
 
@@ -347,6 +423,18 @@ void hc_combine(float* R, const float* y, const float* inj, cudaStream_t st) {
     k_hc_combine<<<HC * N_EMBD / 256, 256, 0, st>>>(R, y, inj);
 }
 void hc_init(float* R, const float* x0, cudaStream_t st) { k_hc_init<<<HC * N_EMBD / 256, 256, 0, st>>>(R, x0); }
+void hc_init_ss(float* R, const float* x0, float* ss, cudaStream_t st) { k_hc_init_ss<<<32, 256, 0, st>>>(R, x0, ss); }
+void hc_combine_ss(float* R, const float* y, const float* ye, const float* shg, const float* v, float* ss, cudaStream_t st) {
+    k_hc_combine_ss<<<32, 256, 0, st>>>(R, y, ye, shg, v, ss);
+}
+void hc_ss(const float* R, float* ss, cudaStream_t st) { k_hc_ss<<<32, 256, 0, st>>>(R, ss); }
+void hc_mix_out_ss(const float* R, const float* w, const float* ss, const float* gate, float* mixed, cudaStream_t st) {
+    k_hc_mix_out_ss<<<N_EMBD / 256, 256, 0, st>>>(R, w, ss, gate, mixed);
+}
+void gdn_pre(const float* qkv, float* cs, const float* convw, float* c, const float* ba, const float* dt, const float* a,
+             float* beta, float* g, cudaStream_t st) {
+    k_gdn_pre<<<GDN_QKV / GDN_S, GDN_S, 0, st>>>(qkv, cs, convw, c, ba, dt, a, beta, g);
+}
 void gdn_conv(const float* qkv, float* cs, const float* w, float* c, cudaStream_t st) {
     k_gdn_conv<<<GDN_QKV / 256, 256, 0, st>>>(qkv, cs, w, c);
     k_l2norm_heads<<<2 * GDN_HK, GDN_S, 0, st>>>(c);
@@ -378,8 +466,8 @@ void moe_combine(const float* ye, const float* ysh, const float* shg, float* y, 
     k_moe_combine<<<N_EMBD / 256, 256, 0, st>>>(ye, ysh, shg, y);
 }
 void ple_apply(float* R, const float* key, const float* value, const float* nk, const float* nq, const float* nc,
-               const uint16_t* convw, float* hist, cudaStream_t st) {
-    k_ple<<<HC, 256, 0, st>>>(R, key, value, nk, nq, nc, convw, hist);
+               const uint16_t* convw, float* hist, cudaStream_t st, float* ss) {
+    k_ple<<<HC, 256, 0, st>>>(R, key, value, nk, nq, nc, convw, hist, ss);
 }
 void argmax(const float* x, int n, int32_t* out, float* tv, int32_t* ti, cudaStream_t st) {
     k_argmax1<<<256, 256, 0, st>>>(x, n, tv, ti);
