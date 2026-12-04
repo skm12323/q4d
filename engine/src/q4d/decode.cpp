@@ -141,8 +141,13 @@ void Decoder::layer(int il) {
         GemvArgs c; c.w = L.attn_v; c.x = d_mixed_; c.y = d_vv_; gemv(c, st_);
         const int pos = n_base_ + n_tail_;
         qsa_prep(d_qg_, d_k_, d_vv_, L.q_norm, L.k_norm, pos, d_qn_, d_agate_, tail_k_[il] + (size_t) n_tail_ * 512,
-                 tail_v_[il] + (size_t) n_tail_ * 512, st_);
-        qsa_attn(d_qn_, kv_k_[il], kv_v_[il], n_base_, tail_k_[il], tail_v_[il], n_tail_ + 1, d_agate_, d_o_, st_);
+                 tail_v_[il] + (size_t) n_tail_ * 512, st_, on_tensor ? d_on_ : nullptr);
+        emit("Qcur" + sfx, d_qn_, N_HEAD * HEAD_DIM);
+        emit("Kcur" + sfx, d_on_, N_HEAD_KV * HEAD_DIM);
+        emit("Vcur" + sfx, d_vv_, N_HEAD_KV * HEAD_DIM);
+        qsa_attn(d_qn_, kv_k_[il], kv_v_[il], n_base_, tail_k_[il], tail_v_[il], n_tail_ + 1, d_agate_, d_o_, st_,
+                 on_tensor ? d_on_ : nullptr);
+        emit("kqv_out" + sfx, d_on_, N_HEAD * HEAD_DIM);
         GemvArgs d; d.w = L.attn_out; d.x = d_o_; d.y = d_y_; gemv(d, st_);
         emit("attn_output" + sfx, d_y_, N_EMBD);
     }

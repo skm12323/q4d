@@ -22,10 +22,10 @@ void gdn_out_norm(const float* o, const float* z, const float* w, float* on, cud
 // ---- QSA（≤ 2051 个可见 cell 时等价于全注意力；M1 只做这一段）
 // qg[8192]、k[512]、v[512] -> qn[16][256]（norm+rope）、gate[4096]；k/v norm+rope 后写 f16 到 tail 槽
 void qsa_prep(const float* qg, const float* k, const float* v, const float* qnw, const float* knw, int pos,
-              float* qn, float* gate, uint16_t* k_dst, uint16_t* v_dst, cudaStream_t st);
+              float* qn, float* gate, uint16_t* k_dst, uint16_t* v_dst, cudaStream_t st, float* k_f32 = nullptr);
 // 注意力：cell [0, n_base) 来自 base K/V（f16 [n][512]），[n_base, n_base+n_tail) 来自 tail
 void qsa_attn(const float* qn, const uint16_t* kb, const uint16_t* vb, int n_base, const uint16_t* kt,
-              const uint16_t* vt, int n_tail, const float* gate, float* o, cudaStream_t st);
+              const uint16_t* vt, int n_tail, const float* gate, float* o, cudaStream_t st, float* o_pregate = nullptr);
 
 // ---- MoE
 void router_top8(const float* logits, int32_t* ids, float* w, cudaStream_t st);            // softmax + top8 + 归一化

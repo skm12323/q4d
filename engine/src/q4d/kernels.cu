@@ -135,7 +135,7 @@ __device__ void rope_head(float* x /*smem, 256*/, int pos) {
     __syncthreads();
 }
 __global__ void k_qsa_prep(const float* qg, const float* kk, const float* vv, const float* qnw, const float* knw, int pos,
-                           float* qn, float* gate, uint16_t* kd, uint16_t* vd) {
+                           float* qn, float* gate, uint16_t* kd, uint16_t* vd, float* kf) {
     __shared__ float x[HEAD_DIM];
     const int b = blockIdx.x, t = threadIdx.x;
     if (b < N_HEAD) {
@@ -152,13 +152,14 @@ __global__ void k_qsa_prep(const float* qg, const float* kk, const float* vv, co
         x[t] = v / sqrtf(ss / HEAD_DIM + RMS_EPS) * knw[t];
         rope_head(x, pos);
         kd[j * HEAD_DIM + t] = __half_as_ushort(__float2half(x[t]));
+        if (kf) kf[j * HEAD_DIM + t] = x[t];
         vd[j * HEAD_DIM + t] = __half_as_ushort(__float2half(vv[j * HEAD_DIM + t]));
     }
 }
 constexpr int QSA_MAXC = 4096;
 __global__ void __launch_bounds__(256) k_qsa_attn(const float* qn, const uint16_t* kb, const uint16_t* vb, int n_base,
                                                   const uint16_t* kt, const uint16_t* vt, int n_tail, const float* gate,
-                                                  float* o) {
+                                                  float* o, float* opre) {
     __shared__ float q[HEAD_DIM];
     __shared__ float p[QSA_MAXC];
     const int h = blockIdx.x, kv = h / (N_HEAD / N_HEAD_KV), t = threadIdx.x, lane = t & 31, w = t >> 5;
@@ -186,6 +187,7 @@ __global__ void __launch_bounds__(256) k_qsa_attn(const float* qn, const uint16_
         const uint16_t* vr = (c < n_base ? vb + (size_t) c * 512 : vt + (size_t) (c - n_base) * 512) + kv * HEAD_DIM;
         acc += p[c] * __half2float(__ushort_as_half(vr[t]));
     }
+    if (opre) opre[h * HEAD_DIM + t] = acc / sum;
     o[h * HEAD_DIM + t] = acc / sum * sigm(gate[h * HEAD_DIM + t]);
 }
 
@@ -343,13 +345,13 @@ void gdn_out_norm(const float* o, const float* z, const float* w, float* on, cud
     k_gdn_out_norm<<<GDN_HV, GDN_S, 0, st>>>(o, z, w, on);
 }
 void qsa_prep(const float* qg, const float* k, const float* v, const float* qnw, const float* knw, int pos, float* qn,
-              float* gate, uint16_t* kd, uint16_t* vd, cudaStream_t st) {
-    k_qsa_prep<<<N_HEAD + N_HEAD_KV, HEAD_DIM, 0, st>>>(qg, k, v, qnw, knw, pos, qn, gate, kd, vd);
+              float* gate, uint16_t* kd, uint16_t* vd, cudaStream_t st, float* kf) {
+    k_qsa_prep<<<N_HEAD + N_HEAD_KV, HEAD_DIM, 0, st>>>(qg, k, v, qnw, knw, pos, qn, gate, kd, vd, kf);
 }
 void qsa_attn(const float* qn, const uint16_t* kb, const uint16_t* vb, int n_base, const uint16_t* kt, const uint16_t* vt,
-              int n_tail, const float* gate, float* o, cudaStream_t st) {
+              int n_tail, const float* gate, float* o, cudaStream_t st, float* opre) {
     if (n_base + n_tail > QSA_MAXC) { std::fprintf(stderr, "q4d: M1 qsa_attn supports <= %d cells\n", QSA_MAXC); std::abort(); }
-    k_qsa_attn<<<N_HEAD, 256, 0, st>>>(qn, kb, vb, n_base, kt, vt, n_tail, gate, o);
+    k_qsa_attn<<<N_HEAD, 256, 0, st>>>(qn, kb, vb, n_base, kt, vt, n_tail, gate, o, opre);
 }
 void router_top8(const float* logits, int32_t* ids, float* w, cudaStream_t st) { k_router<<<1, N_EXPERT, 0, st>>>(logits, ids, w); }
 void swiglu(const float* g, const float* u, float* h, int n, cudaStream_t st) {
