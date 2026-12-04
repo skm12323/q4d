@@ -69,8 +69,16 @@ static Cmp compare(const std::vector<float>& a, const std::vector<float>& b) {
 int main(int argc, char** argv) {
     if (argc < 2) { std::fprintf(stderr, "usage: %s shard1.gguf [n_steps] [prompt]\n", argv[0]); return 1; }
     const int n_steps = argc > 2 ? std::atoi(argv[2]) : 16;
-    const std::string prompt = argc > 3 ? argv[3] :
+    std::string prompt = argc > 3 ? argv[3] :
         "<|im_start|>user\nWrite a short paragraph about the history of the printing press.<|im_end|>\n<|im_start|>assistant\n";
+    if (!prompt.empty() && prompt[0] == '@') {   // @文件：用文件内容做用户消息（长上下文测试）
+        FILE* f = std::fopen(prompt.c_str() + 1, "rb");
+        if (!f) { std::perror("prompt file"); return 1; }
+        std::string body; char buf[4096]; size_t n;
+        while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) body.append(buf, n);
+        std::fclose(f);
+        prompt = "<|im_start|>user\n" + body + "\n\nSummarize the text above in three sentences.<|im_end|>\n<|im_start|>assistant\n";
+    }
 
     llama_backend_init();
     llama_model_params mp = llama_model_default_params();
@@ -82,7 +90,7 @@ int main(int argc, char** argv) {
 
     Capture cap;
     llama_context_params cp = llama_context_default_params();
-    cp.n_ctx = 4096; cp.n_batch = 512; cp.n_ubatch = 512;
+    cp.n_ctx = 16384; cp.n_batch = 512; cp.n_ubatch = 512;
     cp.cb_eval = cb_eval; cp.cb_eval_user_data = &cap;
     llama_context* ctx = llama_init_from_model(model, cp);
     const llama_vocab* vocab = llama_model_get_vocab(model);
@@ -98,7 +106,7 @@ int main(int argc, char** argv) {
     q4d::ModelW w;
     q4d::load_model_views(model, w);
     if (std::getenv("Q4D_EMULATE_Q8")) { q4d::gemv_set_emulate_q8(true); std::printf("emulating q8_1 activations\n"); }
-    q4d::Decoder dec(w, 4096);
+    q4d::Decoder dec(w, 1024);
     std::vector<int32_t> hist(toks.begin(), toks.end());
     dec.attach(ctx, nt, hist);
 
