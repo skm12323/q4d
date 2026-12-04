@@ -1,0 +1,39 @@
+# M3 进度（2026-12-05）：MTP 投机解码
+
+## 已完成
+- **A. MTP 草稿层**（blk.40，`engine/src/q4d/mtp.cpp`）：自研前向，接受率与 llama.cpp 相符（散文 d1 0.705 / 代码 0.875）。
+- **B. T 行验证**（`decode_verify.cpp`）：`verify(tokens, T)` 一次跑 T 行，`commit(a)` 接受前 a+1 行。
+  - GDN state / conv 历史 / PLE 历史每行写快照槽，commit 只拷回槽 a（无需回滚）。QSA/索引器 KV 按行偏移写 tail，未接受的行由下一轮覆盖。
+  - 批处理：稠密投影 / 输出投影 / LM head 用 gemv2 按 T 列；HC（降维 split + up_mix）、combine、gate_inp、router 多行一次发射；
+    GDN 递推多行 kernel（状态读一次，逐行推进并写快照）；MoE 用**专家并集**：所有行的 top-8 去重成 ≤32 槽，每槽一个 job 算全部列，
+    down 用逐列路由权重，再按行逐位 gather 回 8 个槽。
+  - 正确性来自 gemv2 列间批不变 + 多行 kernel 每步运算与单行相同 → 每行输出与 T=1 逐位一致。
+  - 多行代码做成模板实例（`MR=true`），T=1 实例与之前完全相同（避免了一次 3% 的 T=1 回退）。
+- **C. 主机驱动投机循环**（`tools/q4d_spec.cpp`）：草稿 D 步 → verify(D+1) → 接受 → commit → MTP 用真实 h 追赶。
+  - **所有配置下投机输出 == 贪心输出（逐 token）。**
+
+## 实测（5090，n_gen 256，参考 T=1 ≈ 213 tok/s）
+| 深度 | 散文 tok/s | 代码 tok/s | 散文 tok/轮 | 代码 tok/轮 |
+|---|---|---|---|---|
+| 1 | 227.8 | 240.5 | 1.78 | 1.92 |
+| 2 | 204.9 | **247.6** | 2.00 | 2.51 |
+| 3 | 175.9 | 224.8 | 2.02 | 2.72 |
+
+每轮耗时（d2）：草稿 1.07 ms、verify 7.9–8.3 ms、commit 0.4 ms、MTP 追赶 0.25–0.36 ms。
+verify(T=2) 6.6 ms、T=3 7.9 ms，而 T=1 一步 4.7 ms —— verify 是瓶颈。
+
+## verify(T=3) 剖析（批处理后，7.8 ms 跨度）
+| 部分 | 时间 | 说明 |
+|---|---|---|
+| 专家 gemv2（gu + down，并集） | 2.84 ms | down（Q5_K 512→2048）只有 ~0.45 TB/s：短行每 warp 在途字节太少；T=1 也受影响 |
+| 稠密 gemv2（T 列） | ~1.65 ms | 已接近带宽 |
+| HC split + up_mix | 1.35 ms | 81 次 × 两个 kernel |
+| GDN 递推 + out_norm | ~0.9 ms | |
+| QSA 逐行（idx + attn） | ~0.7 ms | 行间有 KV 依赖，保持逐行 |
+
+## 下一步（按收益排序）
+1. **专家 GEMV 效率**：gemv2 对 in=512 的 Q5_K down 与小 out 的专家 gu 每 warp 多行、提高在途字节；T=1 也会受益（down 15 µs → ~6 µs）。较难，按规则 Claude + Codex sol 双实现。
+2. **MTP 提速**：改用 gemv2 int8 + 候选/子词表 head（现 0.55 ms/步，fp32 GEMV + 全词表 head）。
+3. **去掉主机往返**：commit 改指针轮换、草稿/验证/接受全在 GPU 上（graph 条件节点或设备端循环），省 commit 0.4 ms 与每轮同步。
+4. gemv2 加 PDL + L2 预取（现为普通发射）。
+5. 散文接受率低（d2 只 2.0 tok/轮）是 MTP 头本身的上限 → 训练草稿头（见 `docs/draft-train/P0-REPORT.md`）。
