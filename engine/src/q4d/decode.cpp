@@ -1,6 +1,7 @@
 #include "decode.hpp"
 #include "gemv.hpp"
 #include "kernels.cuh"
+#include "qsa_idx.cuh"
 
 #include <algorithm>
 #include <cstring>
@@ -19,6 +20,7 @@
 #include "llama.h"
 #include "llama-context.h"
 #include "llama-memory-hybrid.h"
+#include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
 #include "llama-kv-cache.h"
 #undef private
@@ -39,9 +41,13 @@ Decoder::Decoder(const ModelW& w, int max_tail) : w_(w), max_tail_(max_tail) {
         } else {
             Q4D_CK(cudaMalloc(&tail_k_[il], (size_t) max_tail * 512 * 2));
             Q4D_CK(cudaMalloc(&tail_v_[il], (size_t) max_tail * 512 * 2));
+            Q4D_CK(cudaMalloc(&idx_tail_[il], (size_t) max_tail * 256 * 2));
         }
     }
     d_ple_hist_ = dalloc((size_t) HC * N_EMBD * 9);
+    d_kraw_ = dalloc(IDX_DIM); d_qraw_ = dalloc(IDX_HEADS * IDX_DIM); d_qi_ = dalloc(IDX_HEADS * IDX_DIM);
+    d_score_ = dalloc(IDX_MAX_POOLS);
+    Q4D_CK(cudaMalloc(&d_cells_, (IDX_TOPK + KPOOL) * 4)); Q4D_CK(cudaMalloc(&d_ncells_, 4));
     d_R_ = dalloc(HC * N_EMBD); d_xn_ = dalloc(HC * N_EMBD); d_v_ = dalloc(512); d_lo_ = dalloc(HC_LR);
     d_inj_ = dalloc(HC); d_gate_ = dalloc(HC * N_EMBD); d_mixed_ = dalloc(N_EMBD); d_y_ = dalloc(N_EMBD);
     d_qkvz_ = dalloc(GDN_QKV + GDN_INNER); d_ba_ = dalloc(64); d_c_ = dalloc(GDN_QKV); d_beta_ = dalloc(GDN_HV);
@@ -78,7 +84,8 @@ void Decoder::build_batches() {
     for (int il = 0; il < N_LAYER; ++il) {
         const LayerW& L = w_.L[il];
         if (!is_qsa(il)) make_batch(b_attn_[il], {J(L.qkv_gate, d_mixed_, d_qkvz_), J(L.beta_alpha, d_mixed_, d_ba_)});
-        else make_batch(b_attn_[il], {J(L.attn_q, d_mixed_, d_qg_), J(L.attn_k, d_mixed_, d_k_), J(L.attn_v, d_mixed_, d_vv_)});
+        else make_batch(b_attn_[il], {J(L.attn_q, d_mixed_, d_qg_), J(L.attn_k, d_mixed_, d_k_), J(L.attn_v, d_mixed_, d_vv_),
+                                      J(L.idx_k, d_mixed_, d_kraw_), J(L.idx_q, d_mixed_, d_qraw_)});
         std::vector<GemvArgs> gu;
         for (int k = 0; k < TOPK; ++k) {
             GemvArgs g = J(L.gate_exps, d_mixed_, d_ge_ + k * FF_EXP); g.mat_ids = d_ids_; g.mat_slot = k; gu.push_back(g);
@@ -115,11 +122,23 @@ void Decoder::attach(llama_context* ctx, int n_past, const std::vector<int32_t>&
             for (auto& L : kv->layers)
                 if ((int) L.il == il) { kv_k_[il] = (const uint16_t*) L.k->data; kv_v_[il] = (const uint16_t*) L.v->data; }
             if (!kv_k_[il]) { std::fprintf(stderr, "q4d: no KV for layer %d\n", il); std::abort(); }
+            idx_base_[il] = nullptr;
+            auto* hidx = dynamic_cast<llama_memory_hybrid_idx*>(hyb);
+            llama_kv_cache* mi = hidx ? hidx->get_mem_idx() : nullptr;
+            if (mi) for (auto& L : mi->layers)
+                if ((int) L.il == il) {
+                    if (L.k->type != GGML_TYPE_F16 || L.k->ne[0] != 256) {
+                        std::fprintf(stderr, "q4d: unexpected indexer cache layout (type %d, ne0 %lld)\n", (int) L.k->type, (long long) L.k->ne[0]);
+                        std::abort();
+                    }
+                    idx_base_[il] = (const uint16_t*) L.k->data;
+                }
+            if (!idx_base_[il]) { std::fprintf(stderr, "q4d: no indexer cache for layer %d\n", il); std::abort(); }
         }
     }
     Q4D_CK(cudaMemcpy(d_ple_hist_, rec->p_l[1]->data, (size_t) HC * N_EMBD * 9 * 4, cudaMemcpyDeviceToDevice));
     n_base_ = n_past; n_tail_ = 0; hist_ = hist;
-    if (n_base_ + max_tail_ > 8192) { std::fprintf(stderr, "q4d: M1 attention supports <= 8192 cells (n_past %d + tail %d)\n", n_base_, max_tail_); std::abort(); }
+    if ((n_base_ + max_tail_) / KPOOL > IDX_MAX_POOLS) { std::fprintf(stderr, "q4d: M1 indexer supports <= 16384 cells (n_past %d + tail %d)\n", n_base_, max_tail_); std::abort(); }
     const int32_t pn[2] = {n_past, 0};
     Q4D_CK(cudaMemcpy(d_posn_, pn, sizeof pn, cudaMemcpyHostToDevice));
     if (gexec_) { cudaGraphExecDestroy(gexec_); gexec_ = nullptr; }   // 指针（KV 基址、n_base）变了，重新捕获
@@ -185,12 +204,15 @@ void Decoder::layer(int il) {
         emit("linear_attn_out" + sfx, d_y_, N_EMBD);
     } else {
         run(b_attn_[il]);
+        idx_prep(d_kraw_, d_qraw_, L.idx_q_norm, L.idx_k_norm, d_posn_, idx_base_[il], n_base_, idx_tail_[il], d_qi_, st_);
+        idx_score(d_qi_, d_posn_, idx_base_[il], n_base_, idx_tail_[il], (n_base_ + max_tail_) / KPOOL, d_score_, st_);
+        idx_select(d_score_, d_posn_, d_cells_, d_ncells_, st_);
         qsa_prep(d_qg_, d_k_, d_vv_, L.q_norm, L.k_norm, d_posn_, d_qn_, d_agate_, tail_k_[il], tail_v_[il], st_,
                  on_tensor ? d_on_ : nullptr);
         emit("Qcur" + sfx, d_qn_, N_HEAD * HEAD_DIM);
         emit("Kcur" + sfx, d_on_, N_HEAD_KV * HEAD_DIM);
         emit("Vcur" + sfx, d_vv_, N_HEAD_KV * HEAD_DIM);
-        qsa_attn(d_qn_, kv_k_[il], kv_v_[il], n_base_, tail_k_[il], tail_v_[il], d_posn_, d_agate_, d_o_, st_,
+        qsa_attn(d_qn_, kv_k_[il], kv_v_[il], n_base_, tail_k_[il], tail_v_[il], d_cells_, d_ncells_, d_agate_, d_o_, st_,
                  on_tensor ? d_on_ : nullptr);
         emit("kqv_out" + sfx, d_on_, N_HEAD * HEAD_DIM);
         GemvArgs d; d.w = L.attn_out; d.x = d_o_; d.y = d_y_; gemv(d, st_);

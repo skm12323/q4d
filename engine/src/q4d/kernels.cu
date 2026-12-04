@@ -170,19 +170,19 @@ __global__ void k_qsa_prep(const float* qg, const float* kk, const float* vv, co
         vd[j * HEAD_DIM + t] = __half_as_ushort(__float2half(vv[j * HEAD_DIM + t]));
     }
 }
-constexpr int QSA_MAXC = 8192;
+constexpr int QSA_MAXC = IDX_TOPK + KPOOL;   // 选中的 cell 最多 2048 + 3
 __global__ void __launch_bounds__(256) k_qsa_attn(const float* qn, const uint16_t* kb, const uint16_t* vb, int n_base,
-                                                  const uint16_t* kt, const uint16_t* vt, const int32_t* pos_n,
-                                                  const float* gate, float* o, float* opre) {
-    const int n_tail = pos_n[1] + 1;
+                                                  const uint16_t* kt, const uint16_t* vt, const int32_t* cells,
+                                                  const int32_t* n_cells, const float* gate, float* o, float* opre) {
     __shared__ float q[HEAD_DIM];
     __shared__ float p[QSA_MAXC];
     const int h = blockIdx.x, kv = h / (N_HEAD / N_HEAD_KV), t = threadIdx.x, lane = t & 31, w = t >> 5;
-    const int n = n_base + n_tail;
+    const int n = *n_cells;
     q[t] = qn[h * HEAD_DIM + t];
     __syncthreads();
     for (int c = w; c < n; c += 8) {
-        const uint16_t* kr = (c < n_base ? kb + (size_t) c * 512 : kt + (size_t) (c - n_base) * 512) + kv * HEAD_DIM;
+        const int cc = cells[c];
+        const uint16_t* kr = (cc < n_base ? kb + (size_t) cc * 512 : kt + (size_t) (cc - n_base) * 512) + kv * HEAD_DIM;
         float s = 0.f;
         for (int i = lane; i < HEAD_DIM; i += 32) s += q[i] * __half2float(__ushort_as_half(kr[i]));
 #pragma unroll
@@ -199,7 +199,8 @@ __global__ void __launch_bounds__(256) k_qsa_attn(const float* qn, const uint16_
     __syncthreads();
     float acc = 0.f;
     for (int c = 0; c < n; ++c) {
-        const uint16_t* vr = (c < n_base ? vb + (size_t) c * 512 : vt + (size_t) (c - n_base) * 512) + kv * HEAD_DIM;
+        const int cc = cells[c];
+        const uint16_t* vr = (cc < n_base ? vb + (size_t) cc * 512 : vt + (size_t) (cc - n_base) * 512) + kv * HEAD_DIM;
         acc += p[c] * __half2float(__ushort_as_half(vr[t]));
     }
     if (opre) opre[h * HEAD_DIM + t] = acc / sum;
@@ -364,8 +365,8 @@ void qsa_prep(const float* qg, const float* k, const float* v, const float* qnw,
     k_qsa_prep<<<N_HEAD + N_HEAD_KV, HEAD_DIM, 0, st>>>(qg, k, v, qnw, knw, pos_n, qn, gate, kd, vd, kf);
 }
 void qsa_attn(const float* qn, const uint16_t* kb, const uint16_t* vb, int n_base, const uint16_t* kt, const uint16_t* vt,
-              const int32_t* pos_n, const float* gate, float* o, cudaStream_t st, float* opre) {
-    k_qsa_attn<<<N_HEAD, 256, 0, st>>>(qn, kb, vb, n_base, kt, vt, pos_n, gate, o, opre);
+              const int32_t* cells, const int32_t* n_cells, const float* gate, float* o, cudaStream_t st, float* opre) {
+    k_qsa_attn<<<N_HEAD, 256, 0, st>>>(qn, kb, vb, n_base, kt, vt, cells, n_cells, gate, o, opre);
 }
 __global__ void k_advance(int32_t* p) { p[0] += 1; p[1] += 1; }
 void advance_pos(int32_t* pos_n, cudaStream_t st) { k_advance<<<1, 1, 0, st>>>(pos_n); }

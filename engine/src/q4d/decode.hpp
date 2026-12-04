@@ -54,6 +54,10 @@ private:
     const uint16_t* kv_v_[N_LAYER] = {};
     uint16_t* tail_k_[N_LAYER] = {};
     uint16_t* tail_v_[N_LAYER] = {};
+    const uint16_t* idx_base_[N_LAYER] = {};   // llama.cpp 索引器缓存（只读）
+    uint16_t* idx_tail_[N_LAYER] = {};
+    float *d_kraw_, *d_qraw_, *d_qi_, *d_score_;
+    int32_t *d_cells_, *d_ncells_;
     int n_base_ = 0, n_tail_ = 0;
     std::vector<int32_t> hist_;
     // 激活
