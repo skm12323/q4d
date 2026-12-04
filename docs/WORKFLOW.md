@@ -24,3 +24,8 @@
 - GitHub 直连极慢：本机运行 `scripts/tunnel.sh`（自动重连的反向隧道），服务器 git 对 github.com 走 `127.0.0.1:17897` → 本机 Clash 7897。
 - pip 用阿里云镜像（`~/.config/pip/pip.conf`）。
 - 注意：远程 `pkill -f`/`pgrep -f` 的模式若出现在自身命令行里会杀掉 ssh 会话本身，用 `pidof` 或 `[x]` 括号技巧。
+
+## GPU 使用约定（多个 agent 共用一张 5090）
+- 任何占用 GPU 的任务（基准、剖析、模型推理、训练/仿真）都用 `flock ~/gpu.lock <命令>` 包起来，串行执行。
+- 编译、纯 CPU 脚本、读文件不需要加锁。
+- 测速必须在持锁期间完成，结果才可信。
