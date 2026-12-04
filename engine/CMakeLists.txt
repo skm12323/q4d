@@ -16,7 +16,7 @@ target_link_libraries(q4d_probe PRIVATE llama ggml ggml-base ggml-cpu CUDA::cuda
 set_target_properties(q4d_probe PROPERTIES BUILD_RPATH ${LLAMA_DIR}/build/bin)
 
 # ---- q4d 引擎（M1：朴素正确版）
-add_library(q4d STATIC src/q4d/model.cpp src/q4d/decode.cpp src/q4d/gemv.cu src/q4d/kernels.cu src/q4d/qsa_idx.cu src/q4d/gemv8.cu src/q4d/mtp.cpp)
+add_library(q4d STATIC src/q4d/model.cpp src/q4d/decode.cpp src/q4d/gemv.cu src/q4d/kernels.cu src/q4d/qsa_idx.cu src/q4d/gemv8.cu src/q4d/mtp.cpp src/q4d/decode_verify.cpp)
 target_include_directories(q4d PUBLIC src ${LLAMA_DIR}/include ${LLAMA_DIR}/src ${LLAMA_DIR}/ggml/include)
 target_link_directories(q4d PUBLIC ${LLAMA_DIR}/build/bin)
 target_link_libraries(q4d PUBLIC llama ggml ggml-base ggml-cpu CUDA::cudart)
@@ -35,3 +35,6 @@ set_target_properties(gemv2_bench PROPERTIES BUILD_RPATH ${LLAMA_DIR}/build/bin)
 add_executable(q4d_mtpacc tools/q4d_mtpacc.cpp)
 target_link_libraries(q4d_mtpacc PRIVATE q4d)
 set_target_properties(q4d_mtpacc PROPERTIES BUILD_RPATH ${LLAMA_DIR}/build/bin)
+add_executable(q4d_spec tools/q4d_spec.cpp)
+target_link_libraries(q4d_spec PRIVATE q4d)
+set_target_properties(q4d_spec PROPERTIES BUILD_RPATH ${LLAMA_DIR}/build/bin)

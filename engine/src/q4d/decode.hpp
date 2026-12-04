@@ -32,9 +32,38 @@ public:
 
     int pos() const { return n_base_ + n_tail_; }
 
+    // ---- M3：T 行验证（T ≤ VMAX）。tokens 依次放在 pos()、pos()+1、…；返回每行 argmax（out_tok[r]），
+    // 每行最后一层残差在 hrow_dev(r)。不改变已提交状态，直到 commit(a)：接受前 a+1 行（a ≤ T-1）。
+    static constexpr int VMAX = 4;
+    void verify(const int32_t* tokens, int T, int32_t* out_tok);
+    void commit(int a);
+    const float* hrow_dev(int r) const { return d_vhrow_ + (size_t) r * HC * N_EMBD; }
+
 private:
     void layer(int il);
     void forward();   // 一步前向（可被 CUDA graph 捕获）
+    // ---- M3 验证路径
+    void alloc_verify();
+    void verify_forward(int T);
+    void hc_mix_v(const HcW& hw, bool head, int slot, int r);
+    int vT_ = 0;                                     // 最近一次 verify 的 T
+    std::vector<int32_t> vtok_;                      // 最近一次 verify 的 token
+    cudaGraphExec_t vgraph_[VMAX + 1] = {};
+    // 每行缓冲（行距固定，row r = base + r*stride）
+    float *v_R_, *v_xw_, *v_P_, *v_v_, *v_mixed_, *v_ss_, *v_qkvz_, *v_ba_, *v_c_, *v_beta_, *v_g_, *v_o_, *v_on_;
+    float *v_qg_, *v_k_, *v_vv_, *v_kraw_, *v_qraw_, *v_qi_, *v_score_, *v_qn_, *v_agate_, *v_y_, *v_rl_, *v_rw_;
+    float *v_ge_, *v_ue_, *v_he_, *v_ye_, *v_shg_, *v_x0_, *v_pemb_, *v_pkey_, *v_pval_, *v_logits_, *v_tv_;
+    int32_t *v_ids_, *v_cells_, *v_ncells_, *v_ti_, *v_tok_;
+    Q8_1Block *v_qmixed_, *v_qon_, *v_qo_, *v_qhe_;
+    float* d_vhrow_ = nullptr;
+    float *h_vx0_ = nullptr, *h_vpemb_ = nullptr; int32_t* h_vtok_ = nullptr;   // pinned
+    // 状态快照槽：行 r 读 (r==0 ? 当前 : 槽 r-1)，写槽 r
+    float* S_slot_[N_LAYER][VMAX] = {};
+    float* cs_slot_[N_LAYER][VMAX] = {};
+    float* ple_slot_[VMAX] = {};
+    // 批量表：稠密投影/输出投影/LM head 按 T 列；专家按行
+    Batch2 bv_attn_[N_LAYER], bv_gu_[N_LAYER][VMAX], bv_down_[N_LAYER][VMAX];
+    Gemv2Args jv_out_[N_LAYER], jv_head_;
     struct Batch { std::vector<GemvArgs> h; GemvArgs* d = nullptr; int max_rows = 0; int smem = 0; };
     void make_batch(Batch& b, std::vector<GemvArgs> jobs);
     void run(const Batch& b);

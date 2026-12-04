@@ -1,0 +1,119 @@
+// M3：投机解码端到端（主机驱动的循环）。先跑普通贪心作参考，再跑 MTP 投机，检查逐 token 一致并测速。
+// 用法: q4d_spec <shard1.gguf> [n_gen=256] [depth=2] ["user prompt"]
+#include "q4d/decode.hpp"
+#include "q4d/mtp.hpp"
+#include "llama.h"
+#include "ggml-backend.h"
+#include "ggml-cpu.h"
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <vector>
+
+int main(int argc, char** argv) {
+    if (argc < 2) return 1;
+    const int n_gen = argc > 2 ? std::atoi(argv[2]) : 256;
+    const int D = argc > 3 ? std::atoi(argv[3]) : 2;
+    const std::string user = argc > 4 ? argv[4] : "Write a calm paragraph about a harbour town at dusk.";
+    const std::string prompt = "<|im_start|>user\n" + user + "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+    if (D < 0 || D + 1 > q4d::Decoder::VMAX) { std::fprintf(stderr, "depth must be 0..%d\n", q4d::Decoder::VMAX - 1); return 1; }
+
+    llama_backend_init();
+    llama_model_params mp = llama_model_default_params();
+    mp.n_gpu_layers = 999; mp.load_mtp = true;
+    static llama_model_tensor_buft_override ov[] = {{"per_layer_token_embd", ggml_backend_cpu_buffer_type()}, {nullptr, nullptr}};
+    mp.tensor_buft_overrides = ov;
+    llama_model* model = llama_model_load_from_file(argv[1], mp);
+    llama_context_params cp = llama_context_default_params();
+    cp.n_ctx = 4096; cp.n_batch = 4096; cp.n_ubatch = 512;
+    llama_context* ctx = llama_init_from_model(model, cp);
+    llama_set_embeddings_nextn(ctx, true, false);
+    const llama_vocab* vocab = llama_model_get_vocab(model);
+    std::vector<llama_token> toks(prompt.size() + 16);
+    const int N = llama_tokenize(vocab, prompt.c_str(), (int) prompt.size(), toks.data(), (int) toks.size(), true, true);
+    toks.resize(N);
+    llama_batch b = llama_batch_init(N, 0, 1);
+    for (int i = 0; i < N; ++i) { b.token[i] = toks[i]; b.pos[i] = i; b.n_seq_id[i] = 1; b.seq_id[i][0] = 0; b.logits[i] = 1; }
+    b.n_tokens = N;
+    if (llama_decode(ctx, b) != 0) return 1;
+    const float* lg = llama_get_logits_ith(ctx, N - 1);
+    int first = 0; for (int i = 1; i < q4d::N_VOCAB; ++i) if (lg[i] > lg[first]) first = i;
+    const int HW = q4d::HC * q4d::N_EMBD;
+    std::vector<float> hrows((size_t) N * HW);
+    for (int i = 0; i < N; ++i) { const float* h = llama_get_embeddings_nextn_ith(ctx, i); std::copy(h, h + HW, hrows.begin() + (size_t) i * HW); }
+    const std::vector<int32_t> hist(toks.begin(), toks.end());
+
+    q4d::ModelW w; q4d::load_model_views(model, w);
+    q4d::Decoder dec(w, 4096);
+    auto piece = [&](int t) { char pc[128] = {0}; llama_token_to_piece(vocab, t, pc, 127, 0, true); return std::string(pc); };
+
+    // ---- 参考：普通贪心
+    dec.attach(ctx, N, hist);
+    std::vector<int> ref; int x = first;
+    dec.step(x); dec.attach(ctx, N, hist);   // 预热（捕获 graph）后重置
+    auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < n_gen; ++i) { ref.push_back(x); if (llama_vocab_is_eog(vocab, x)) break; x = dec.step(x); }
+    const double t_ref = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+
+    // ---- 投机
+    dec.attach(ctx, N, hist);
+    q4d::Mtp mtp(w, 8192);
+    float* dh; Q4D_CK(cudaMalloc(&dh, (size_t) HW * 4)); Q4D_CK(cudaMemset(dh, 0, (size_t) HW * 4));
+    for (int p = 0; p < N; ++p) {
+        if (p > 0) Q4D_CK(cudaMemcpy(dh, hrows.data() + (size_t) (p - 1) * HW, (size_t) HW * 4, cudaMemcpyHostToDevice));
+        mtp.step(toks[p], dh, false);
+    }
+    Q4D_CK(cudaMemcpy(dh, hrows.data() + (size_t) (N - 1) * HW, (size_t) HW * 4, cudaMemcpyHostToDevice));
+    const float* hprev = dh;
+    // 预热：各个 T 的 graph 先捕获一次，再重置状态
+    { int32_t o[4]; int32_t tt[4] = {first, first, first, first}; for (int T = 1; T <= D + 1; ++T) dec.verify(tt, T, o); }
+    dec.attach(ctx, N, hist);
+    std::vector<int> spec; int P = N; x = first; int cycles = 0; long acc_total = 0;
+    double t_draft = 0, t_verify = 0, t_catch = 0;
+    t0 = std::chrono::steady_clock::now();
+    while ((int) spec.size() < n_gen) {
+        auto ta = std::chrono::steady_clock::now();
+        std::vector<int32_t> d(D);
+        if (D > 0) {
+            mtp.set_pos(P);
+            d[0] = mtp.step(x, hprev, true);
+            for (int k = 1; k < D; ++k) d[k] = mtp.step(d[k - 1], mtp.r_dev(), true);
+        }
+        auto tb = std::chrono::steady_clock::now();
+        std::vector<int32_t> tt(D + 1); tt[0] = x; for (int k = 0; k < D; ++k) tt[k + 1] = d[k];
+        int32_t out[q4d::Decoder::VMAX];
+        dec.verify(tt.data(), D + 1, out);
+        int a = 0; while (a < D && d[a] == out[a]) ++a;
+        dec.commit(a);
+        auto tc = std::chrono::steady_clock::now();
+        bool eog = false;
+        for (int r = 0; r <= a; ++r) { spec.push_back(tt[r]); if (llama_vocab_is_eog(vocab, tt[r])) { eog = true; break; } }
+        if (eog) break;
+        if (a > 0) {   // MTP 追赶 P+1..P+a（真实 token 与真实 h）
+            mtp.set_pos(P + 1);
+            for (int i = 1; i <= a; ++i) mtp.step(d[i - 1], dec.hrow_dev(i - 1), false);
+        }
+        hprev = dec.hrow_dev(a);
+        x = out[a]; P += a + 1; ++cycles; acc_total += a;
+        auto td = std::chrono::steady_clock::now();
+        t_draft += std::chrono::duration<double>(tb - ta).count();
+        t_verify += std::chrono::duration<double>(tc - tb).count();
+        t_catch += std::chrono::duration<double>(td - tc).count();
+        if (llama_vocab_is_eog(vocab, x)) { spec.push_back(x); break; }
+    }
+    const double t_spec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+
+    size_t same = 0; while (same < ref.size() && same < spec.size() && ref[same] == spec[same]) ++same;
+    const size_t n = std::min(ref.size(), spec.size());
+    std::string text; for (size_t i = 0; i < spec.size(); ++i) text += piece(spec[i]);
+    std::printf("%s\n----\nprompt %d tokens, depth %d\n", text.c_str(), N, D);
+    std::printf("reference: %zu tokens in %.3f s -> %.1f tok/s\n", ref.size(), t_ref, ref.size() / t_ref);
+    std::printf("spec     : %zu tokens in %.3f s -> %.1f tok/s | cycles %d, accepted/cycle %.2f, tokens/cycle %.2f\n",
+                spec.size(), t_spec, spec.size() / t_spec, cycles, cycles ? (double) acc_total / cycles : 0.0,
+                cycles ? (double) spec.size() / cycles : 0.0);
+    std::printf("per cycle: draft %.3f ms, verify+commit %.3f ms, mtp catch-up %.3f ms\n",
+                cycles ? t_draft * 1e3 / cycles : 0.0, cycles ? t_verify * 1e3 / cycles : 0.0, cycles ? t_catch * 1e3 / cycles : 0.0);
+    std::printf("identical prefix: %zu / %zu %s\n", same, n, same == n ? "(SPEC == GREEDY)" : "(MISMATCH)");
+    return 0;
+}

@@ -70,6 +70,7 @@ Decoder::Decoder(const ModelW& w, int max_tail) : w_(w), max_tail_(max_tail) {
     Q4D_CK(cudaMalloc(&qx_o_, (N_HEAD * HEAD_DIM / 32) * sizeof(Q8_1Block)));
     Q4D_CK(cudaMalloc(&qx_he_, ((TOPK + 1) * FF_EXP / 32) * sizeof(Q8_1Block)));
     build_batches();
+    alloc_verify();
     Q4D_CK(cudaMallocHost(&h_x0_, N_EMBD * 4)); Q4D_CK(cudaMallocHost(&h_pemb_, N_EMBD * 4)); Q4D_CK(cudaMallocHost(&h_tok_, 4));
 }
 
