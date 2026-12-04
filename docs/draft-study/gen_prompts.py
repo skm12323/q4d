@@ -57,7 +57,7 @@ AGENT = [
 
 
 def main():
-    tpl = jinja2.Environment(loader=jinja2.BaseLoader(), trim_blocks=False).from_string(open(sys.argv[1], encoding="utf-8").read())
+    tpl = jinja2.Environment(loader=jinja2.BaseLoader(), trim_blocks=False).from_string(open(sys.argv[1], encoding="utf-8").read().replace("{%- generation -%}", "").replace("{%- endgeneration -%}", ""))
     def raise_exception(m):
         raise RuntimeError(m)
     out = open(sys.argv[2], "w", encoding="utf-8")

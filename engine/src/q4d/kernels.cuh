@@ -38,6 +38,8 @@ void ple_apply(float* R, const float* key, const float* value, const float* nk, 
 
 // ---- 杂项
 void argmax(const float* x, int n, int32_t* out, float* tmp_val, int32_t* tmp_idx, cudaStream_t st);
+// llama.cpp mmvq 的激活量化仿真：x -> 每 32 个一块 q8_1 量化再反量化
+void q8_qdq(const float* x, float* y, int n, cudaStream_t st);
 void scale_add(float* y, const float* x, float s, int n, cudaStream_t st);
 
 }  // namespace q4d

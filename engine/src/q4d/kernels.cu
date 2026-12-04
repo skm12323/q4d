@@ -302,6 +302,17 @@ __global__ void k_argmax2(const float* tv, const int32_t* ti, int nb, int32_t* o
     for (int i = 1; i < nb; ++i) if (tv[i] > best || (tv[i] == best && ti[i] < bi)) { best = tv[i]; bi = ti[i]; }
     *out = bi;
 }
+__global__ void k_q8_qdq(const float* x, float* y, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;   // blockDim 32 的倍数，每 warp 一块
+    if (i >= n) return;
+    const float v = x[i];
+    float a = fabsf(v);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+    const float d = a / 127.f;
+    const float q = a == 0.f ? 0.f : roundf(v / d);
+    y[i] = q * d;
+}
 __global__ void k_scale_add(float* y, const float* x, float s, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) y[i] += s * x[i];
@@ -355,6 +366,7 @@ void argmax(const float* x, int n, int32_t* out, float* tv, int32_t* ti, cudaStr
     k_argmax1<<<256, 256, 0, st>>>(x, n, tv, ti);
     k_argmax2<<<1, 32, 0, st>>>(tv, ti, 256, out);
 }
+void q8_qdq(const float* x, float* y, int n, cudaStream_t st) { k_q8_qdq<<<(n + 255) / 256, 256, 0, st>>>(x, y, n); }
 void scale_add(float* y, const float* x, float s, int n, cudaStream_t st) {
     k_scale_add<<<(n + 255) / 256, 256, 0, st>>>(y, x, s, n);
 }

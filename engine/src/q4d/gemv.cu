@@ -1,4 +1,5 @@
 #include "gemv.cuh"
+#include "kernels.cuh"
 
 namespace q4d {
 
@@ -18,7 +19,17 @@ __global__ void __launch_bounds__(32 * GEMV_WARPS) gemv_kernel(GemvArgs a) {
     }
 }
 
-void gemv(const GemvArgs& a, cudaStream_t st) {
+static bool g_emulate_q8 = false;
+static float* g_qdq = nullptr;
+void gemv_set_emulate_q8(bool on) {
+    g_emulate_q8 = on;
+    if (on && !g_qdq) Q4D_CK(cudaMalloc(&g_qdq, 16384 * sizeof(float)));
+}
+
+void gemv(const GemvArgs& a0, cudaStream_t st) {
+    GemvArgs a = a0;
+    const bool quant = a.w.type == WType::Q8_0 || a.w.type == WType::Q4_K || a.w.type == WType::Q5_K || a.w.type == WType::Q6_K;
+    if (g_emulate_q8 && quant) { q8_qdq(a.x, g_qdq, a.w.in, st); a.x = g_qdq; }
     const int nrows = a.nrows < 0 ? a.w.out - a.r0 : a.nrows;
     gemv_kernel<<<(nrows + GEMV_WARPS - 1) / GEMV_WARPS, 32 * GEMV_WARPS, 0, st>>>(a);
 }

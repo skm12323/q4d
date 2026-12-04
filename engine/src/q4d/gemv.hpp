@@ -13,5 +13,7 @@ struct GemvArgs {
 };
 
 void gemv(const GemvArgs& a, cudaStream_t st);
+// 调试开关：对量化权重的 GEMV，先把激活按 q8_1 量化再反量化（仿真 llama.cpp mmvq），便于逐层严格对齐
+void gemv_set_emulate_q8(bool on);
 
 }  // namespace q4d

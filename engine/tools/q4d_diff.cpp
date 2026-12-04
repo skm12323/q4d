@@ -3,6 +3,8 @@
 // 继续 N 步，比较每步的 argmax 与 logits。
 // 用法: q4d_diff <shard1.gguf> [n_steps=16] ["prompt"]
 #include "q4d/decode.hpp"
+#include "q4d/gemv.hpp"
+#include <cstdlib>
 #include "llama.h"
 #include "ggml.h"
 #include "ggml-backend.h"
@@ -92,6 +94,8 @@ int main(int argc, char** argv) {
 
     q4d::ModelW w;
     q4d::load_model_views(model, w);
+    if (std::getenv("Q4D_EMULATE_Q8")) { q4d::gemv_set_emulate_q8(true); std::printf("emulating q8_1 activations
+"); }
     q4d::Decoder dec(w, 4096);
     std::vector<int32_t> hist(toks.begin(), toks.end());
     dec.attach(ctx, nt, hist);
