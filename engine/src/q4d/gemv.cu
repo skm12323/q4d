@@ -197,7 +197,7 @@ __host__ __device__ int gemv2_wpr(WType type, int in) {
 // 多行时每个超块迭代同时发出 R 行的读，提高在途字节；每行内累加顺序与单行完全相同 -> 结果逐位不变。
 __host__ __device__ int gemv2_rpw(WType type, int in) {
 #ifndef Q4D_RPW
-#define Q4D_RPW 1
+#define Q4D_RPW 4   // 专家形状每 warp 逐行循环 4 行（in=2048 时 2 行），摊薄序言；结果与单行逐位相同
 #endif
     if (Q4D_RPW > 1 && (type == WType::Q4_K || type == WType::Q5_K) && gemv2_wpr(type, in) == 1) return in <= 512 ? Q4D_RPW : (Q4D_RPW > 2 ? 2 : Q4D_RPW);
     return 1;
@@ -367,7 +367,7 @@ __device__ __forceinline__ void dp_q6_K(const uint8_t* row, const Q8_1Block* x, 
 }
 
 #ifndef Q4D_GEMV2_MINB
-#define Q4D_GEMV2_MINB 1
+#define Q4D_GEMV2_MINB 8   // 压寄存器提高驻留 warp 数（sm_120 上实测 56–64 寄存器）；实测比不加快 2–4%
 #endif
 template <int T>
 __global__ void __launch_bounds__(32 * GEMV_WARPS, Q4D_GEMV2_MINB) k_gemv2(const __grid_constant__ Gemv2Args single,
