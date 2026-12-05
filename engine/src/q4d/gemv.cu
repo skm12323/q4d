@@ -339,6 +339,78 @@ __device__ __forceinline__ void kq_rows(const Gemv2Args& j, int rbase, int nrows
     }
 }
 
+// 超块在外、行在内（ncu：停顿主因是 L1TEX 读等待，激活每行重读、超块头 3–4 次标量读）：
+// 本 lane 的激活每个超块只读一次进寄存器，在 R 行间复用；超块头一次 16B 读。每行累加顺序与 dp_q45_K 相同 -> 逐位一致。
+template <int T, bool Q5, int R>
+__device__ __forceinline__ void kq_bouter(const Gemv2Args& j, int rbase, int nr, int lane) {
+    const GemvArgs& a = j.a;
+    const int mat = a.mat_ids ? a.mat_ids[a.mat_slot] : a.mat;
+    const uint8_t* base = a.w.p + (size_t) mat * a.w.mat_bytes + (size_t) a.r0 * a.w.row_bytes;
+    const int nx = a.w.in / 32, nsb = nx / 8;
+    const int group = 2 * (lane / 8), word = lane & 7;
+    constexpr uint32_t LO4 = 0x0f0f0f0fu, HI1 = 0x10101010u;
+    constexpr int BB = Q5 ? 176 : 144;
+    const int nrow = min(R, nr - rbase);
+    const uint8_t* rows[R];
+#pragma unroll
+    for (int rr = 0; rr < R; ++rr) rows[rr] = base + (size_t) (rbase + min(rr, nrow - 1)) * a.w.row_bytes;
+    float sum[R][T] = {};
+#pragma unroll 1
+    for (int b = 0; b < nsb; ++b) {
+        int xq0[T], xq1[T]; float xd0[T], xd1[T], xs0[T], xs1[T];
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            const Q8_1Block* x = j.qx + t * nx + b * 8 + group;
+            xq0[t] = x[0].qs[word]; xq1[t] = x[1].qs[word];
+            xd0[t] = x[0].d; xd1[t] = x[1].d; xs0[t] = x[0].s; xs1[t] = x[1].s;
+        }
+#pragma unroll
+        for (int rr = 0; rr < R; ++rr) {
+            const uint8_t* blk = rows[rr] + b * BB;
+            const uint4 hdr = *(const uint4*) blk;
+            const uint32_t q = ((const uint32_t*) (blk + (Q5 ? 48 : 16)))[lane];
+            uint32_t hq = 0;
+            if constexpr (Q5) hq = ((const uint32_t*) (blk + 16))[word];
+            uint8_t sc[12];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                sc[i] = (uint8_t) (hdr.y >> (8 * i)); sc[4 + i] = (uint8_t) (hdr.z >> (8 * i)); sc[8 + i] = (uint8_t) (hdr.w >> (8 * i));
+            }
+            const float d = h2f((uint16_t) (hdr.x & 0xffff));
+            const float dm = h2f((uint16_t) (hdr.x >> 16)) * 0.125f;
+            int s0, m0, s1, m1;
+            scale_min_k4(group, sc, s0, m0);
+            scale_min_k4(group + 1, sc, s1, m1);
+            uint32_t w0 = q & LO4, w1 = (q >> 4) & LO4;
+            if constexpr (Q5) {
+                const uint32_t hi = (hq >> group) << 4;
+                w0 |= hi & HI1;
+                w1 |= (hi >> 1) & HI1;
+            }
+#pragma unroll
+            for (int t = 0; t < T; ++t) {
+                const int i0 = s0 * __dp4a((int) w0, xq0[t], 0);
+                const int i1 = s1 * __dp4a((int) w1, xq1[t], 0);
+                const float dot = __fmaf_rn(xd1[t], (float) i1, xd0[t] * i0);
+                const float mins = __fmaf_rn(xs1[t], (float) m1, xs0[t] * m0);
+                sum[rr][t] += __fmaf_rn(-dm, mins, d * dot);
+            }
+        }
+    }
+    const size_t stride = j.y_stride ? j.y_stride : nr;
+#pragma unroll
+    for (int rr = 0; rr < R; ++rr) {
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            float v = warp_sum(sum[rr][t]);
+            if (lane != 0 || rr >= nrow) continue;
+            if (a.y_scale) v = __fmul_rn(v, a.y_scale[t * j.y_scale_stride + a.y_scale_idx]);
+            float& y = a.y[t * stride + rbase + rr];
+            if (a.mode == 0) y = v; else y += v;
+        }
+    }
+}
+
 template <int T>
 __device__ __forceinline__ void dp_q6_K(const uint8_t* row, const Q8_1Block* x, int nx,
                                        int lane, int part, int wpr, float (&sum)[T]) {
@@ -421,7 +493,10 @@ __global__ void __launch_bounds__(32 * GEMV_WARPS, Q4D_GEMV2_MINB) k_gemv2(const
         const int rbase = (block * GEMV_WARPS + warp) * R;
         if (rbase >= nr) return;
         const bool q5 = a.w.type == WType::Q5_K;
-#ifdef Q4D_RPW_UNROLL
+#ifndef Q4D_KQ_LOOP
+        if (R == 4) { if (q5) kq_bouter<T, true, 4>(j, rbase, nr, lane); else kq_bouter<T, false, 4>(j, rbase, nr, lane); }
+        else { if (q5) kq_bouter<T, true, 2>(j, rbase, nr, lane); else kq_bouter<T, false, 2>(j, rbase, nr, lane); }
+#elif defined(Q4D_RPW_UNROLL)
         if (R == 4) { if (q5) kq_rows<T, true, 4>(j, rbase, nr, lane); else kq_rows<T, false, 4>(j, rbase, nr, lane); }
         else { if (q5) kq_rows<T, true, 2>(j, rbase, nr, lane); else kq_rows<T, false, 2>(j, rbase, nr, lane); }
 #else
