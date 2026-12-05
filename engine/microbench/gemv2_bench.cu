@@ -1,3 +1,4 @@
+#include <cstdlib>
 // 用法：gemv2_bench shard1.gguf [passes=20] [case]
 #include "q4d/gemv.hpp"
 #include "ggml.h"
@@ -241,6 +242,10 @@ bool run_case(const Workload& c, int passes, uint4* cold, size_t ncold, int sms,
     std::vector<float> single(ny), ref(ny), out(ny);
     download(single, d_single.p);
     download(ref, d_ref.p);
+    if (const char* dp = std::getenv("GEMV2_DUMP")) {   // 逐位对比不同版本：写出单列结果
+        const std::string fn = std::string(dp) + "." + c.name + ".bin";
+        if (FILE* f = std::fopen(fn.c_str(), "wb")) { std::fwrite(single.data(), sizeof(float), single.size(), f); std::fclose(f); }
+    }
     upload(d_jobs.p, jobs);
 
     cudaEvent_t e0, e1;

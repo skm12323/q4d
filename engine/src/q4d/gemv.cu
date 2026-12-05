@@ -193,6 +193,13 @@ __host__ __device__ int gemv2_wpr(WType type, int in) {
     }
 }
 
+// 每个 warp 处理几行（只对 wpr == 1 的 Q4_K/Q5_K：专家 gate/up in=2048、down in=512）。
+// 多行时每个超块迭代同时发出 R 行的读，提高在途字节；每行内累加顺序与单行完全相同 -> 结果逐位不变。
+__host__ __device__ int gemv2_rpw(WType type, int in) {
+    if ((type == WType::Q4_K || type == WType::Q5_K) && gemv2_wpr(type, in) == 1) return in <= 512 ? 4 : 2;
+    return 1;
+}
+
 // Q8_0 和 Q6_K 的 GGUF 块仅保证 2B 对齐。两次 16 位读，不跨块。
 __device__ __forceinline__ uint32_t load_word_u16(const uint8_t* p) {
     const uint16_t* h = reinterpret_cast<const uint16_t*>(p);
@@ -252,6 +259,82 @@ __device__ __forceinline__ void dp_q45_K(const uint8_t* row, const Q8_1Block* x,
     }
 }
 
+// R 行版 dp_q45_K（part = 0, wpr = 1）：外层超块、内层行，读彼此独立；sum[rr][t] 的累加顺序与单行版一致。
+template <int T, bool Q5, int R>
+__device__ __forceinline__ void dp_q45_K_rows(const uint8_t* const (&rows)[R], const Q8_1Block* x, int nx, int lane,
+                                             float (&sum)[R][T]) {
+    const int group = 2 * (lane / 8), word = lane & 7;
+    constexpr uint32_t LO4 = 0x0f0f0f0fu, HI1 = 0x10101010u;
+    constexpr int BB = Q5 ? 176 : 144;
+#pragma unroll 2
+    for (int b = 0; b < nx / 8; ++b) {
+        uint32_t qv[R], hv[R]; uint16_t dv[R], mv[R]; uint32_t sc0[R], sc1[R], sc2[R];
+#pragma unroll
+        for (int rr = 0; rr < R; ++rr) {   // 先把 R 行的原始字节全部读进寄存器
+            const uint8_t* blk = rows[rr] + b * BB;
+            const uint4 hdr = *(const uint4*) blk;   // d, dmin, scales[12]（块 16B 对齐）
+            dv[rr] = (uint16_t) (hdr.x & 0xffff); mv[rr] = (uint16_t) (hdr.x >> 16);
+            sc0[rr] = hdr.y; sc1[rr] = hdr.z; sc2[rr] = hdr.w;
+            qv[rr] = ((const uint32_t*) (blk + (Q5 ? 48 : 16)))[lane];
+            if constexpr (Q5) hv[rr] = ((const uint32_t*) (blk + 16))[word];
+        }
+#pragma unroll
+        for (int rr = 0; rr < R; ++rr) {
+            uint8_t sc[12];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                sc[i] = (uint8_t) (sc0[rr] >> (8 * i)); sc[4 + i] = (uint8_t) (sc1[rr] >> (8 * i)); sc[8 + i] = (uint8_t) (sc2[rr] >> (8 * i));
+            }
+            const float d = h2f(dv[rr]);
+            const float dm = h2f(mv[rr]) * 0.125f;
+            int s0, m0, s1, m1;
+            scale_min_k4(group, sc, s0, m0);
+            scale_min_k4(group + 1, sc, s1, m1);
+            const uint32_t q = qv[rr];
+            uint32_t w0 = q & LO4, w1 = (q >> 4) & LO4;
+            if constexpr (Q5) {
+                const uint32_t hi = (hv[rr] >> group) << 4;
+                w0 |= hi & HI1;
+                w1 |= (hi >> 1) & HI1;
+            }
+#pragma unroll
+            for (int t = 0; t < T; ++t) {
+                const Q8_1Block* a = x + t * nx + b * 8 + group;
+                const int i0 = s0 * __dp4a((int) w0, a[0].qs[word], 0);
+                const int i1 = s1 * __dp4a((int) w1, a[1].qs[word], 0);
+                const float dot = __fmaf_rn(a[1].d, (float) i1, a[0].d * i0);
+                const float mins = __fmaf_rn(a[1].s, (float) m1, a[0].s * m0);
+                sum[rr][t] += __fmaf_rn(-dm, mins, d * dot);
+            }
+        }
+    }
+}
+
+// 多行 K-quant job：本 warp 负责 rbase..rbase+R-1 行，自己做归约与写出（与单行版尾部相同的运算）
+template <int T, bool Q5, int R>
+__device__ __forceinline__ void kq_rows(const Gemv2Args& j, int rbase, int nrows, int lane) {
+    const GemvArgs& a = j.a;
+    const int mat = a.mat_ids ? a.mat_ids[a.mat_slot] : a.mat;
+    const uint8_t* base = a.w.p + (size_t) mat * a.w.mat_bytes + (size_t) a.r0 * a.w.row_bytes;
+    const uint8_t* rows[R];
+#pragma unroll
+    for (int rr = 0; rr < R; ++rr) rows[rr] = base + (size_t) (rbase + rr < nrows ? rbase + rr : rbase) * a.w.row_bytes;
+    float sum[R][T] = {};
+    dp_q45_K_rows<T, Q5, R>(rows, j.qx, a.w.in / 32, lane, sum);
+    const size_t stride = j.y_stride ? j.y_stride : nrows;
+#pragma unroll
+    for (int rr = 0; rr < R; ++rr) {
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            float s = warp_sum(sum[rr][t]);
+            if (lane != 0 || rbase + rr >= nrows) continue;
+            if (a.y_scale) s = __fmul_rn(s, a.y_scale[t * j.y_scale_stride + a.y_scale_idx]);
+            float& y = a.y[t * stride + rbase + rr];
+            if (a.mode == 0) y = s; else y += s;
+        }
+    }
+}
+
 template <int T>
 __device__ __forceinline__ void dp_q6_K(const uint8_t* row, const Q8_1Block* x, int nx,
                                        int lane, int part, int wpr, float (&sum)[T]) {
@@ -286,10 +369,23 @@ __global__ void __launch_bounds__(32 * GEMV_WARPS) k_gemv2(const __grid_constant
     int block = blockIdx.x;
     int job = 0;
     // 用 job 的块前缀定位 CTA，大小相差很大时也没有空网格。
-    for (int end = n_jobs; job + 1 < end;) {
-        const int mid = job + (end - job) / 2;
-        if (jobs[mid].block0 <= block) job = mid;
-        else end = mid;
+    // job 不多时先并行把各 job 的 block0 读进 smem 再二分，避免一串相互依赖的全局读。
+    constexpr int SJ = 128;
+    __shared__ int sb0[SJ];
+    if (jobs && n_jobs <= SJ) {
+        for (int i = threadIdx.x; i < n_jobs; i += blockDim.x) sb0[i] = jobs[i].block0;
+        __syncthreads();
+        for (int end = n_jobs; job + 1 < end;) {
+            const int mid = job + (end - job) / 2;
+            if (sb0[mid] <= block) job = mid;
+            else end = mid;
+        }
+    } else {
+        for (int end = n_jobs; job + 1 < end;) {
+            const int mid = job + (end - job) / 2;
+            if (jobs[mid].block0 <= block) job = mid;
+            else end = mid;
+        }
     }
     const Gemv2Args& j = jobs ? jobs[job] : single;
     if (jobs) block -= j.block0;
@@ -297,6 +393,15 @@ __global__ void __launch_bounds__(32 * GEMV_WARPS) k_gemv2(const __grid_constant
     if (j.skip_neg && a.mat_ids[a.mat_slot] < 0) return;   // 未用的专家槽（M3 并集表），整块退出
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     const int wpr = gemv2_wpr(a.w.type, a.w.in), rpb = GEMV_WARPS / wpr;
+    if (const int R = gemv2_rpw(a.w.type, a.w.in); R > 1) {   // 多行 K-quant（wpr == 1）
+        const int nr = a.nrows < 0 ? a.w.out - a.r0 : a.nrows;
+        const int rbase = (block * GEMV_WARPS + warp) * R;
+        if (rbase >= nr) return;
+        const bool q5 = a.w.type == WType::Q5_K;
+        if (R == 4) { if (q5) kq_rows<T, true, 4>(j, rbase, nr, lane); else kq_rows<T, false, 4>(j, rbase, nr, lane); }
+        else { if (q5) kq_rows<T, true, 2>(j, rbase, nr, lane); else kq_rows<T, false, 2>(j, rbase, nr, lane); }
+        return;
+    }
     const int r = block * rpb + warp / wpr, part = warp % wpr;
     const int nrows = a.nrows < 0 ? a.w.out - a.r0 : a.nrows;
     const int nx = a.w.in / 32;
@@ -383,7 +488,7 @@ void gemv2_quantize(const float* x, Q8_1Block* qx, int in, int tokens, cudaStrea
 int gemv2_blocks(const Gemv2Args& j) {
     const GemvArgs& a = j.a;
     const int rows = a.nrows < 0 ? a.w.out - a.r0 : a.nrows;
-    const int rpb = GEMV_WARPS / gemv2_wpr(a.w.type, a.w.in);
+    const int rpb = GEMV_WARPS / gemv2_wpr(a.w.type, a.w.in) * gemv2_rpw(a.w.type, a.w.in);
     return rows > 0 ? (rows + rpb - 1) / rpb : 0;
 }
 
