@@ -70,7 +70,7 @@ ref() {
   local ngl=${NGL:-22}
   for l in $LANGS; do
     [ -f "$Q/out/ref_$l.kld" ] && continue
-    flock $HOME/gpu.lock scope $L/llama-perplexity -m "$BF1" -f "$Q/$l.txt" -c 2048 -b 2048 -ub 512 -fa on \
+    flock $HOME/gpu.lock systemd-run --user --scope -q -p MemoryMax=56G $L/llama-perplexity -m "$BF1" -f "$Q/$l.txt" -c 2048 -b 2048 -ub 512 -fa on \
       -ngl "$ngl" -ot per_layer_token_embd=CPU --kl-divergence-base "$Q/out/ref_$l.kld" \
       > "$Q/out/ref_$l.log" 2>&1
     grep -E "Final estimate|PPL" "$Q/out/ref_$l.log" | tail -1
@@ -80,7 +80,7 @@ ref() {
 evalm() {
   local name=$1 m; m=$(model_of "$name")
   for l in $LANGS; do
-    flock $HOME/gpu.lock scope $L/llama-perplexity -m "$m" -f "$Q/$l.txt" -c 2048 -b 2048 -ub 512 -fa on \
+    flock $HOME/gpu.lock systemd-run --user --scope -q -p MemoryMax=56G $L/llama-perplexity -m "$m" -f "$Q/$l.txt" -c 2048 -b 2048 -ub 512 -fa on \
       -ngl 99 -ot per_layer_token_embd=CPU --kl-divergence-base "$Q/out/ref_$l.kld" --kl-divergence \
       > "$Q/out/${name}_$l.log" 2>&1
     echo "== $name $l"; grep -E "Mean PPL\(Q\)|Mean PPL\(base\)|Mean    KLD|Mean KLD|Same top p|99.0%  KLD|Maximum KLD" "$Q/out/${name}_$l.log" | head -8
