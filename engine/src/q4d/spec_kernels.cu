@@ -62,6 +62,8 @@ __global__ void k_accept(AcceptArgs g) {
     const int pos = g.pos_n[0];
     for (int r = 0; r <= a; ++r) g.hist[pos + r] = g.vtok[r];
     g.pos_n[0] = pos + a + 1; g.pos_n[1] += a + 1;
+    // This makes the accepted snapshot the only slot excluded by the next window.
+    g.pos_n[2] = (g.pos_n[2] + a + 1) % RECUR_SLOTS;
     *g.a_out = a; *g.x = g.vout[a];
     g.stats[0] += 1; g.stats[1] += a;
     if (*g.stop) return;
@@ -74,14 +76,6 @@ __global__ void k_accept(AcceptArgs g) {
     if (!*g.stop && is_eog(g.vout[a]) && n < g.max_out) { g.out[n++] = g.vout[a]; *g.stop = 1; }
     if (n >= g.max_out) *g.stop = 1;
     *g.nout = n;
-}
-
-__global__ void k_select_copy(void* const* dst, void* const* src, int vmax, size_t n4, const int32_t* a) {
-    pdl_sync();
-    const int k = blockIdx.y;
-    const float4* s = (const float4*) src[k * vmax + *a];
-    float4* d = (float4*) dst[k];
-    for (size_t i = blockIdx.x * (size_t) blockDim.x + threadIdx.x; i < n4; i += (size_t) gridDim.x * blockDim.x) d[i] = s[i];
 }
 
 __global__ void k_select_rows(float* dst, const float* base, size_t stride, int n, const int32_t* a) {
@@ -170,9 +164,6 @@ void ple_rows(const PleParams& p, const int32_t* hist, const int32_t* pos_n, con
     q4d_launch(k_ple_rows, T, 256, 0, st, p, hist, pos_n, vtok, out);
 }
 void spec_accept(const AcceptArgs& a, cudaStream_t st) { q4d_launch(k_accept, 1, 32, 0, st, a); }
-void select_copy(void* const* dst, void* const* src, int vmax, int n, size_t bytes, const int32_t* a, cudaStream_t st) {
-    q4d_launch(k_select_copy, dim3(64, n), 256, 0, st, dst, src, vmax, bytes / 16, a);
-}
 void select_rows(float* dst, const float* base, size_t stride, int n, const int32_t* a, cudaStream_t st) {
     q4d_launch(k_select_rows, 8, 256, 0, st, dst, base, stride, n, a);
 }

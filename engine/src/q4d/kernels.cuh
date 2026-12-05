@@ -38,6 +38,9 @@ void hc_mix_out_ss(const float* xw, const float* ss, const float* gate, float* m
 // GDN 前处理合一：gates + conv + silu + q/k 的 l2 norm
 void gdn_pre(const float* qkv, float* cs, const float* convw, float* c, const float* ba, const float* dt, const float* a,
              float* beta, float* g, cudaStream_t st, float* cs_out = nullptr);   // cs_out 为空时原地更新
+// Packed projection/activation rows. Snapshot r is at (current + r + 1) % RECUR_SLOTS.
+void gdn_pre_rows(const float* qkvz, float* cs, const float* convw, float* c, const float* ba, const float* dt,
+                  const float* a, float* beta, float* g, const int32_t* current, int rows, cudaStream_t st);
 
 // ---- GDN
 // conv: qkv[8192] + 状态 cs[8192][3] -> c[8192]（silu），并更新 cs；随后对 q/k 头做 l2 norm
@@ -47,22 +50,25 @@ void gdn_gates(const float* ba, const float* dt, const float* a, float* beta, fl
 void gdn_recur(float* S, const float* c, const float* beta, const float* g, float* o, cudaStream_t st, float* S_out = nullptr);
 void gdn_out_norm(const float* o, const float* z, const float* w, float* on, cudaStream_t st, Q8_1Block* q = nullptr,
                   int rows = 1, size_t so = 0, size_t sz = 0, size_t sq = 0);   // rmsnorm*w*sigmoid(z)；多行：各指针行距
-// M3 verify 多行 GDN 递推：行 r 读 c/beta/g 的第 r 行，o 写第 r 行，状态写快照 So[r]
-struct GdnRows { int n = 1; const float* c = nullptr; const float* beta = nullptr; const float* g = nullptr; float* o = nullptr;
-                 float* So[4] = {}; size_t sc = 0, sb = 0, so = 0; };
-void gdn_recur_rows(const float* S, const GdnRows& gr, cudaStream_t st);
+void gdn_recur_rows(float* S, const float* c, const float* beta, const float* g, float* o,
+                    const int32_t* current, int rows, cudaStream_t st);
+bool gdn_fused_enabled();
+// The single-row specialization also writes the next slot, since two heads read the same q/k history.
+void gdn_fused(float* S, float* cs, const float* qkvz, const float* convw, const float* ba, const float* dt,
+               const float* a, const float* norm, float* o, float* on, Q8_1Block* q,
+               const int32_t* current, int rows, cudaStream_t st);
 
 // ---- QSA（≤ 2051 个可见 cell 时等价于全注意力；M1 只做这一段）
 // qg[8192]、k[512]、v[512] -> qn[16][256]（norm+rope）、gate[4096]；k/v norm+rope 后写 f16 到 tail 槽
 // pos_n[0] = 位置，pos_n[1] = 写入前的 tail 长度（K/V 写到 tail + pos_n[1]*512）
 void qsa_prep(const float* qg, const float* k, const float* v, const float* qnw, const float* knw, const int32_t* pos_n,
-              float* qn, float* gate, uint16_t* k_tail, uint16_t* v_tail, cudaStream_t st, float* k_f32 = nullptr, int r = 0);
+              float* qn, float* gate, uint16_t* k_tail, uint16_t* v_tail, cudaStream_t st, float* k_f32 = nullptr, int rows = 1);
 // 注意力：cell [0, n_base) 来自 base K/V（f16 [n][512]），[n_base, n_base+n_tail) 来自 tail
 // 注意 cells[0..*n_cells) 这些 cell（< n_base 的在 base K/V，其余在 tail）
 void qsa_attn(const float* qn, const uint16_t* kb, const uint16_t* vb, int n_base, const uint16_t* kt,
               const uint16_t* vt, const int32_t* cells, const int32_t* n_cells, const float* gate, float* o,
-              cudaStream_t st, float* o_pregate = nullptr, Q8_1Block* q = nullptr);
-void advance_pos(int32_t* pos_n, cudaStream_t st);   // pos++, n_tail++
+              cudaStream_t st, float* o_pregate = nullptr, Q8_1Block* q = nullptr, int rows = 1);
+void advance_pos(int32_t* pos_n, cudaStream_t st, bool commit_state = false);   // pos++, n_tail++
 
 // ---- MoE
 void router_top8(const float* logits, int32_t* ids, float* w, cudaStream_t st, int rows = 1);   // 多行：logits 行距 N_EXPERT，ids/w 行距 8            // softmax + top8 + 归一化
@@ -78,7 +84,7 @@ void moe_combine(const float* ye, const float* ysh, const float* sh_gate, float*
 // ---- PLE（第 1 层）
 void ple_apply(float* R, const float* key, const float* value, const float* nk, const float* nq, const float* nc,
                const uint16_t* convw, float* hist, cudaStream_t st, float* ss = nullptr, const float* w_next = nullptr,
-               float* xw = nullptr, float* hist_out = nullptr);
+               float* xw = nullptr, const int32_t* current = nullptr, int row = 0);
 
 // ---- 杂项
 void argmax(const float* x, int n, int32_t* out, float* tmp_val, int32_t* tmp_idx, cudaStream_t st);

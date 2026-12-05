@@ -1,4 +1,4 @@
-// QSA 索引器（M1，T=1）：语义见 docs/MODEL-SEMANTICS.md「索引器」。
+// QSA 索引器：语义见 docs/MODEL-SEMANTICS.md「索引器」。
 // 缓存行布局与 llama.cpp 一致：[raw 128 | pooled 128]，F16；池化键只写在块最后一个成员的行里。
 // 所有长度从设备端 pos_n 推出，便于 CUDA graph 捕获。
 #include "launch.cuh"
@@ -48,25 +48,33 @@ __device__ __forceinline__ const uint16_t* idx_row(const uint16_t* base, int n_b
     return c < n_base ? base + (size_t) c * 256 : tail + (size_t) (c - n_base) * 256;
 }
 
-// 1 个块，128 线程
+// 1 个块 / 行，128 线程
+template <bool MultiRow>
 __global__ void k_idx_prep(const float* kraw, const float* qraw, const float* qnw, const float* knw, const int32_t* pos_n,
-                           const uint16_t* ibase, int n_base, uint16_t* itail, float* qi, int rr) {
+                           const uint16_t* ibase, int n_base, uint16_t* itail, float* qi) {
     pdl_sync();
     __shared__ float x[IDX_DIM];
     __shared__ float sh[32];
     const int t = threadIdx.x;
-    const int p = pos_n[0] + rr, nt = pos_n[1] + rr;
+    const int rr = MultiRow ? blockIdx.y : 0;
+    const int p0 = pos_n[0], p = p0 + rr, nt = pos_n[1] + rr;
+    if constexpr (MultiRow) {
+        qraw += rr * IDX_HEADS * IDX_DIM;
+        qi += rr * IDX_HEADS * IDX_DIM;
+    }
     uint16_t* row = itail + (size_t) nt * 256;
-    row[t] = f2h_(kraw[t]);
+    row[t] = f2h_(kraw[rr * IDX_DIM + t]);
     row[IDX_DIM + t] = 0;
     // 查询：4 头，每头 rmsnorm * q_norm，再 rope（位置 p,p,p）
-    for (int h = 0; h < IDX_HEADS; ++h) {
-        const float v = qraw[h * IDX_DIM + t];
-        const float ss = bsum(v * v, sh);
-        x[t] = v / sqrtf(ss / IDX_DIM + RMS_EPS) * qnw[t];
-        rope128(x, p, p, p);
-        qi[h * IDX_DIM + t] = x[t];
-        __syncthreads();
+    if (!MultiRow || (p + 1) / KPOOL > IDX_TOPK / KPOOL) {
+        for (int h = 0; h < IDX_HEADS; ++h) {
+            const float v = qraw[h * IDX_DIM + t];
+            const float ss = bsum(v * v, sh);
+            x[t] = v / sqrtf(ss / IDX_DIM + RMS_EPS) * qnw[t];
+            rope128(x, p, p, p);
+            qi[h * IDX_DIM + t] = x[t];
+            __syncthreads();
+        }
     }
     // 块凑满：池化（读回 F16 raw 行，与 llama 从缓存 gather 一致）
     if ((p + 1) % KPOOL == 0) {
@@ -74,6 +82,14 @@ __global__ void k_idx_prep(const float* kraw, const float* qraw, const float* qn
         float m = 0.f;
         for (int k = 0; k < KPOOL; ++k) {
             const int c = p - (KPOOL - 1) + k;
+            if constexpr (MultiRow) {
+                // Other CTAs may still be writing this window's raw cache.
+                // Round the immutable projection to cache precision before pooling.
+                if (c >= p0) {
+                    m += h2f_(f2h_(kraw[(c - p0) * IDX_DIM + t]));
+                    continue;
+                }
+            }
             const uint16_t* r = c == p ? row : idx_row(ibase, n_base, itail, c);
             m += h2f_(r[t]);
         }
@@ -85,15 +101,8 @@ __global__ void k_idx_prep(const float* kraw, const float* qraw, const float* qn
     }
 }
 
-// 每个 warp 算一个块的分数；grid 覆盖最大可能的块数，越界的直接返回
-__global__ void k_idx_score(const float* qi, const int32_t* pos_n, const uint16_t* ibase, int n_base, const uint16_t* itail,
-                            float* score, int rr) {
-    pdl_sync();
+__device__ __forceinline__ void idx_score_pool(const float* qi, const uint16_t* r, float* score) {
     const int lane = threadIdx.x & 31;
-    const int j = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
-    const int nv = (pos_n[0] + rr + 1) / KPOOL;
-    if (j >= nv) return;
-    const uint16_t* r = idx_row(ibase, n_base, itail, KPOOL * j + KPOOL - 1) + IDX_DIM;
     float pk[4];
 #pragma unroll
     for (int i = 0; i < 4; ++i) pk[i] = h2f_(r[lane + 32 * i]);
@@ -106,15 +115,44 @@ __global__ void k_idx_score(const float* qi, const int32_t* pos_n, const uint16_
         for (int o = 16; o > 0; o >>= 1) d += __shfl_xor_sync(0xffffffffu, d, o);
         s += fmaxf(d, 0.f);
     }
-    if (lane == 0) score[j] = s * (1.f / sqrtf((float) IDX_DIM));
+    if (lane == 0) *score = s * (1.f / sqrtf((float) IDX_DIM));
+}
+
+// Each warp scores a pool in one row, with the same dot and head sum as T=1.
+template <bool MultiRow>
+__global__ void k_idx_score(const float* qi, const int32_t* pos_n, const uint16_t* ibase, int n_base, const uint16_t* itail,
+                            float* score) {
+    pdl_sync();
+    constexpr int Warps = 8;
+    const int rr = MultiRow ? blockIdx.y : 0;
+    const int nv = (pos_n[0] + rr + 1) / KPOOL;
+    const int first = blockIdx.x * Warps + threadIdx.x / 32;
+    if constexpr (MultiRow) {
+        if (nv <= IDX_TOPK / KPOOL) return;
+        qi += rr * IDX_HEADS * IDX_DIM;
+        score += rr * IDX_MAX_POOLS;
+        for (int j = first; j < nv; j += gridDim.x * Warps) {
+            const auto* pooled = idx_row(ibase, n_base, itail, KPOOL * j + KPOOL - 1) + IDX_DIM;
+            idx_score_pool(qi, pooled, score + j);
+        }
+    } else if (first < nv) {
+        const auto* pooled = idx_row(ibase, n_base, itail, KPOOL * first + KPOOL - 1) + IDX_DIM;
+        idx_score_pool(qi, pooled, score + first);
+    }
 }
 
 // 1 个块（1024 线程）：选块并生成 cell 列表。nv <= 512 时全选；否则双调排序取前 512。
-constexpr int SORT_MAX = 4096;
-__global__ void __launch_bounds__(1024) k_idx_select(const float* score, const int32_t* pos_n, int32_t* cells, int32_t* n_cells, int rr) {
+template <bool MultiRow>
+__global__ void __launch_bounds__(1024) k_idx_select(const float* score, const int32_t* pos_n, int32_t* cells, int32_t* n_cells) {
     pdl_sync();
-    __shared__ float sv[SORT_MAX];
-    __shared__ int si[SORT_MAX];
+    __shared__ float sv[IDX_MAX_POOLS];
+    __shared__ int si[IDX_MAX_POOLS];
+    const int rr = MultiRow ? blockIdx.y : 0;
+    if constexpr (MultiRow) {
+        score += rr * IDX_MAX_POOLS;
+        cells += rr * IDX_CELL_STRIDE;
+        n_cells += rr * IDX_COUNT_STRIDE;
+    }
     const int t = threadIdx.x;
     const int p = pos_n[0] + rr;
     const int nv = (p + 1) / KPOOL;
@@ -150,15 +188,19 @@ __global__ void __launch_bounds__(1024) k_idx_select(const float* score, const i
 }  // namespace
 
 void idx_prep(const float* kraw, const float* qraw, const float* qnw, const float* knw, const int32_t* pos_n,
-              const uint16_t* ibase, int n_base, uint16_t* itail, float* qi, cudaStream_t st, int r) {
-    q4d_launch(k_idx_prep, 1, IDX_DIM, 0, st, kraw, qraw, qnw, knw, pos_n, ibase, n_base, itail, qi, r);
+              const uint16_t* ibase, int n_base, uint16_t* itail, float* qi, cudaStream_t st, int rows) {
+    q4d_launch(rows > 1 ? k_idx_prep<true> : k_idx_prep<false>, dim3(1, rows), IDX_DIM, 0,
+               st, kraw, qraw, qnw, knw, pos_n, ibase, n_base, itail, qi);
 }
 void idx_score(const float* qi, const int32_t* pos_n, const uint16_t* ibase, int n_base, const uint16_t* itail, int max_pools,
-               float* score, cudaStream_t st, int r) {
-    q4d_launch(k_idx_score, (max_pools + 7) / 8, 256, 0, st, qi, pos_n, ibase, n_base, itail, score, r);
+               float* score, cudaStream_t st, int rows) {
+    int blocks = (max_pools + 7) / 8;
+    if (rows > 1 && blocks > 64) blocks = 64;   // Limit empty CTAs on the all-cells path.
+    q4d_launch(rows > 1 ? k_idx_score<true> : k_idx_score<false>, dim3(blocks, rows), 256, 0,
+               st, qi, pos_n, ibase, n_base, itail, score);
 }
-void idx_select(const float* score, const int32_t* pos_n, int32_t* cells, int32_t* n_cells, cudaStream_t st, int r) {
-    q4d_launch(k_idx_select, 1, 1024, 0, st, score, pos_n, cells, n_cells, r);
+void idx_select(const float* score, const int32_t* pos_n, int32_t* cells, int32_t* n_cells, cudaStream_t st, int rows) {
+    q4d_launch(rows > 1 ? k_idx_select<true> : k_idx_select<false>, dim3(1, rows), 1024, 0, st, score, pos_n, cells, n_cells);
 }
 
 }  // namespace q4d

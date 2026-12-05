@@ -35,7 +35,7 @@ public:
 
     // ---- M3：T 行验证（T ≤ VMAX）。tokens 依次放在 pos()、pos()+1、…；返回每行 argmax（out_tok[r]），
     // 每行最后一层残差在 hrow_dev(r)。不改变已提交状态，直到 commit(a)：接受前 a+1 行（a ≤ T-1）。
-    static constexpr int VMAX = 4;
+    static constexpr int VMAX = RECUR_SLOTS - 1;
     void verify(const int32_t* tokens, int T, int32_t* out_tok);
     void commit(int a);
     const float* hrow_dev(int r) const { return d_vhrow_ + (size_t) r * HC * N_EMBD; }
@@ -50,6 +50,7 @@ private:
     int32_t* d_hist_ = nullptr;
     void layer(int il);
     void forward();   // 一步前向（可被 CUDA graph 捕获）
+    int32_t* recur_slot_dev() const { return d_posn_ + 2; }
     // ---- M3 验证路径
     void alloc_verify();
     void verify_forward(int T);
@@ -65,10 +66,6 @@ private:
     Q8_1Block *v_qmixed_, *v_qon_, *v_qo_, *v_qhe_;
     float* d_vhrow_ = nullptr;
     float *h_vx0_ = nullptr, *h_vpemb_ = nullptr; int32_t* h_vtok_ = nullptr;   // pinned
-    // 状态快照槽：行 r 读 (r==0 ? 当前 : 槽 r-1)，写槽 r
-    float* S_slot_[N_LAYER][VMAX] = {};
-    float* cs_slot_[N_LAYER][VMAX] = {};
-    float* ple_slot_[VMAX] = {};
     struct Batch { std::vector<GemvArgs> h; GemvArgs* d = nullptr; int max_rows = 0; int smem = 0; };
     void make_batch(Batch& b, std::vector<GemvArgs> jobs);
     void run(const Batch& b);
@@ -96,10 +93,12 @@ private:
     const ModelW& w_;
     cudaStream_t st_ = nullptr;
     int max_tail_;
-    // 状态
-    float* d_S_[N_LAYER] = {};       // GDN state
-    float* d_cs_[N_LAYER] = {};      // GDN conv 历史 [8192][3]
-    float* d_ple_hist_ = nullptr;    // PLE conv 历史 [8192][9]
+    // RECUR_SLOTS contiguous snapshots per allocation. The host mirror selects
+    // the direct pointers for the ordinary T=1 graph.
+    float* d_S_[N_LAYER] = {};
+    float* d_cs_[N_LAYER] = {};
+    float* d_ple_hist_ = nullptr;
+    int recur_slot_ = 0;
     const uint16_t* kv_k_[N_LAYER] = {};   // llama.cpp KV（只读）
     const uint16_t* kv_v_[N_LAYER] = {};
     uint16_t* tail_k_[N_LAYER] = {};
@@ -118,13 +117,13 @@ private:
     int32_t* d_ids_; float* d_rw_;
     float *d_x0_, *d_pemb_, *d_pkey_, *d_pval_;
     float* d_logits_; float* d_tv_; int32_t *d_ti_, *d_tok_;
-    int32_t* d_posn_ = nullptr;                 // [pos, n_tail]
+    int32_t* d_posn_ = nullptr;                 // [pos, n_tail, committed recurrent slot]
     float* d_hlast_ = nullptr;
     float* d_P_ = nullptr;                      // HC 降维按路部分和 [4][260]
     float* d_ss_ = nullptr;                     // HC 平方和分片：[81 个 HC_MIX][4 路][8 片]
     float *h_x0_ = nullptr, *h_pemb_ = nullptr; // pinned 输入
     int32_t* h_tok_ = nullptr;                  // pinned 输出
-    cudaGraphExec_t gexec_ = nullptr;
+    cudaGraphExec_t gexec_[RECUR_SLOTS] = {};
 };
 
 }  // namespace q4d

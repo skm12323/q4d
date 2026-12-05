@@ -1,6 +1,5 @@
-// M3：T 行验证前向。稠密投影 / 输出投影 / LM head 用 gemv2 按 T 列一次发射（批不变），
-// 其余（HC、GDN、QSA、MoE）逐行，用与 T=1 路径完全相同的 kernel，所以每行结果与逐 token 解码逐位一致。
-// 状态快照：GDN state / conv 历史 / PLE 历史每行写一个槽；commit(a) 把槽 a 拷回当前状态。
+// T 行验证前向。GDN / PLE 状态沿行推进，QSA 按行限制池化块和 cell 的可见范围。
+// 行 r 写 (当前槽 + r + 1) % RECUR_SLOTS，commit(a) 切换到行 a 的槽。
 #include "decode.hpp"
 #include "gemv.hpp"
 #include "kernels.cuh"
@@ -15,9 +14,10 @@ float* vz(size_t n) { float* p; Q4D_CK(cudaMalloc(&p, n * 4)); Q4D_CK(cudaMemset
 int32_t* vzi(size_t n) { int32_t* p; Q4D_CK(cudaMalloc(&p, n * 4)); Q4D_CK(cudaMemset(p, 0, n * 4)); return p; }
 // 行距（float / int 个数）
 constexpr int SR = HC * N_EMBD, SP = HC * 512, SV = 512, SM = N_EMBD, SSS = (2 * N_LAYER + 1) * 32;
-constexpr int SQKVZ = GDN_QKV + GDN_INNER, SBA = 64, SC = GDN_QKV, SG = GDN_HV, SO = 4096, SQG = 2 * N_HEAD * HEAD_DIM;
+constexpr int SQKVZ = GDN_QKV + GDN_INNER, SBA = 2 * GDN_HV, SC = GDN_QKV, SG = GDN_HV, SO = GDN_INNER, SQG = 2 * N_HEAD * HEAD_DIM;
 constexpr int SK = 512, SKR = IDX_DIM, SQR = IDX_HEADS * IDX_DIM, SSC = IDX_MAX_POOLS, SY = N_EMBD, SRL = N_EXPERT;
-constexpr int SE = (TOPK + 1) * FF_EXP, SYE = (TOPK + 1) * N_EMBD, SCELL = IDX_TOPK + 8;
+constexpr int SE = (TOPK + 1) * FF_EXP, SYE = (TOPK + 1) * N_EMBD;
+static_assert(SO == N_HEAD * HEAD_DIM);
 constexpr int QM = N_EMBD / 32, QON = GDN_INNER / 32, QO = N_HEAD * HEAD_DIM / 32, QHE = (TOPK + 1) * FF_EXP / 32;
 }
 
@@ -31,7 +31,8 @@ void Decoder::alloc_verify() {
     v_ge_ = vz(V * SE); v_ue_ = vz(V * SE); v_he_ = vz(V * SE); v_ye_ = vz(V * SYE); v_shg_ = vz(V * 8);
     v_x0_ = vz(V * SM); v_pemb_ = vz(V * SM); v_pkey_ = vz(V * SR); v_pval_ = vz(V * SM);
     v_logits_ = vz((size_t) V * N_VOCAB); v_tv_ = vz(V * 256);
-    v_ids_ = vzi(V * 8); v_cells_ = vzi(V * SCELL); v_ncells_ = vzi(V * 8); v_ti_ = vzi(V * 256); v_tok_ = vzi(V * 8);
+    v_ids_ = vzi(V * 8); v_cells_ = vzi(V * IDX_CELL_STRIDE); v_ncells_ = vzi(V * IDX_COUNT_STRIDE);
+    v_ti_ = vzi(V * 256); v_tok_ = vzi(V * 8);
     Q4D_CK(cudaMalloc(&v_qmixed_, V * QM * sizeof(Q8_1Block))); Q4D_CK(cudaMalloc(&v_qon_, V * QON * sizeof(Q8_1Block)));
     Q4D_CK(cudaMalloc(&v_qo_, V * QO * sizeof(Q8_1Block))); Q4D_CK(cudaMalloc(&v_qhe_, V * QHE * sizeof(Q8_1Block)));
     d_vhrow_ = vz(V * SR);
@@ -42,10 +43,6 @@ void Decoder::alloc_verify() {
         u_ids_ = vzi(UMAX + 1); u_map_ = vzi(V * 8);
     }
     Q4D_CK(cudaMallocHost(&h_vx0_, V * SM * 4)); Q4D_CK(cudaMallocHost(&h_vpemb_, V * SM * 4)); Q4D_CK(cudaMallocHost(&h_vtok_, V * 4));
-    for (int il = 0; il < N_LAYER; ++il)
-        if (!is_qsa(il))
-            for (int r = 0; r < V; ++r) { S_slot_[il][r] = vz((size_t) GDN_HV * GDN_S * GDN_S); cs_slot_[il][r] = vz((size_t) GDN_QKV * 3); }
-    for (int r = 0; r < V; ++r) ple_slot_[r] = vz((size_t) HC * N_EMBD * 9);
 
     auto J2 = [](const WView& w, const float* x, const Q8_1Block* qx, float* y, size_t ys) {
         Gemv2Args g; g.a.w = w; g.a.x = x; g.a.y = y; g.qx = qx; g.y_stride = ys; return g;
@@ -96,6 +93,8 @@ void Decoder::hc_mix_v(const HcW& hw, bool head, int slot, int T) {
 
 void Decoder::verify_forward(int T) {
     auto SS = [&](int r, int slot) { return v_ss_ + r * SSS + slot * 32; };
+    const bool fused = gdn_fused_enabled();
+    const auto* current = recur_slot_dev();
     if (dev_mode_) {   // GPU 常驻循环：token 在设备上
         embed_iq4nl_rows(tok_embd_dev_, tok_row_bytes_, d_vtok_in_, T, N_EMBD, v_x0_, st_);
         ple_rows(ple_dev_, d_hist_, d_posn_, d_vtok_in_, T, v_pemb_, st_);
@@ -111,34 +110,28 @@ void Decoder::verify_forward(int T) {
                 GemvArgs a; a.w = L.ple_key; a.x = v_pemb_ + r * SM; a.y = v_pkey_ + r * SR; gemv(a, st_);
                 GemvArgs b; b.w = L.ple_value; b.x = v_pemb_ + r * SM; b.y = v_pval_ + r * SM; gemv(b, st_);
                 ple_apply(v_R_ + r * SR, v_pkey_ + r * SR, v_pval_ + r * SM, L.ple_norm_key, L.ple_norm_query, L.ple_norm_conv,
-                          L.ple_conv1d, r == 0 ? d_ple_hist_ : ple_slot_[r - 1], st_, SS(r, 2 * il), L.hc_attn.norm,
-                          v_xw_ + r * SR, ple_slot_[r]);
+                          L.ple_conv1d, d_ple_hist_, st_, SS(r, 2 * il), L.hc_attn.norm, v_xw_ + r * SR, current, r);
             }
         }
         hc_mix_v(L.hc_attn, false, 2 * il, T);
         gemv2_batch(bv_attn_[il].d, (int) bv_attn_[il].h.size(), bv_attn_[il].total, T, st_);
         if (!is_qsa(il)) {
-            for (int r = 0; r < T; ++r)
-                gdn_pre(v_qkvz_ + r * SQKVZ, r == 0 ? d_cs_[il] : cs_slot_[il][r - 1], L.ssm_conv1d, v_c_ + r * SC, v_ba_ + r * SBA,
-                        L.ssm_dt, L.ssm_a, v_beta_ + r * SG, v_g_ + r * SG, st_, cs_slot_[il][r]);
-            static_assert(VMAX <= 4, "GdnRows::So");
-            GdnRows gr; gr.n = T; gr.c = v_c_; gr.beta = v_beta_; gr.g = v_g_; gr.o = v_o_; gr.sc = SC; gr.sb = SG; gr.so = SO;
-            for (int r = 0; r < T; ++r) gr.So[r] = S_slot_[il][r];
-            gdn_recur_rows(d_S_[il], gr, st_);
-            gdn_out_norm(v_o_, v_qkvz_ + GDN_QKV, L.ssm_norm, v_on_, st_, v_qon_, T, SO, SQKVZ, QON);
-        }
-        for (int r = 0; r < T && is_qsa(il); ++r) {
-            {
-                idx_prep(v_kraw_ + r * SKR, v_qraw_ + r * SQR, L.idx_q_norm, L.idx_k_norm, d_posn_, idx_base_[il], n_base_,
-                         idx_tail_[il], v_qi_ + r * SQR, st_, r);
-                idx_score(v_qi_ + r * SQR, d_posn_, idx_base_[il], n_base_, idx_tail_[il], (n_base_ + max_tail_) / KPOOL,
-                          v_score_ + r * SSC, st_, r);
-                idx_select(v_score_ + r * SSC, d_posn_, v_cells_ + r * SCELL, v_ncells_ + r * 8, st_, r);
-                qsa_prep(v_qg_ + r * SQG, v_k_ + r * SK, v_vv_ + r * SK, L.q_norm, L.k_norm, d_posn_, v_qn_ + r * SO,
-                         v_agate_ + r * SO, tail_k_[il], tail_v_[il], st_, nullptr, r);
-                qsa_attn(v_qn_ + r * SO, kv_k_[il], kv_v_[il], n_base_, tail_k_[il], tail_v_[il], v_cells_ + r * SCELL,
-                         v_ncells_ + r * 8, v_agate_ + r * SO, v_o_ + r * SO, st_, nullptr, v_qo_ + r * QO);
+            if (fused) {
+                gdn_fused(d_S_[il], d_cs_[il], v_qkvz_, L.ssm_conv1d, v_ba_, L.ssm_dt, L.ssm_a, L.ssm_norm,
+                          nullptr, v_on_, v_qon_, current, T, st_);
+            } else {
+                gdn_pre_rows(v_qkvz_, d_cs_[il], L.ssm_conv1d, v_c_, v_ba_, L.ssm_dt, L.ssm_a,
+                             v_beta_, v_g_, current, T, st_);
+                gdn_recur_rows(d_S_[il], v_c_, v_beta_, v_g_, v_o_, current, T, st_);
+                gdn_out_norm(v_o_, v_qkvz_ + GDN_QKV, L.ssm_norm, v_on_, st_, v_qon_, T, SO, SQKVZ, QON);
             }
+        } else {
+            idx_prep(v_kraw_, v_qraw_, L.idx_q_norm, L.idx_k_norm, d_posn_, idx_base_[il], n_base_, idx_tail_[il], v_qi_, st_, T);
+            idx_score(v_qi_, d_posn_, idx_base_[il], n_base_, idx_tail_[il], (n_base_ + max_tail_) / KPOOL, v_score_, st_, T);
+            idx_select(v_score_, d_posn_, v_cells_, v_ncells_, st_, T);
+            qsa_prep(v_qg_, v_k_, v_vv_, L.q_norm, L.k_norm, d_posn_, v_qn_, v_agate_, tail_k_[il], tail_v_[il], st_, nullptr, T);
+            qsa_attn(v_qn_, kv_k_[il], kv_v_[il], n_base_, tail_k_[il], tail_v_[il], v_cells_, v_ncells_,
+                     v_agate_, v_o_, st_, nullptr, v_qo_, T);
         }
         gemv2(jv_out_[il], T, st_);
         HcRows rc; rc.n = T; rc.R = SR; rc.y = SY; rc.ye = SYE; rc.shg = 8; rc.v = SV; rc.ss = SSS; rc.xw = SR;
@@ -191,15 +184,11 @@ void Decoder::verify(const int32_t* tokens, int T, int32_t* out_tok) {
 
 void Decoder::commit(int a) {
     if (a < 0 || a >= vT_) { std::fprintf(stderr, "q4d: commit a=%d out of range (T=%d)\n", a, vT_); std::abort(); }
-    for (int il = 0; il < N_LAYER; ++il) {
-        if (is_qsa(il)) continue;
-        Q4D_CK(cudaMemcpyAsync(d_S_[il], S_slot_[il][a], (size_t) GDN_HV * GDN_S * GDN_S * 4, cudaMemcpyDeviceToDevice, st_));
-        Q4D_CK(cudaMemcpyAsync(d_cs_[il], cs_slot_[il][a], (size_t) GDN_QKV * 3 * 4, cudaMemcpyDeviceToDevice, st_));
-    }
-    Q4D_CK(cudaMemcpyAsync(d_ple_hist_, ple_slot_[a], (size_t) HC * N_EMBD * 9 * 4, cudaMemcpyDeviceToDevice, st_));
+    recur_slot_ = (recur_slot_ + a + 1) % RECUR_SLOTS;
+    vT_ = 0;
     for (int r = 0; r <= a; ++r) hist_.push_back(vtok_[r]);
     n_tail_ += a + 1;
-    const int32_t pn[2] = {n_base_ + n_tail_, n_tail_};
+    const int32_t pn[3] = {n_base_ + n_tail_, n_tail_, recur_slot_};
     Q4D_CK(cudaMemcpyAsync(d_posn_, pn, sizeof pn, cudaMemcpyHostToDevice, st_));
     Q4D_CK(cudaStreamSynchronize(st_));
 }
