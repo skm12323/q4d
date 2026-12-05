@@ -11,8 +11,15 @@ namespace q4d {
 
 // 与 gemv.cu 里的实现相同（那边在匿名命名空间，这里复制一份）
 namespace {
-constexpr int CW = 8;            // consumer warps
-constexpr int STAGES = 4;
+#ifndef Q4D_TMA_CW
+#define Q4D_TMA_CW 16
+#endif
+#ifndef Q4D_TMA_STAGES
+#define Q4D_TMA_STAGES 8
+#endif
+// 每 SM 一次 kernel 只分到 ~7 个 tile（~69 KB），要几乎全部一开始就在途：深流水 + 多 consumer warp
+constexpr int CW = Q4D_TMA_CW;   // consumer warps
+constexpr int STAGES = Q4D_TMA_STAGES;
 constexpr int TILE_MAX = 9216;   // 字节
 
 __host__ __device__ inline int wpr_of(WType type, int in) {
@@ -106,9 +113,8 @@ __global__ void __launch_bounds__(32 * (CW + 1)) k_gemv2_tma(const Gemv2Args* __
     extern __shared__ __align__(128) uint8_t smem[];
     uint64_t* full = (uint64_t*) smem;
     uint64_t* empty = full + STAGES;
-    float* red = (float*) (smem + 64);              // [T][CW]
-    uint8_t* ring = smem + 128 + 4 * 8 * CW;        // 128 + T(≤4... 8)*CW floats 上限 8*8*4=256B
-    ring = smem + 512;
+    float* red = (float*) (smem + 256);             // [T][CW]
+    uint8_t* ring = smem + 1024;                    // red 最多 4*32 floats；mbarrier 在前 2*STAGES*8 字节
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     if (threadIdx.x == 0) {
         for (int s = 0; s < STAGES; ++s) { mbar_init(&full[s], 1); mbar_init(&empty[s], CW); }
@@ -210,7 +216,7 @@ bool gemv2_tma_tiles(const std::vector<Gemv2Args>& jobs, std::vector<TmaTile>& t
     return true;
 }
 
-int gemv2_tma_smem() { return 512 + STAGES * TILE_MAX; }
+int gemv2_tma_smem() { return 1024 + STAGES * TILE_MAX; }
 
 void gemv2_tma_batch(const Gemv2Args* d_jobs, const TmaTile* d_tiles, int ntiles, int tokens, int grid, cudaStream_t st) {
     if (ntiles <= 0) return;
