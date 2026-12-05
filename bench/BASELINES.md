@@ -38,3 +38,13 @@
 3. **llama.cpp 的 MTP 收益小**：code +14%，prose 反而 −12%（深度 2 接受率约 0.39）。Strata 的 MTP 在 code 上 +37%、prose +13%。
 4. **当前要超越的参考**：Strata MTP 347 / 270（Q4_K_XL）。不投机的纯解码对标数字还需单独测（Strata 关闭投机）。
 5. Q4_K_XL 与 IQ3_XXS 在 Strata 上差距也小（253 vs 280 raw），同样主要受开销限制。
+
+
+## 2026-12-05 更新：Strata 最新主线 vs 本项目（同提示 code / prose / zh，256 token）
+| 配置 | code | prose | zh |
+|---|---|---|---|
+| Strata v0.2.28 `--spec 5 --spec-min-p 0.5 --pcie-frac 0` | 456.2 | 336.8 | 336.0 |
+| 同上 + 英文草稿词表 + HC_Q8 + SPEC_COST | 494.4 | 365.0 | 285.3 |
+| 本项目 GPU 循环 MTP d1 + sub96kz | 323.5 | 294.0 | 294.2 |
+| 本项目不投机 | ~245 | ~246 | ~247 |
+详见 `docs/research/FRAMEWORK-SPEEDS-2026-12-05.md` §5。

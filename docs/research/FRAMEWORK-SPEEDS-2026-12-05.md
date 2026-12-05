@@ -83,3 +83,22 @@ llama.cpp UD-Q6_K 200K 首 token 94 s、回复 68.9 tok/s（[kutaelee](https://g
 **要回答"性价比是否更高"需要两件事：**
 1. 同一口径测质量：同一段语料、同一参考（BF16，或 Q8_K_XL 作代理），分别算 NVFP4 pack 与 UD-Q4_K_XL 的 KLD / top-1 一致率 / 下游小基准；
 2. 引擎支持 NVFP4（E2M1 值 + 每 16 元素 FP8 尺度）：E2M1 的 8 个量级可以无损映射成小整数，沿用 int8 dp4a 路径即可，或用 Blackwell 原生 FP4 tensor core。
+
+## 5. 同口径实测：Strata 最新主线 vs 本项目（2026-12-05 晚，本项目服务器）
+
+条件：同一张 RTX 5090、同一 UD-Q4_K_XL、同三条提示（`bench/server_decode.py`：ISO-8601 代码、港口散文、中文江南），贪心、关思考、每条 256 token、5 次取中位数，每次都生成满 256 token。
+Strata 用 v0.2.28（f60fcb3）按主线新配方重做的 pack（trunk GGUF + `iq_pack.py --compat-bf16`），参数取自 #8058：`--spec 5 --spec-min-p 0.5 --pcie-frac 0 --kv fp16`。
+本项目：GPU 常驻循环、MTP 深度 1、96K 草稿词表（`q4d_spec`，全部 == 贪心）。
+
+| 引擎 | 代码 | 英文散文 | 中文 |
+|---|---|---|---|
+| **Strata 主线** | **456.2** | **336.8** | **336.0** |
+| Strata 主线 + 英文草稿词表 + `STRATA_HC_Q8=1 STRATA_SPEC_COST=1` | **494.4** | **365.0** | 285.3（英文词表伤中文） |
+| 本项目 GPU 循环 d1 | 323.5 | 294.0 | 294.2 |
+| 本项目 GPU 循环 d2 | 304.3 | 249.3 | 254.2 |
+| 本项目不投机 | ~245 | ~246 | ~247 |
+
+- Strata 领先：代码 +41%（+53% 用草稿词表），散文 / 中文 +14%。#8058 报的 441 / 500 与我们复测的 456 / 494（代码）一致。
+- 差距来源：Strata 能在深度 5 下按草稿概率截断，验证多行的边际成本低；我们 verify(T=2) 已 5.9 ms、T=3 7.9 ms（单步 4.2 ms），所以只有 d1 划算。
+- 注意：Strata 的 HC 权重被转成 BF16（`--compat-bf16`，0.65 GiB）——它默认按 BF16 读 HC，`STRATA_HC_Q8=1` 才走 Q8 kernel。
+- 结果文件：`bench/results/2026-12-05-strata-main-f60fcb3-UD-Q4_K_XL-{base,draftvocab}.json`。

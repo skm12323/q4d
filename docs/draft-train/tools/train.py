@@ -216,6 +216,42 @@ def seq_loss(m, b, sub_pos, sub_ids, dev, sel_w=1.0, sel_mode="inject"):
     return lsum, stats
 
 
+# ------------------------------------------------------------------ periodic dev eval (greedy walk, all anchors)
+@torch.no_grad()
+def walk_eval(m, data, dev, nmax=BLOCK - 1):
+    """chain-free acceptance: for every anchor with 7 full positions, leading matches of the selector walk with the
+    sequence; returns a1, E3, E4, E7 per language and overall (E_k = 1 + sum_{j<=k} P(acc>=j))."""
+    hist = {}
+    for si, it, md in data.seqs:
+        fs = data.sets[si]
+        lang = md.get("lang", "?")
+        n = it["n"]
+        toks = torch.tensor(it["toks"], device=dev)
+        feats = fs.feats(it, device=dev)
+        with torch.autocast(DEVT, dtype=torch.bfloat16):
+            kvs = m.ctx_kv(feats, torch.arange(n, device=dev))
+        A = torch.arange(it["np"] - 1, n - 1 - nmax, device=dev)
+        h_ = hist.setdefault(lang, np.zeros(nmax + 1))
+        for s in range(0, len(A), 256):
+            aa = A[s:s + 256]
+            with torch.autocast(DEVT, dtype=torch.bfloat16):
+                hf = block_forward_flat(m, kvs, toks, aa, n)
+                d = m.draft_greedy(hf, toks[aa], sub=True)
+            tgt = toks[aa[:, None] + torch.arange(1, nmax + 1, device=dev)[None]]
+            eq = (d == tgt).int().cumprod(1).sum(1)
+            h_ += np.bincount(eq.cpu().numpy(), minlength=nmax + 1)
+
+    def summ(h):
+        pk = [h[k:].sum() / max(h.sum(), 1) for k in range(1, nmax + 1)]
+        return {"a1": round(pk[0], 4), "E3": round(1 + sum(pk[:3]), 4), "E4": round(1 + sum(pk[:4]), 4), "E7": round(1 + sum(pk), 4)}
+    out = {k: summ(v) for k, v in hist.items()}
+    langs = [k for k in out if k in ("zh", "en")]
+    res = {"E3": round(float(np.mean([out[k]["E3"] for k in langs])) if langs else summ(sum(hist.values()))["E3"], 4),
+           "E4": round(float(np.mean([out[k]["E4"] for k in langs])) if langs else summ(sum(hist.values()))["E4"], 4)}
+    res["by_lang"] = out
+    return res
+
+
 # ------------------------------------------------------------------ checkpoint
 def save_ckpt(path, m, opt, state, train_names):
     t0 = now()
@@ -250,13 +286,18 @@ def main():
     ap.add_argument("--init", default=os.path.expanduser("~/models/draft/Qwen4-35B-A3B-Dflash2/model.safetensors"))
     ap.add_argument("--shared", default=os.path.expanduser("~/draft-train/shared"))
     ap.add_argument("--out", required=True)
-    ap.add_argument("--mode", choices=["proj", "joint"], default="joint")
+    ap.add_argument("--mode", choices=["proj", "joint", "all"], default="joint", help="all = joint + selector codebooks (395M)")
     ap.add_argument("--lr", type=float, default=1e-5)
     ap.add_argument("--epochs", type=int, default=2)
     ap.add_argument("--tok-per-update", type=int, default=16384)
     ap.add_argument("--seed", type=int, default=1234)
     ap.add_argument("--sel-w", type=float, default=1.0)
-    ap.add_argument("--sel-mode", choices=["inject", "mask"], default="inject")
+    ap.add_argument("--sel-mode", choices=["inject", "mask"], default="mask", help="P0 runs A-E used inject; P1 default mask")
+    ap.add_argument("--eval-feats", default="", help="dev feat dir for periodic walk-E eval (keep best.safetensors)")
+    ap.add_argument("--eval-every", type=int, default=100)
+    ap.add_argument("--eval-max-seqs", type=int, default=80)
+    ap.add_argument("--w-pos", default="1,1,1,0.5,0.5,0.5,0.5", help="CE weights of draft positions 1..7")
+    ap.add_argument("--mem-frac", type=float, default=0.6, help="cap of the CUDA caching allocator (fraction of the card)")
     ap.add_argument("--max-sec", type=float, default=1e9, help="lease budget incl. load/save; stop at an update boundary")
     ap.add_argument("--ckpt-every-sec", type=float, default=270)
     ap.add_argument("--stop-after-steps", type=int, default=-1, help="simulate an interruption after N updates (no final save)")
@@ -274,6 +315,10 @@ def main():
     global DEVT
     dev = a.device
     DEVT = "cuda" if dev.startswith("cuda") else "cpu"
+    global W_POS
+    W_POS = torch.tensor([float(x) for x in a.w_pos.split(",")])
+    if DEVT == "cuda" and a.mem_frac > 0:
+        torch.cuda.set_per_process_memory_fraction(a.mem_frac)
     torch.manual_seed(a.seed); random.seed(a.seed); np.random.seed(a.seed)
     sub_ids = torch.from_numpy(np.load(a.sub)).long()
     data = Data(a.feats.split(","), a.meta, sub_ids)
@@ -284,6 +329,8 @@ def main():
     m.load_hf(a.init)
     if a.mode == "proj":
         train_names = {"fc.weight", "hidden_norm"}
+    elif a.mode == "all":
+        train_names = {k for k, _ in m.named_parameters()}
     else:
         train_names = {k for k, _ in m.named_parameters() if k not in ("sel_pred", "sel_succ")}
     for k, p in m.named_parameters():
@@ -342,6 +389,25 @@ def main():
                           "n_train_params": n_train, "total_steps": total, "args": vars(a)}) + "\n"); log.flush()
     print(f"start step={state['step']}/{total} resumed={resumed} n_train={n_train/1e6:.1f}M load={t_load:.1f}s", flush=True)
 
+    evdata = Data([a.eval_feats], a.meta, sub_ids) if a.eval_feats else None
+    if evdata is not None:
+        sel = list(range(0, len(evdata.seqs), max(1, len(evdata.seqs) // a.eval_max_seqs)))[: a.eval_max_seqs]
+        evdata.seqs = [evdata.seqs[i] for i in sel]
+    t_eval_est = 0.0
+
+    def do_eval():
+        t0 = now()
+        m.eval()
+        r = walk_eval(m, evdata, dev)
+        m.train()
+        r["t_eval"] = round(now() - t0, 1)
+        return r
+
+    if evdata is not None and "best_E3" not in state:
+        r0 = do_eval(); t_eval_est = r0["t_eval"]
+        state["best_E3"], state["best_step"], state["E3_init"] = r0["E3"], 0, r0["E3"]
+        log.write(json.dumps({"event": "eval", "step": 0, **r0}) + "\n"); log.flush()
+        print(f"eval step=0 {r0}", flush=True)
     t_last_ck = now()
     step_times = []
     ck_time_est = 15.0
@@ -393,7 +459,16 @@ def main():
         done = state["step"] >= total
         el = now() - T_START
         est = max(step_times[-3:]) if step_times else 60
-        need_stop = el + est + ck_time_est + 20 > a.max_sec
+        if evdata is not None and (state["step"] % a.eval_every == 0 or done):
+            r = do_eval(); t_eval_est = max(t_eval_est, r["t_eval"])
+            better = r["E3"] > state["best_E3"]
+            if better:
+                state["best_E3"], state["best_step"] = r["E3"], state["step"]
+                export_weights(os.path.join(a.out, "best.safetensors"), m)
+            log.write(json.dumps({"event": "eval", "step": state["step"], "best": better, **r}) + "\n"); log.flush()
+            print(f"eval step={state['step']} {r} best={better}", flush=True)
+        el = now() - T_START
+        need_stop = el + est + ck_time_est + 20 + (t_eval_est if evdata is not None and (state["step"] + 1) % a.eval_every == 0 else 0) > a.max_sec
         if done or need_stop or (now() - t_last_ck) > a.ckpt_every_sec:
             ckt, cks = save_ckpt(ck, m, opt, state, train_names)
             ck_time_est = max(ck_time_est, ckt)
