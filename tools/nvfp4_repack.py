@@ -66,7 +66,11 @@ def main():
     out_path = os.path.join(a.out_dir, os.path.basename(a.base))
     w = GGUFWriter(out_path, arch, use_temp_file=True)   # 张量先落临时文件，不在内存里攒 ~18 GB
     is_exp = lambda n: (lambda p: len(p) == 4 and p[0] == "blk" and p[3] == "weight" and p[2] in ("ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"))(n.split("."))
-    n_new = sum(1 for t in r.tensors if is_exp(t.name))   # 每个专家张量多一个 .scale
+    # 只替换 RadixArk 里有 NVFP4 数据的层（blk.40 = MTP 层在 RadixArk 里是 BF16，原样保留）
+    has_nv = lambda n: f"model.language_model.layers.{int(n.split('.')[1])}.mlp.experts.0.gate_proj.weight_scale" in wmap
+    is_exp_raw = is_exp
+    is_exp = lambda n: is_exp_raw(n) and has_nv(n)
+    n_new = sum(1 for t in r.tensors if is_exp(t.name))   # 每个被替换的专家张量多一个 .scale
     # 元数据原样复制（跳过 writer 自己写的 GGUF.* 与 architecture）
     for f in r.fields.values():
         if f.name.startswith("GGUF.") or f.name == "general.architecture":
