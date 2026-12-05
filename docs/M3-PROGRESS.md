@@ -47,8 +47,19 @@ verify(T=2) 6.6 ms、T=3 7.9 ms，而 T=1 一步 4.7 ms —— verify 是瓶颈�
 （全词表中文的第一轮测量受干扰，偏低，重测 d1 为 214.2。）
 - 结论：草稿已不是主要开销（d2 每轮 0.6 ms vs verify 6.7–8 ms）。剩余草稿成本是层本身（~0.2 ms/步，kernel 延迟）与每步主机同步。
 
+## 专家 GEMV 提速（2026-12-05 晚，Claude + Codex 双实现，见 `docs/attempts/expert-gemv-comparison.md`）
+- 采用 Claude 版：专家 K-quant 每 warp 逐行循环 4 行 + `__launch_bounds__(256, 8)`；逐位不变。每层 gate_up+down 27.0 → 22.8 µs。
+- T=1 decode 213 → **226.6 tok/s**。投机（sub96kz，全部 SPEC == GREEDY）：
+
+| | d1 散文 | d1 代码 | d1 中文 | d2 散文 | d2 代码 | d2 中文 | d3 代码 |
+|---|---|---|---|---|---|---|---|
+| tok/s | 264.8 | **282.8** | 250.9 | 223.7 | 270.0 | 213.6 | 243.1 |
+| verify ms | 5.88 | 6.08 | 5.96 | 7.42 | 7.93 | 7.64 | 9.31 |
+
+- 现在 d1 在三类提示上都最好；d2/d3 只对代码划算（散文/中文接受率低）。
+
 ## 下一步（按收益排序）
-1. **专家 GEMV 效率**：gemv2 对 in=512 的 Q5_K down 与小 out 的专家 gu 每 warp 多行、提高在途字节；T=1 也会受益（down 15 µs → ~6 µs）。较难，按规则 Claude + Codex sol 双实现。
+1. ~~专家 GEMV 效率~~（部分完成：27→22.8 µs/层；离带宽上限仍有 ~2×，序言延迟是主因，可试持久化 kernel / PDL）。原计划：gemv2 对 in=512 的 Q5_K down 与小 out 的专家 gu 每 warp 多行、提高在途字节；T=1 也会受益（down 15 µs → ~6 µs）。较难，按规则 Claude + Codex sol 双实现。
 2. ~~MTP 提速~~（已完成：gemv2 + 96K 子词表头，0.55 → 0.30 ms/步）。余下：草稿 D 步在 GPU 上链式执行（需 GPU 端子词表嵌入），省每步主机同步。
 3. **去掉主机往返**：commit 改指针轮换、草稿/验证/接受全在 GPU 上（graph 条件节点或设备端循环），省 commit 0.4 ms 与每轮同步。
 4. gemv2 加 PDL + L2 预取（现为普通发射）。
