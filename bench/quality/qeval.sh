@@ -31,6 +31,8 @@ model_of() {
     q4kxl_nv) echo "$V/q4kxl_nv/$(basename "$UD1")";;
     basalt_rtn) echo "$V/basalt_rtn/basalt-00001-of-00003.gguf";;
     basalt_nv) echo "$V/basalt_nv/basalt-00001-of-00003.gguf";;
+    basalt_rtn) echo "$V/basalt_rtn/basalt-00001-of-00003.gguf";;
+    basalt_q4k) echo "$V/basalt_q4k/basalt-00001-of-00003.gguf";;
   esac
 }
 
@@ -62,6 +64,11 @@ print([f.parts[f.data[0]].tolist()[0] for f in r.fields.values() if f.name=='spl
     scope $PY $T/nvfp4_repack.py --base "$V/basalt_base/basalt-00001-of-00003.gguf" "$V/basalt_base/basalt-00002-of-00003.gguf"       --radix "$RX" --out-dir "$V/$vv" --check $extra
     ln -sf "$V/basalt_base/basalt-00003-of-00003.gguf" "$V/$vv/"
   done
+  # 5) basalt_q4k：与 basalt_base 相同，只是专家 Q4_K（无 imatrix）——与 NVFP4 同为 4.5 bit 的对照
+  if [ ! -f "$(model_of basalt_q4k)" ]; then
+    mkdir -p "$V/basalt_q4k"
+    scope $L/llama-quantize --keep-split       --tensor-type "ffn_gate_exps=q4_k" --tensor-type "ffn_up_exps=q4_k" --tensor-type "ffn_down_exps=q4_k"       --tensor-type "hc_=q8_0" --tensor-type "ffn_gate_inp=bf16" --tensor-type "ssm_beta_alpha=bf16"       --tensor-type "indexer=bf16" --tensor-type "per_layer_token_embd=iq4_nl"       --output-tensor-type q8_0 --token-embedding-type q8_0       "$BF1" "$V/basalt_q4k/basalt.gguf" Q6_K
+  fi
   ls -la "$V"/*/
 }
 
