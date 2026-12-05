@@ -68,6 +68,8 @@ def main():
     ap.add_argument("--rtn-from", nargs="+", default=None, help="BF16 GGUF 分片：从 BF16 专家直接做未校准 NVFP4（对照组）")
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--check", action="store_true", help="对每层第一个专家做反量化自检")
+    ap.add_argument("--allow-a4", action="store_true",
+                    help="允许 llama.cpp 对这些专家用 4-bit 激活（W4A4，其默认）；不加则写 prec_a4=false：只量化权重，激活保持高精度")
     a = ap.parse_args()
 
     wmap = json.load(open(os.path.join(a.radix, "model.safetensors.index.json")))["weight_map"]
@@ -119,6 +121,10 @@ def main():
             for tt in GGUFReader(pth).tensors:
                 if is_exp_raw(tt.name):
                     bf[tt.name] = tt
+    if not a.allow_a4:   # llama.cpp 默认对 NVFP4 权重走 W4A4（激活也量化到 4 bit）；评测权重质量时关掉
+        names = [t.name for t in r.tensors if is_exp(t.name)]
+        w.add_key_value("general.tensor_extra.name", names, gguf.GGUFValueType.ARRAY, sub_type=gguf.GGUFValueType.STRING)
+        w.add_key_value("general.tensor_extra.prec_a4", [False] * len(names), gguf.GGUFValueType.ARRAY, sub_type=gguf.GGUFValueType.BOOL)
     n_rep = 0
     for t in r.tensors:
         name = t.name
