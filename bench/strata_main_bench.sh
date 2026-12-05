@@ -37,13 +37,14 @@ run() {  # arm
   fi
   local cfg="$HOME/models/strata/$TAG-$arm.json"; mkcfg "$cfg" "$extra"
   flock "$HOME/gpu.lock" systemd-run --user --scope -q -p MemoryMax=56G bash -c "
-    cd '$TREE/terminal' && env $envs '$PY' -m serve.server --engine strata --config '$cfg' --port 18080 --no-api-key \
-        > '$HOME/logs/$TAG-$arm.log' 2>&1 &
+    cd '$TREE/terminal' && exec env $envs '$PY' -m serve.server --engine strata --config '$cfg' --port 18080 --no-api-key \
+        > '$HOME/logs/$TAG-$arm.log' 2>&1 &   # exec：\$! 就是服务进程
     pid=\$!
     for _ in \$(seq 240); do curl -sf localhost:18080/health 2>/dev/null | grep -q '\"ready\": *true\|\"status\": *\"ok\"' && break; sleep 2; done
     sleep 3
     '$PY' '$HERE/server_decode.py' --url http://127.0.0.1:18080 --runs 5 --n 256 --tag '$TAG-$arm'
     kill \$pid; wait \$pid 2>/dev/null; sleep 3
+    pkill -f '[S]trata-main/build-q4lite/strata' ; sleep 2   # 引擎子进程兜底
     nvidia-smi --query-compute-apps=pid --format=csv,noheader | grep -q . && echo 'WARN: GPU procs left'
   "
 }
