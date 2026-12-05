@@ -877,7 +877,7 @@ ExpertGemvPlan make_expert_gemv_plan(const Gemv2Args* jobs, int n_jobs) {
     }
     if (!p.routed) return {};
     if (p.down) {
-        p.fuse_swiglu = !std::getenv("Q4D_NO_FUSE");
+        p.fuse_swiglu = moe_fuse_enabled();
         for (int i = 0; i < n_jobs; ++i) if (!jobs[i].sg || !jobs[i].su) p.fuse_swiglu = false;
     }
     int device, sms;
@@ -892,8 +892,10 @@ ExpertGemvPlan make_expert_gemv_plan(const Gemv2Args* jobs, int n_jobs) {
     return p;
 }
 
+bool moe_fuse_enabled() { const char* e = std::getenv("Q4D_FUSE"); return e && e[0] == '1'; }
+
 void expert_plan_set_router(ExpertGemvPlan& p, const float* rl, int32_t* ids, float* rw) {
-    if (!p.stripes || p.down || std::getenv("Q4D_NO_FUSE")) return;
+    if (!p.stripes || p.down || !moe_fuse_enabled()) return;
     p.rl = rl; p.ids_out = ids; p.rw_out = rw;
 }
 

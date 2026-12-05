@@ -81,6 +81,8 @@ struct ExpertGemvPlan {
     const float* rl = nullptr; int32_t* ids_out = nullptr; float* rw_out = nullptr;
 };
 void expert_plan_set_router(ExpertGemvPlan& p, const float* rl, int32_t* ids, float* rw);
+// MoE 融合（路由进 gate/up、swiglu 进 down）。实测（Claude 与 Codex 两版）在 PDL 下无收益，默认关；Q4D_FUSE=1 打开
+bool moe_fuse_enabled();
 ExpertGemvPlan make_expert_gemv_plan(const Gemv2Args* jobs, int n_jobs);
 // 空 plan 或 T > 4 自动走 gemv2_batch；plan 必须与 d_jobs 对应。
 void gemv2_expert_batch(ExpertGemvPlan plan, const Gemv2Args* d_jobs, int n_jobs,

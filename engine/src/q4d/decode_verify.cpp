@@ -75,7 +75,7 @@ void Decoder::alloc_verify() {
                 } else {
                     d = J2(L.down_sh, nullptr, qh, v_ye_ + TOPK * N_EMBD, SYE);
                 }
-                d.sg = ge; d.su = ue;   // 融合 swiglu：down 直接从并集 gate/up 输出生成输入
+                if (moe_fuse_enabled()) { d.sg = ge; d.su = ue; }   // 融合 swiglu（默认关）
                 gu.push_back(g); gu.push_back(up); dn.push_back(d);
             }
             gu.push_back(J2(L.gate_inp_sh, v_mixed_, v_qmixed_, v_shg_, 8));

@@ -123,11 +123,13 @@ void Decoder::build_batches() {
         for (int k = 0; k < TOPK; ++k) {
             Gemv2Args a = J2(L.down_exps, d_he_ + k * FF_EXP, qx_he_ + k * (FF_EXP / 32), d_ye_ + k * N_EMBD);
             a.a.mat_ids = d_ids_; a.a.mat_slot = k; a.a.y_scale = d_rw_; a.a.y_scale_idx = k;
-            a.sg = d_ge_ + k * FF_EXP; a.su = d_ue_ + k * FF_EXP; dn.push_back(a);
+            if (moe_fuse_enabled()) { a.sg = d_ge_ + k * FF_EXP; a.su = d_ue_ + k * FF_EXP; }
+            dn.push_back(a);
         }
         {
             Gemv2Args sh = J2(L.down_sh, d_he_ + TOPK * FF_EXP, qx_he_ + TOPK * (FF_EXP / 32), d_ye_ + TOPK * N_EMBD);
-            sh.sg = d_ge_ + TOPK * FF_EXP; sh.su = d_ue_ + TOPK * FF_EXP; dn.push_back(sh);
+            if (moe_fuse_enabled()) { sh.sg = d_ge_ + TOPK * FF_EXP; sh.su = d_ue_ + TOPK * FF_EXP; }
+            dn.push_back(sh);
         }
         make_batch2(b2_down_[il], dn);
         j2_out_[il] = is_qsa(il) ? J2(L.attn_out, d_o_, qx_o_, d_y_) : J2(L.ssm_out, d_on_, qx_on_, d_y_);
