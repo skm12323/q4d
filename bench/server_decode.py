@@ -12,6 +12,7 @@ PROMPTS = {
             "Include docstring and handle invalid input with ValueError. Output only the code.",
     "prose": "Write a calm, descriptive paragraph about a harbour town at dusk: the light on the water, "
              "the boats coming in, and the sounds of the evening. About 250 words.",
+    "zh": "用三段话介绍一下江南水乡的春天。",
 }
 
 

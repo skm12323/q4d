@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Strata 最新主线单路基准，参数取自 Strata #8058（单张 5090 最佳配置）：--spec 5 --spec-min-p 0.5 --pcie-frac 0，
+# 另测 "draftvocab" 档：STRATA_HC_Q8=1 STRATA_SPEC_COST=1 --mtp-draft-vocab terminal/data/draft_vocab_en.bin。
+# 每档整段持 GPU 锁、放在 56G 内存上限 scope 里（与 P1 训练共用 GPU / 64G 内存上限）。
+# 用法: bench/strata_main_bench.sh [UD-Q4_K_XL] [~/src/Strata-main] [arms...]   arms 默认: base draftvocab
+set -uo pipefail
+Q="${1:-UD-Q4_K_XL}"; TREE="${2:-$HOME/src/Strata-main}"; shift 2 2>/dev/null || true
+ARMS=("${@:-base draftvocab}"); [ $# -eq 0 ] && ARMS=(base draftvocab)
+HERE="$(cd "$(dirname "$0")" && pwd)"
+q=$(echo "$Q" | tr 'A-Z' 'a-z' | tr -d '_-' | sed 's/^ud//')
+SHARD1=$(ls "$HOME/models/Qwen4-35B-A3B-GGUF/$Q/"*00001-of-00002.gguf)
+PACK="$HOME/models/strata/pack-$q"
+MTP="$HOME/models/strata/mtp-rt"
+PY="$HOME/venv/bin/python"
+TAG="strata-main-$(cd "$TREE" && git rev-parse --short HEAD)-$Q"
+mkdir -p "$HOME/logs" "$HERE/results"
+mkcfg() {  # out, extra-args-json
+  cat > "$1" <<EOF
+{"exe": "$TREE/build-q4lite/strata",
+ "args": ["--pack", "$PACK", "--native", "$SHARD1", "--expert-profile", "$PACK/expert-profile.bin",
+          "--expert-cache", "auto", "--prefill", "auto", "--spec", "5", "--spec-min-p", "0.5",
+          "--mtp", "$MTP", "--max-context", "131072", "--kv", "fp16", "--ple-io", "ram", "--pcie-frac", "0",
+          "--conversation-cache-mib", "8192" $2],
+ "cwd": "$TREE/terminal", "tokenizer": "$PACK/tokenizer", "model_name": "qwen4-35b-a3b"}
+EOF
+}
+run() {  # arm
+  local arm=$1 extra="" envs=""
+  if [ "$arm" = draftvocab ]; then
+    extra=", \"--mtp-draft-vocab\", \"$TREE/terminal/data/draft_vocab_en.bin\""
+    envs="STRATA_HC_Q8=1 STRATA_SPEC_COST=1"
+  fi
+  local cfg="$HOME/models/strata/$TAG-$arm.json"; mkcfg "$cfg" "$extra"
+  flock "$HOME/gpu.lock" systemd-run --user --scope -q -p MemoryMax=56G bash -c "
+    cd '$TREE/terminal' && env $envs '$PY' -m serve.server --engine strata --config '$cfg' --port 18080 --no-api-key \
+        > '$HOME/logs/$TAG-$arm.log' 2>&1 &
+    pid=\$!
+    for _ in \$(seq 240); do curl -sf localhost:18080/health 2>/dev/null | grep -q '\"ready\": *true\|\"status\": *\"ok\"' && break; sleep 2; done
+    sleep 3
+    '$PY' '$HERE/server_decode.py' --url http://127.0.0.1:18080 --runs 5 --n 256 --tag '$TAG-$arm'
+    kill \$pid; wait \$pid 2>/dev/null; sleep 3
+    nvidia-smi --query-compute-apps=pid --format=csv,noheader | grep -q . && echo 'WARN: GPU procs left'
+  "
+}
+for a in "${ARMS[@]}"; do run "$a"; done
