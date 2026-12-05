@@ -394,6 +394,10 @@ __device__ __forceinline__ void kq_bouter(const Gemv2Args& j, int rbase, int nr,
                 w0 |= hi & HI1;
                 w1 |= (hi >> 1) & HI1;
             }
+#ifdef Q4D_KQ_LOADONLY   // 上界实验：只读不算
+            sum[rr][0] += __int_as_float((int) (q ^ hq ^ hdr.x ^ hdr.y)) * 1e-30f;
+            (void) w0; (void) w1; (void) s0; (void) s1; (void) m0; (void) m1; (void) d; (void) dm;
+#else
 #pragma unroll
             for (int t = 0; t < T; ++t) {
                 const int i0 = s0 * __dp4a((int) w0, xq0[t], 0);
@@ -402,6 +406,7 @@ __device__ __forceinline__ void kq_bouter(const Gemv2Args& j, int rbase, int nr,
                 const float mins = __fmaf_rn(xs1[t], (float) m1, xs0[t] * m0);
                 sum[rr][t] += __fmaf_rn(-dm, mins, d * dot);
             }
+#endif
         }
     }
     const size_t stride = j.y_stride ? j.y_stride : nr;
