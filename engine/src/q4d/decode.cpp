@@ -88,11 +88,11 @@ void Decoder::run(const Batch& b) {
     gemv_batch(b.d, (int) b.h.size(), b.max_rows, st_, b.smem);
 }
 
-void Decoder::make_batch2(Batch2& b, std::vector<Gemv2Args> jobs) {
+void Decoder::make_batch2(Batch2& b, std::vector<Gemv2Args> jobs, ExpertRouter router) {
     int acc = 0;
     for (auto& j : jobs) { j.block0 = acc; acc += gemv2_blocks(j); }
     b.total = acc; b.h = std::move(jobs);
-    b.plan = make_expert_gemv_plan(b.h.data(), (int) b.h.size());
+    b.plan = make_expert_gemv_plan(b.h.data(), (int) b.h.size(), router);
     Q4D_CK(cudaMalloc(&b.d, b.h.size() * sizeof(Gemv2Args)));
     Q4D_CK(cudaMemcpy(b.d, b.h.data(), b.h.size() * sizeof(Gemv2Args), cudaMemcpyHostToDevice));
 }
@@ -117,13 +117,16 @@ void Decoder::build_batches() {
         gu.push_back(J2(L.gate_sh, d_mixed_, qx_mixed_, d_ge_ + TOPK * FF_EXP));
         gu.push_back(J2(L.up_sh, d_mixed_, qx_mixed_, d_ue_ + TOPK * FF_EXP));
         gu.push_back(J2(L.gate_inp_sh, d_mixed_, qx_mixed_, d_shg_));
-        make_batch2(b2_gu_[il], gu);
+        make_batch2(b2_gu_[il], gu, {d_rl_, d_ids_, d_rw_});
         std::vector<Gemv2Args> dn;
         for (int k = 0; k < TOPK; ++k) {
             Gemv2Args a = J2(L.down_exps, d_he_ + k * FF_EXP, qx_he_ + k * (FF_EXP / 32), d_ye_ + k * N_EMBD);
             a.a.mat_ids = d_ids_; a.a.mat_slot = k; a.a.y_scale = d_rw_; a.a.y_scale_idx = k; dn.push_back(a);
         }
         dn.push_back(J2(L.down_sh, d_he_ + TOPK * FF_EXP, qx_he_ + TOPK * (FF_EXP / 32), d_ye_ + TOPK * N_EMBD));
+        for (int k = 0; k <= TOPK; ++k) {
+            dn[k].swiglu_g = d_ge_ + k * FF_EXP; dn[k].swiglu_u = d_ue_ + k * FF_EXP;
+        }
         make_batch2(b2_down_[il], dn);
         j2_out_[il] = is_qsa(il) ? J2(L.attn_out, d_o_, qx_o_, d_y_) : J2(L.ssm_out, d_on_, qx_on_, d_y_);
     }
@@ -287,7 +290,10 @@ void Decoder::layer(int il) {
     hc_mix(L.hc_ffn, false, 2 * il + 1, il);
     // MoE
     { GemvArgs a; a.w = L.gate_inp; a.x = d_mixed_; a.y = d_rl_; gemv(a, st_); }
-    router_top8(d_rl_, d_ids_, d_rw_, st_);
+    const bool emulate = gemv_emulate_q8();
+    const bool fused_router = !emulate && b2_gu_[il].plan.fuses_router(1);
+    if (fused_router) run2(b2_gu_[il]);
+    else router_top8(d_rl_, d_ids_, d_rw_, st_);
     if (on_tensor) {
         Q4D_CK(cudaStreamSynchronize(st_));
         int32_t ids[TOPK]; Q4D_CK(cudaMemcpy(ids, d_ids_, sizeof ids, cudaMemcpyDeviceToHost));
@@ -296,13 +302,13 @@ void Decoder::layer(int il) {
         emit("ffn_moe_topk" + sfx, tmp, TOPK); cudaFree(tmp);
         emit("ffn_moe_logits" + sfx, d_rl_, N_EXPERT);
     }
-    if (gemv_emulate_q8()) {
+    if (emulate) {
         run(b_ffn_gu_[il]);
         swiglu(d_ge_, d_ue_, d_he_, (TOPK + 1) * FF_EXP, st_);
         run(b_ffn_down_[il]);
     } else {
-        run2(b2_gu_[il]);
-        swiglu(d_ge_, d_ue_, d_he_, (TOPK + 1) * FF_EXP, st_, qx_he_);
+        if (!fused_router) run2(b2_gu_[il]);
+        if (!b2_down_[il].plan.fuses_swiglu(1)) swiglu(d_ge_, d_ue_, d_he_, (TOPK + 1) * FF_EXP, st_, qx_he_);
         run2(b2_down_[il]);
     }
     if (on_tensor) moe_combine(d_ye_, d_ye_ + TOPK * N_EMBD, d_shg_, d_y_, st_);   // 仅调试时物化 ffn_out

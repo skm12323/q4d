@@ -1,5 +1,6 @@
 #include "launch.cuh"
 #include "kernels.cuh"
+#include "kernel_ops.cuh"
 #include <cuda_fp16.h>
 #include <cmath>
 
@@ -8,49 +9,6 @@ namespace q4d {
 namespace {
 
 __device__ __forceinline__ float sigm(float x) { return 1.f / (1.f + expf(-x)); }
-__device__ __forceinline__ float silu(float x) { return x / (1.f + expf(-x)); }
-
-// 整块求和（blockDim 为 32 的倍数，≤ 1024）；结果广播给所有线程
-__device__ float block_sum(float v) {
-    __shared__ float sh[32];
-    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, nw = (blockDim.x + 31) >> 5;
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
-    __syncthreads();
-    if (lane == 0) sh[w] = v;
-    __syncthreads();
-    float t = 0.f;
-    for (int i = 0; i < nw; ++i) t += sh[i];
-    return t;
-}
-__device__ float block_max(float v) {
-    __shared__ float sh[32];
-    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, nw = (blockDim.x + 31) >> 5;
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
-    __syncthreads();
-    if (lane == 0) sh[w] = v;
-    __syncthreads();
-    float t = -INFINITY;
-    for (int i = 0; i < nw; ++i) t = fmaxf(t, sh[i]);
-    return t;
-}
-
-
-// 与 gemv2 的 k_quantize_q8_1 逐位一致的 warp 级量化（32 个连续元素 -> 一个 Q8_1Block）
-__device__ __forceinline__ void quant_warp_q8_1(float v, Q8_1Block* out) {
-    const int lane = threadIdx.x & 31;
-    float amax = fabsf(v);
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-    const float d = __fdiv_rn(amax, 127.f);
-    const int q = d == 0.f ? 0 : (int) roundf(__fdiv_rn(v, d));
-    reinterpret_cast<unsigned char*>(out->qs)[lane] = (unsigned char) q;
-    int sum = q;
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
-    if (lane == 0) { out->d = d; out->s = d * sum; }
-}
 
 // ---------------------------------------------------------------- HC
 __global__ void k_hc_norm(const float* R, const float* w, float* xn) {
@@ -463,36 +421,7 @@ __global__ void __launch_bounds__(256) k_qsa_attn(const float* qn, const uint16_
 __global__ void k_router(const float* l, int32_t* ids, float* wout) {
     l += (size_t) blockIdx.x * N_EXPERT; ids += blockIdx.x * 8; wout += blockIdx.x * 8;   // 多行：块 = 行
     pdl_sync();
-    __shared__ float p[N_EXPERT];
-    __shared__ int taken[N_EXPERT];
-    __shared__ float bv[8]; __shared__ int bi[8];
-    const int e = threadIdx.x;   // blockDim = 256
-    const float mx = block_max(l[e]);
-    const float ex = expf(l[e] - mx);
-    const float sum = block_sum(ex);
-    p[e] = ex / sum; taken[e] = 0;
-    __syncthreads();
-    float ws = 0.f;
-    for (int k = 0; k < TOPK; ++k) {
-        float v = taken[e] ? -INFINITY : p[e]; int id = e;
-#pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            const float ov = __shfl_xor_sync(0xffffffffu, v, off); const int oi = __shfl_xor_sync(0xffffffffu, id, off);
-            if (ov > v || (ov == v && oi < id)) { v = ov; id = oi; }
-        }
-        if ((e & 31) == 0) { bv[e >> 5] = v; bi[e >> 5] = id; }
-        __syncthreads();
-        if (e == 0) {
-            float b = bv[0]; int ib = bi[0];
-            for (int i = 1; i < 8; ++i) if (bv[i] > b || (bv[i] == b && bi[i] < ib)) { b = bv[i]; ib = bi[i]; }
-            ids[k] = ib; wout[k] = b; taken[ib] = 1; ws += b;
-        }
-        __syncthreads();
-    }
-    if (e == 0) {
-        const float s = fmaxf(ws, 6.103515625e-05f);
-        for (int k = 0; k < TOPK; ++k) wout[k] /= s;
-    }
+    router_top8_block(l, -1, ids, wout);
 }
 // M3 MoE 并集：T 行各 8 个专家 -> 去重的并集槽（首次出现顺序）。uids[u] = 专家号（未用 -1），
 // umap[r*8+k] = 槽号，uw[u*VMAX + r] = 行 r 对该专家的路由权重（没选为 0）。1 个线程串行即可（≤ 32 项）。
@@ -531,7 +460,7 @@ __global__ void k_swiglu(const float* g, const float* u, float* h, int n, Q8_1Bl
     pdl_sync();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;   // n 为 32 的倍数
     if (i >= n) return;
-    const float v = silu(g[i]) * u[i];
+    const float v = swiglu_value(g[i], u[i]);
     h[i] = v;
     if (q) quant_warp_q8_1(v, q + i / 32);
 }

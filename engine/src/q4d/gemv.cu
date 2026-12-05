@@ -1,6 +1,7 @@
 #include "launch.cuh"
 #include "gemv.cuh"
 #include "kernels.cuh"
+#include "kernel_ops.cuh"
 
 namespace q4d {
 
@@ -622,9 +623,9 @@ __device__ __forceinline__ void expert_copy(void* dst, const void* src, int byte
                  :: "r"(sm_addr(dst)), "l"(src), "r"(bytes), "r"(sm_addr(bar)) : "memory");
 }
 
-template <int T, bool DOWN, bool SHARED>
+template <int T, bool DOWN, bool SHARED, bool FUSE_DOWN>
 __device__ __forceinline__ void expert_stripe(const Gemv2Args& j, int stripe, int stripes,
-                                            uint8_t* buf, uint64_t* bar, float red[][8]) {
+                                            int mat, uint8_t* buf, uint64_t* bar, float red[][8]) {
     constexpr int NX = DOWN ? 16 : 64;
     constexpr int ROWS = DOWN ? 2048 : 512;
     constexpr int WPR = SHARED && !DOWN ? 2 : 1;
@@ -632,18 +633,17 @@ __device__ __forceinline__ void expert_stripe(const Gemv2Args& j, int stripe, in
     constexpr int TILE = SHARED ? 8 / WPR : (DOWN ? 16 : 8);
     constexpr int BYTES = TILE * RB;
     const GemvArgs& a = j.a;
-    const int mat = a.mat_ids ? a.mat_ids[a.mat_slot] : a.mat;
     if (j.skip_neg && mat < 0) return;
     const int first = stripe * (ROWS / TILE) / stripes;
     const int count = (stripe + 1) * (ROWS / TILE) / stripes - first;
     const uint8_t* src = a.w.p + (size_t) mat * a.w.mat_bytes + first * BYTES;
     auto* x = reinterpret_cast<Q8_1Block*>(buf + 2 * BYTES);
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
-    // 先投两笔权重搬运；第一阶段同时等 qx。后续复用同一槽前所有读者都已离开。
+    // 先投两笔权重搬运；首轮同时准备 qx。后续复用同一槽前所有读者都已离开。
     for (int i = 0; i <= count; ++i) {
         const int s = i & 1;
         if (i < count && threadIdx.x == 0) {
-            const int xb = i == 0 ? T * NX * sizeof(Q8_1Block) : 0;
+            const int xb = !FUSE_DOWN && i == 0 ? T * NX * sizeof(Q8_1Block) : 0;
             asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
                          :: "r"(sm_addr(bar + s)), "r"(BYTES + xb) : "memory");
             expert_copy(buf + s * BYTES, src + i * BYTES, BYTES, bar + s);
@@ -652,6 +652,17 @@ __device__ __forceinline__ void expert_stripe(const Gemv2Args& j, int stripe, in
         // i=1 时开始消费 tile 0，使下一笔搬运和当前计算重叠。
         const int tile = i - 1;
         if (tile < 0) continue;
+        if constexpr (FUSE_DOWN) {
+            if (tile == 0) {
+                const size_t stride = j.swiglu_stride ? j.swiglu_stride : NX * 32;
+                for (int b = warp; b < T * NX; b += 8) {
+                    const size_t d = (b / NX) * stride + (b % NX) * 32 + lane;
+                    const float v = swiglu_value(j.swiglu_g[d], j.swiglu_u[d]);
+                    quant_warp_q8_1(v, x + b);
+                }
+                __syncthreads();   // qx 由各 warp 分块写入，所有 warp 都要读。
+            }
+        }
         const int slot = tile & 1;
         asm volatile("{ .reg .pred p; Lwait: mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1;"
                      " @!p bra Lwait; }" :: "r"(sm_addr(bar + slot)), "r"((tile / 2) & 1) : "memory");
@@ -687,7 +698,7 @@ __device__ __forceinline__ void expert_stripe(const Gemv2Args& j, int stripe, in
     }
 }
 
-template <int T, bool DOWN>
+template <int T, bool DOWN, bool FUSED>
 __global__ void __launch_bounds__(256, 4) k_expert_gemv(ExpertGemvPlan p, const Gemv2Args* jobs) {
     extern __shared__ __align__(128) uint8_t buf[];
     __shared__ uint64_t bar[2];
@@ -704,9 +715,18 @@ __global__ void __launch_bounds__(256, 4) k_expert_gemv(ExpertGemvPlan p, const 
     __syncthreads();
     pdl_sync();
     if (routed) {
-        expert_stripe<T, DOWN, false>(j, block % p.stripes, p.stripes, buf, bar, red);
+        int mat;
+        if constexpr (FUSED && !DOWN) {
+            // wait 后读 logits；本 CTA 用 smem 的专家号，CTA 0 的全局写入由下游 wait 保证可见。
+            mat = router_top8_block(p.router.logits, j.a.mat_slot, block == 0 ? p.router.ids : nullptr,
+                                    block == 0 ? p.router.weights : nullptr);
+        } else {
+            mat = j.a.mat_ids[j.a.mat_slot];
+        }
+        expert_stripe<T, DOWN, false, FUSED && DOWN>(j, block % p.stripes, p.stripes, mat, buf, bar, red);
     } else if (job < p.routed + p.shared) {
-        expert_stripe<T, DOWN, true>(j, (block - kblocks) % dense_stripes, dense_stripes, buf, bar, red);
+        expert_stripe<T, DOWN, true, FUSED && DOWN>(j, (block - kblocks) % dense_stripes, dense_stripes,
+                                                  j.a.mat, buf, bar, red);
     } else {
         // gate_inp_sh：沿用两个 warp 的 FP32 点积和归约。
         const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
@@ -744,12 +764,14 @@ void launch_gemv2(const Gemv2Args& single, const Gemv2Args* jobs, int n_jobs, in
 
 }  // namespace
 
-ExpertGemvPlan make_expert_gemv_plan(const Gemv2Args* jobs, int n_jobs) {
+ExpertGemvPlan make_expert_gemv_plan(const Gemv2Args* jobs, int n_jobs, ExpertRouter router) {
     // 默认开启（2026-12-05 实测逐位相同且更快）；Q4D_EXPERT_GEMV=0 退回旧 gemv2_batch
     const char* enabled = std::getenv("Q4D_EXPERT_GEMV");
     if ((enabled && enabled[0] == '0') || n_jobs <= 0 || n_jobs > 67) return {};
     ExpertGemvPlan p;
     p.down = jobs[0].a.w.type == WType::Q5_K;
+    p.swiglu = p.down;
+    if (!p.down && router.logits && router.ids && router.weights) p.router = router;
     const int in = p.down ? 512 : 2048, out = p.down ? 2048 : 512;
     for (int i = 0; i < n_jobs; ++i) {
         const auto& j = jobs[i];
@@ -763,12 +785,15 @@ ExpertGemvPlan make_expert_gemv_plan(const Gemv2Args* jobs, int n_jobs) {
             p.scalar = 1;
         } else {
             if (w.out != out || !j.qx || (uintptr_t(j.qx) & 15)) return {};
+            p.swiglu &= j.swiglu_g && j.swiglu_u && (!j.swiglu_stride || j.swiglu_stride >= size_t(in));
             if (w.type == WType::Q8_0) {
                 if (a.mat_ids || j.skip_neg || w.row_bytes != size_t(in / 32 * 34)) return {};
                 ++p.shared;
             } else {
                 if (p.shared || !a.mat_ids || w.type != (p.down ? WType::Q5_K : WType::Q4_K) ||
                     w.row_bytes != size_t(p.down ? 352 : 1152)) return {};
+                if (p.router.logits && (a.mat_ids != router.ids || unsigned(a.mat_slot) >= TOPK ||
+                                        w.n_mat < N_EXPERT || j.skip_neg)) p.router = {};
                 ++p.routed;
             }
         }
@@ -790,12 +815,17 @@ template <int T>
 static void launch_expert(ExpertGemvPlan p, const Gemv2Args* jobs, cudaStream_t st) {
     const int blocks = p.stripes * (p.routed + 2 * p.shared) + p.scalar;
     const int bytes = 2 * (p.down ? 16 * 352 : 8 * 1152) + T * (p.down ? 16 : 64) * sizeof(Q8_1Block);
-    q4d_launch(p.down ? k_expert_gemv<T, true> : k_expert_gemv<T, false>, blocks, 256, bytes, st, p, jobs);
+    auto kernel = p.down ? (p.swiglu ? k_expert_gemv<T, true, true> : k_expert_gemv<T, true, false>)
+                         : k_expert_gemv<T, false, false>;
+    if constexpr (T == 1) {
+        if (p.fuses_router(T)) kernel = k_expert_gemv<T, false, true>;
+    }
+    q4d_launch(kernel, blocks, 256, bytes, st, p, jobs);
 }
 
 void gemv2_expert_batch(ExpertGemvPlan plan, const Gemv2Args* jobs, int n_jobs, int blocks,
                         int tokens, cudaStream_t st) {
-    if (plan.stripes && tokens >= 1 && tokens <= 4) {
+    if (plan.supports(tokens)) {
         switch (tokens) {
         case 1: return launch_expert<1>(plan, jobs, st);
         case 2: return launch_expert<2>(plan, jobs, st);

@@ -1,6 +1,7 @@
 #include <cstdlib>
 // 用法：gemv2_bench shard1.gguf [passes=20] [case]
 #include "q4d/gemv.hpp"
+#include "q4d/kernels.cuh"
 #include "ggml.h"
 #include "gguf.h"
 
@@ -352,6 +353,89 @@ bool run_case(const Workload& c, int passes, uint4* cold, size_t ncold, int sms,
         }
         std::printf("  scaled accumulate / row slice %s\n", accum ? "OK" : "FAIL");
         ok &= accum;
+    }
+
+    if (plan.stripes && !plan.down && !c.union_slots) {
+        // 两组跨 warp 的并列分数，覆盖组内排序与 top-8 截断。
+        std::vector<float> logits(N_EXPERT, -12.f), rw(TOPK), fused_rw(TOPK);
+        std::vector<int32_t> expected_ids(TOPK), fused_ids(TOPK);
+        for (int k = 0; k <= TOPK; ++k) {
+            const int id = 3 + 29 * k;
+            logits[id] = k < 4 ? 1.75f : 1.f;
+            if (k < TOPK) expected_ids[k] = id;
+        }
+        DeviceBuffer<float> d_logits(N_EXPERT), d_rw(TOPK);
+        upload(d_logits.p, logits);
+        const auto fused = make_expert_gemv_plan(jobs.data(), njobs, {d_logits.p, d_ids.p, d_rw.p});
+        Q4D_CK(cudaMemsetAsync(dy.p, 0x3f, ny * sizeof(float), st));
+        router_top8(d_logits.p, d_ids.p, d_rw.p, st);
+        gemv2_expert_batch(plan, d_jobs.p, njobs, blocks, 1, st);
+        Q4D_CK(cudaStreamSynchronize(st));
+        download(ref, dy.p);
+        download(rw, d_rw.p);
+        Q4D_CK(cudaMemsetAsync(dy.p, 0x3f, ny * sizeof(float), st));
+        Q4D_CK(cudaMemsetAsync(d_ids.p, 0, TOPK * sizeof(int32_t), st));
+        Q4D_CK(cudaMemsetAsync(d_rw.p, 0, TOPK * sizeof(float), st));
+        gemv2_expert_batch(fused, d_jobs.p, njobs, blocks, 1, st);
+        Q4D_CK(cudaStreamSynchronize(st));
+        download(out, dy.p);
+        download(fused_ids, d_ids.p);
+        download(fused_rw, d_rw.p);
+        const bool bits = fused.fuses_router(1) && fused_ids == expected_ids &&
+                          std::memcmp(rw.data(), fused_rw.data(), TOPK * sizeof(float)) == 0 &&
+                          std::memcmp(out.data(), ref.data(), ny * sizeof(float)) == 0;
+        std::printf("  fused router T=1 bits %s\n", bits ? "OK" : "FAIL");
+        ok &= bits;
+    }
+
+    if (plan.stripes && plan.down) {
+        // 列间留空，检查融合 down 的 FP32 列距和每个并集槽的输出。
+        constexpr int stride = FF_EXP + 32;
+        std::vector<float> gates(dims.size() * MAX_T * stride), ups(gates.size());
+        DeviceBuffer<float> d_g(gates.size()), d_u(ups.size());
+        DeviceBuffer<Q8_1Block> zero_qx(nx / 32);
+        DeviceBuffer<Gemv2Args> d_fused(njobs);
+        std::vector<Gemv2Args> fused_jobs = jobs;
+        for (size_t i = 0; i < dims.size(); ++i) {
+            for (int t = 0; t < MAX_T; ++t) {
+                const float* src = x.data() + x_offset[i] + t * FF_EXP;
+                const size_t dst = (i * MAX_T + t) * stride;
+                std::copy_n(src, FF_EXP, gates.data() + dst);
+                std::rotate_copy(src, src + 32, src + FF_EXP, ups.data() + dst);
+            }
+        }
+        upload(d_g.p, gates);
+        upload(d_u.p, ups);
+        Q4D_CK(cudaMemset(zero_qx.p, 0, nx / 32 * sizeof(Q8_1Block)));
+        for (int i = 0; i < njobs; ++i) {
+            const int input = c.jobs[i].input;
+            auto& j = fused_jobs[i];
+            j.swiglu_g = d_g.p + input * MAX_T * stride;
+            j.swiglu_u = d_u.p + input * MAX_T * stride;
+            j.swiglu_stride = stride;
+            j.qx = zero_qx.p;   // 融合路径只读 gate/up。
+        }
+        upload(d_fused.p, fused_jobs);
+        const auto fused = make_expert_gemv_plan(fused_jobs.data(), njobs);
+        for (size_t i = 0; i < dims.size(); ++i) {
+            for (int t = 0; t < 4; ++t) {
+                const size_t src = (i * MAX_T + t) * stride, dst = x_offset[i] + t * FF_EXP;
+                swiglu(d_g.p + src, d_u.p + src, dq.p + dst, FF_EXP, st, d_qx.p + dst / 32);
+            }
+        }
+        for (int t = 1; t <= 4; ++t) {
+            Q4D_CK(cudaMemsetAsync(dy.p, 0x3f, ny * sizeof(float), st));
+            gemv2_expert_batch(plan, d_jobs.p, njobs, blocks, t, st);
+            Q4D_CK(cudaStreamSynchronize(st));
+            download(ref, dy.p);
+            Q4D_CK(cudaMemsetAsync(dy.p, 0x3f, ny * sizeof(float), st));
+            gemv2_expert_batch(fused, d_fused.p, njobs, blocks, t, st);
+            Q4D_CK(cudaStreamSynchronize(st));
+            download(out, dy.p);
+            const bool bits = fused.fuses_swiglu(t) && std::memcmp(out.data(), ref.data(), ny * sizeof(float)) == 0;
+            std::printf("  fused swiglu T=%d bits %s\n", t, bits ? "OK" : "FAIL");
+            ok &= bits;
+        }
     }
     return ok;
 }

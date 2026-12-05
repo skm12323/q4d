@@ -48,7 +48,7 @@ private:
     int32_t *d_ids_, *d_cells_, *d_ncells_, *d_ti_, *d_tok_;
     // gemv2
     struct B2 { Gemv2Args* d = nullptr; int n = 0; int total = 0; ExpertGemvPlan plan; };
-    B2 make_b2(std::vector<Gemv2Args> jobs);
+    B2 make_b2(std::vector<Gemv2Args> jobs, ExpertRouter router = {});
     void run_b2(const B2& b, int tokens);
     void build_batches();
     B2 b_eh_, b_attn_, b_out_, b_gu_, b_down_, b_head_;

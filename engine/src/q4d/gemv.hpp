@@ -60,6 +60,10 @@ struct Gemv2Args {
     size_t x3_stride = 0, y_scale_stride = 0;
     int block0 = 0;  // 批量时，本 job 前所有 job 的 gemv2_blocks 之和
     int skip_neg = 0;  // 1: mat_ids[mat_slot] < 0 时整个 job 跳过（M3 MoE 并集表）
+    // 融合 down 的 FP32 输入；列距以 float 为单位，0 默认紧排 w.in。
+    const float* swiglu_g = nullptr;
+    const float* swiglu_u = nullptr;
+    size_t swiglu_stride = 0;
 };
 
 // K-quant 的 in 是 256 的倍数。XM_HCNORM 用于 Q8_0，in = HC * N_EMBD。
@@ -69,13 +73,25 @@ void gemv2(const Gemv2Args& j, int tokens, cudaStream_t st);
 // job 表、输入与输出均由调用方持有，可在同一 stream 上量化后直接发射或捕获进 graph。
 void gemv2_batch(const Gemv2Args* d_jobs, int n_jobs, int total_blocks, int tokens, cudaStream_t st);
 
+struct ExpertRouter {
+    const float* logits = nullptr;
+    int32_t* ids = nullptr;
+    float* weights = nullptr;
+};
+
 // 默认在捕图前建 plan（Q4D_EXPERT_GEMV=0 关闭）。表中先放 K-quant，再放共享 Q8，最后可放单行 F32。
 struct ExpertGemvPlan {
     int stripes = 0, routed = 0, shared = 0, scalar = 0;
-    bool down = false;
+    bool down = false, swiglu = false;
+    ExpertRouter router;
+
+    bool supports(int tokens) const { return stripes && tokens >= 1 && tokens <= 4; }
+    bool fuses_router(int tokens) const { return stripes && tokens == 1 && router.logits; }
+    bool fuses_swiglu(int tokens) const { return supports(tokens) && swiglu; }
 };
-ExpertGemvPlan make_expert_gemv_plan(const Gemv2Args* jobs, int n_jobs);
+ExpertGemvPlan make_expert_gemv_plan(const Gemv2Args* jobs, int n_jobs, ExpertRouter router = {});
 // 空 plan 或 T > 4 自动走 gemv2_batch；plan 必须与 d_jobs 对应。
+// 未融合时由调用方提前生成 mat_ids 和 qx。
 void gemv2_expert_batch(ExpertGemvPlan plan, const Gemv2Args* d_jobs, int n_jobs,
                         int total_blocks, int tokens, cudaStream_t st);
 

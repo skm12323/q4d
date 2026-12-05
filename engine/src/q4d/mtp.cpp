@@ -36,11 +36,11 @@ Mtp::Mtp(const ModelW& w, int max_ctx) : w_(w), m_(w.mtp), max_ctx_(max_ctx) {
     build_batches();
 }
 
-Mtp::B2 Mtp::make_b2(std::vector<Gemv2Args> jobs) {
+Mtp::B2 Mtp::make_b2(std::vector<Gemv2Args> jobs, ExpertRouter router) {
     B2 b; int acc = 0;
     for (auto& j : jobs) { j.block0 = acc; acc += gemv2_blocks(j); }
     b.n = (int) jobs.size(); b.total = acc;
-    b.plan = make_expert_gemv_plan(jobs.data(), b.n);
+    b.plan = make_expert_gemv_plan(jobs.data(), b.n, router);
     Q4D_CK(cudaMalloc(&b.d, jobs.size() * sizeof(Gemv2Args)));
     Q4D_CK(cudaMemcpy(b.d, jobs.data(), jobs.size() * sizeof(Gemv2Args), cudaMemcpyHostToDevice));
     return b;
@@ -67,7 +67,10 @@ void Mtp::build_batches() {
     gu.push_back(J(L.up_sh, d_mixed_, q_mix_, d_ue_ + TOPK * FF_EXP));
     gu.push_back(J(L.gate_inp_sh, d_mixed_, q_mix_, d_shg_));
     dn.push_back(J(L.down_sh, d_he_ + TOPK * FF_EXP, q_he_ + TOPK * (FF_EXP / 32), d_ye_ + TOPK * N_EMBD));
-    b_gu_ = make_b2(gu); b_down_ = make_b2(dn);
+    for (int k = 0; k <= TOPK; ++k) {
+        dn[k].swiglu_g = d_ge_ + k * FF_EXP; dn[k].swiglu_u = d_ue_ + k * FF_EXP;
+    }
+    b_gu_ = make_b2(gu, {d_rl_, d_ids_, d_rw_}); b_down_ = make_b2(dn);
     b_head_ = make_b2({J(w_.output, d_mixed_, q_mix_, d_logits_)});
 }
 
@@ -134,10 +137,10 @@ void Mtp::forward(bool with_head) {
     hc_mix(L.hc_ffn, false, 1);
     // MoE
     { GemvArgs a; a.w = L.gate_inp; a.x = d_mixed_; a.y = d_rl_; gemv(a, st_); }
-    router_top8(d_rl_, d_ids_, d_rw_, st_);
+    if (!b_gu_.plan.fuses_router(1)) router_top8(d_rl_, d_ids_, d_rw_, st_);
     gemv2_quantize(d_mixed_, q_mix_, N_EMBD, 1, st_);
     run_b2(b_gu_, 1);
-    swiglu(d_ge_, d_ue_, d_he_, (TOPK + 1) * FF_EXP, st_, q_he_);
+    if (!b_down_.plan.fuses_swiglu(1)) swiglu(d_ge_, d_ue_, d_he_, (TOPK + 1) * FF_EXP, st_, q_he_);
     run_b2(b_down_, 1);
     hc_combine_ss(d_R_, nullptr, d_ye_, d_shg_, d_v_, d_ss_ + 64, m_.head_norm, d_xw_, st_);
     if (with_head) {

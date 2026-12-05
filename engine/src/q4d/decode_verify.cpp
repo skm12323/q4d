@@ -75,6 +75,7 @@ void Decoder::alloc_verify() {
                 } else {
                     d = J2(L.down_sh, nullptr, qh, v_ye_ + TOPK * N_EMBD, SYE);
                 }
+                d.swiglu_g = ge; d.swiglu_u = ue;   // 每槽 VMAX 列，列内 FF_EXP 连续元素。
                 gu.push_back(g); gu.push_back(up); dn.push_back(d);
             }
             gu.push_back(J2(L.gate_inp_sh, v_mixed_, v_qmixed_, v_shg_, 8));
@@ -147,7 +148,7 @@ void Decoder::verify_forward(int T) {
         router_top8(v_rl_, v_ids_, v_rw_, st_, T);
         moe_union(v_ids_, v_rw_, T, VMAX, UMAX, u_ids_, u_map_, u_w_, st_);
         run2(bv_gu_[il], T);
-        swiglu(u_ge_, u_ue_, u_he_, (UMAX + 1) * VMAX * FF_EXP, st_, u_qhe_);
+        if (!bv_down_[il].plan.fuses_swiglu(T)) swiglu(u_ge_, u_ue_, u_he_, (UMAX + 1) * VMAX * FF_EXP, st_, u_qhe_);
         run2(bv_down_[il], T);
         moe_gather(u_yd_, u_map_, T, VMAX, v_ye_, SYE, st_);
         hc_combine_ss(v_R_, nullptr, v_ye_, v_shg_, v_v_, SS(0, 2 * il + 2),
