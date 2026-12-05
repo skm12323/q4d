@@ -354,6 +354,13 @@ __device__ __forceinline__ void kq_bouter(const Gemv2Args& j, int rbase, int nr,
     const uint8_t* rows[R];
 #pragma unroll
     for (int rr = 0; rr < R; ++rr) rows[rr] = base + (size_t) (rbase + min(rr, nrow - 1)) * a.w.row_bytes;
+#ifndef Q4D_KQ_NO_PREFETCH
+    {   // ncu：DRAM 只用了 ~27%，停顿在等权重读（每轮只在途一个超块）。先把本 warp 的 R 行整段预取进 L2（不占寄存器）
+        const char* p0 = (const char*) rows[0];
+        const int lines = (int) ((size_t) nrow * a.w.row_bytes + 127) / 128;
+        for (int i = lane; i < lines; i += 32) asm volatile("prefetch.global.L2 [%0];" :: "l"(p0 + (size_t) i * 128));
+    }
+#endif
     float sum[R][T] = {};
 #pragma unroll 1
     for (int b = 0; b < nsb; ++b) {
