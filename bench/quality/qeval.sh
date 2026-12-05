@@ -48,21 +48,19 @@ print([f.parts[f.data[0]].tolist()[0] for f in r.fields.values() if f.name=='spl
     scope $PY $T/nvfp4_repack.py --base "$UD1" --radix "$RX" --out-dir "$V/q4kxl_nv" --check
     ln -sf "$UD2" "$V/q4kxl_nv/$(basename "$UD2")"
   fi
-  # 3) basalt_rtn：从 BF16 量化（--keep-split；PLE 表本来就是 IQ4_NL，原样保留）
-  if [ ! -f "$(model_of basalt_rtn)" ]; then
-    mkdir -p "$V/basalt_rtn"
-    scope $L/llama-quantize --keep-split \
-      --tensor-type "ffn_gate_exps=nvfp4" --tensor-type "ffn_up_exps=nvfp4" --tensor-type "ffn_down_exps=nvfp4" \
-      --tensor-type "hc_=q8_0" --tensor-type "ffn_gate_inp=bf16" --tensor-type "ssm_beta_alpha=bf16" \
-      --tensor-type "indexer=bf16" --tensor-type "per_layer_token_embd=iq4_nl" \
-      --output-tensor-type q8_0 --token-embedding-type q8_0 \
-      "$BF1" "$V/basalt_rtn/basalt.gguf" Q6_K
+  # 3) basalt_base：从 BF16 量化（--keep-split）。稠密 Q6_K；HC/输出头/嵌入 Q8_0；路由器/GDN α,β/indexer BF16；
+  #    专家先用 Q8_0 占位（llama-quantize 不会算 NVFP4 的每张量尺度），下一步由 nvfp4_repack 换掉；PLE 表原样（IQ4_NL）
+  if [ ! -f "$V/basalt_base/basalt-00001-of-00003.gguf" ]; then
+    mkdir -p "$V/basalt_base"
+    scope $L/llama-quantize --keep-split       --tensor-type "ffn_gate_exps=q8_0" --tensor-type "ffn_up_exps=q8_0" --tensor-type "ffn_down_exps=q8_0"       --tensor-type "hc_=q8_0" --tensor-type "ffn_gate_inp=bf16" --tensor-type "ssm_beta_alpha=bf16"       --tensor-type "indexer=bf16" --tensor-type "per_layer_token_embd=iq4_nl"       --output-tensor-type q8_0 --token-embedding-type q8_0       "$BF1" "$V/basalt_base/basalt.gguf" Q6_K
   fi
-  # 4) basalt_nv：basalt_rtn 的专家换成 RadixArk NVFP4
-  if [ ! -f "$(model_of basalt_nv)" ]; then
-    scope $PY $T/nvfp4_repack.py --base "$(model_of basalt_rtn)" --radix "$RX" --out-dir "$V/basalt_nv" --check
-    for f in "$V"/basalt_rtn/basalt-0000[23]-of-00003.gguf; do ln -sf "$f" "$V/basalt_nv/"; done
-  fi
+  # 4) basalt_nv：专家换成 RadixArk 校准 NVFP4；basalt_rtn：专家用 BF16 直接做未校准 NVFP4（ModelOpt max 标定）
+  for vv in basalt_nv basalt_rtn; do
+    [ -f "$(model_of $vv)" ] && continue
+    extra=""; [ $vv = basalt_rtn ] && extra="--rtn-from $BF1 $BF/Qwen4-35B-A3B-BF16-00002-of-00003.gguf"
+    scope $PY $T/nvfp4_repack.py --base "$V/basalt_base/basalt-00001-of-00003.gguf" --radix "$RX" --out-dir "$V/$vv" --check $extra
+    for f in "$V"/basalt_base/basalt-0000[23]-of-00003.gguf; do ln -sf "$f" "$V/$vv/"; done
+  done
   ls -la "$V"/*/
 }
 

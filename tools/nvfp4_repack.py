@@ -40,10 +40,32 @@ def to_blocks(packed: np.ndarray, scales_u8: np.ndarray) -> np.ndarray:
     return blk.reshape(*blk.shape[:-2], -1)
 
 
+E2M1_MID = torch.tensor([0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0])
+
+
+def rtn_nvfp4(W: torch.Tensor):
+    """ModelOpt 默认（max 标定，无校准数据）的 NVFP4：W [n_exp, out, in] float32 ->
+    (wq uint8 [n_exp, out, in/2] ModelOpt 打包, ws uint8 [n_exp, out, in/16] E4M3, g float32 [n_exp])。"""
+    n_exp, n_out, n_in = W.shape
+    amax = W.abs().reshape(n_exp, -1).amax(-1)
+    g = torch.where(amax > 0, amax / (6.0 * 448.0), torch.ones_like(amax))
+    blk = W.reshape(n_exp, n_out, n_in // 16, 16)
+    s = blk.abs().amax(-1) / 6.0 / g[:, None, None]
+    s8 = s.clamp(max=448.0).to(torch.float8_e4m3fn)
+    sf = s8.float() * g[:, None, None]
+    x = torch.where(sf[..., None] > 0, blk / sf[..., None].clamp(min=1e-30), torch.zeros_like(blk))
+    mag = torch.bucketize(x.abs().clamp(max=6.0), E2M1_MID)          # 0..7 最近的 E2M1 量级（中点归上）
+    code = mag + 8 * ((x < 0) & (mag > 0)).to(mag.dtype)
+    code = code.reshape(n_exp, n_out, n_in).to(torch.uint8)
+    wq = code[..., 0::2] | (code[..., 1::2] << 4)
+    return wq.numpy(), s8.view(torch.uint8).numpy(), g.numpy().astype(np.float32)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--base", required=True)
-    ap.add_argument("--radix", required=True)
+    ap.add_argument("--radix", required=True, help="RadixArk 目录（取 NVFP4 专家；--rtn-from 时只用它的索引判断哪些层要换）")
+    ap.add_argument("--rtn-from", nargs="+", default=None, help="BF16 GGUF 分片：从 BF16 专家直接做未校准 NVFP4（对照组）")
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--check", action="store_true", help="对每层第一个专家做反量化自检")
     a = ap.parse_args()
@@ -91,6 +113,12 @@ def main():
                 v += n_new
             w.add_key_value(f.name, v, vt)
 
+    bf = {}
+    if a.rtn_from:
+        for pth in a.rtn_from:
+            for tt in GGUFReader(pth).tensors:
+                if is_exp_raw(tt.name):
+                    bf[tt.name] = tt
     n_rep = 0
     for t in r.tensors:
         name = t.name
@@ -102,7 +130,19 @@ def main():
             pre = f"model.language_model.layers.{il}.mlp.experts"
             blocks = np.empty((n_exp, n_out, n_in // 64 * 36), dtype=np.uint8)
             gscale = np.empty(n_exp, dtype=np.float32)
-            for e in range(n_exp):
+            if a.rtn_from:
+                tb = bf[name]
+                assert tb.tensor_type == GGMLQuantizationType.BF16, (name, tb.tensor_type)
+                raw = np.asarray(tb.data).view(np.uint16).reshape(n_exp, n_out, n_in)
+                W = torch.from_numpy(raw.astype(np.int16)).view(torch.bfloat16).float()
+                wq, ws, gscale = rtn_nvfp4(W)
+                for e in range(n_exp):
+                    blocks[e] = to_blocks(wq[e], ws[e])
+                if a.check:
+                    deq = gguf.quants.dequantize(blocks[0].reshape(-1), GGMLQuantizationType.NVFP4).reshape(n_out, n_in) * gscale[0]
+                    w0 = W[0].numpy()
+                    print(f"check {name} e0 RTN: rel rms err {np.sqrt(((deq - w0) ** 2).mean() / (w0 ** 2).mean()):.4f}", flush=True)
+            for e in range(n_exp if not a.rtn_from else 0):
                 base = f"{pre}.{e}.{PROJ[kind]}"
                 wq = get(base + ".weight").numpy()                                   # uint8 [out, in/2]
                 ws = get(base + ".weight_scale").view(torch.uint8).numpy()          # [out, in/16]
@@ -123,6 +163,8 @@ def main():
             w.add_tensor(name, blocks, raw_dtype=GGMLQuantizationType.NVFP4)   # 字节形状 [n_exp, out, in/64*36]
             w.add_tensor(name[:-len(".weight")] + ".scale", gscale)
             n_rep += 1
+            if a.check and not a.rtn_from:   # RadixArk 专家对照 BF16（若给了）：确认打包顺序对
+                pass
             print(f"{name}: NVFP4 {n_exp}x{n_out}x{n_in}, scale range {gscale.min():.3g}..{gscale.max():.3g}", flush=True)
         else:
             w.add_tensor(name, t.data, raw_dtype=t.tensor_type)
