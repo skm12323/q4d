@@ -82,6 +82,11 @@ verify(T=2) 6.6 ms、T=3 7.9 ms，而 T=1 一步 4.7 ms —— verify 是瓶颈�
   - swiglu + q8_1 量化融进 down GEMV（每块自己算本专家 512 维输入，省 swiglu kernel，每层约 4–8 µs）；
   - GDN pre/recur/out_norm 合并；HC combine 与下一次 HC split 合并（需跨块同步，较难）。
 
+## 专家 GEMV v2（2026-12-05 深夜，Claude + Codex astra medium，见 `docs/attempts/expert-gemv-v2-comparison.md`）
+- ncu（sudo）定位：停在 long scoreboard + 计算依赖链，DRAM 只用 27–33%。
+- 采用 Codex 版（TMA 双缓冲、qx 进 smem），逐位不变：路由专家每层 21.2 → 16.0 µs。默认开启。
+- GPU 投机循环 d1：代码 **312.6**、散文 **296.5**、中文 **277.5** tok/s；T=1 decode ~233 tok/s。
+
 ## 下一步（按收益排序）
 1. ~~专家 GEMV 效率~~（部分完成：27→22.8 µs/层；离带宽上限仍有 ~2×，序言延迟是主因，可试持久化 kernel / PDL）。原计划：gemv2 对 in=512 的 Q5_K down 与小 out 的专家 gu 每 warp 多行、提高在途字节；T=1 也会受益（down 15 µs → ~6 µs）。较难，按规则 Claude + Codex sol 双实现。
 2. ~~MTP 提速~~（已完成：gemv2 + 96K 子词表头，0.55 → 0.30 ms/步）。余下：草稿 D 步在 GPU 上链式执行（需 GPU 端子词表嵌入），省每步主机同步。
