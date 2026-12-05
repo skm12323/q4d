@@ -334,6 +334,73 @@ bool run_case(const Workload& c, int passes, uint4* cold, size_t ncold, int sms,
     return ok;
 }
 
+// 流式：shard 里每个含专家的层各一张 gate_up 表与 down 表（权重各不相同，像 decode 那样逐层发射），
+// 连续发射 reps 轮，总时间 / (层数 * reps) = 每层 gate_up + down 的稳态时间（含发射间隙）。
+void run_stream(const TensorIndex& ti, int reps, cudaStream_t st) {
+    std::vector<std::vector<Gemv2Args>> tabs;
+    std::vector<int> totals;
+    std::mt19937 rng(7);
+    std::vector<float> hx(MAX_T * 2048);
+    for (auto& v : hx) v = std::uniform_real_distribution<float>(-1.f, 1.f)(rng);
+    DeviceBuffer<float> dx(MAX_T * 2048), dh(MAX_T * 9 * 512), dg(MAX_T * 9 * 512), dy(MAX_T * 9 * 2048), dsc(MAX_T * TOPK);
+    DeviceBuffer<Q8_1Block> qx(MAX_T * 64), qh(MAX_T * 9 * 16);
+    DeviceBuffer<int32_t> ids(TOPK);
+    upload(dx.p, hx);
+    std::vector<int32_t> hid = {3, 41, 77, 100, 150, 201, 230, 255};
+    upload(ids.p, hid);
+    std::vector<float> hs(MAX_T * TOPK, 0.125f);
+    upload(dsc.p, hs);
+    std::vector<float> hh(MAX_T * 9 * 512);
+    for (auto& v : hh) v = std::uniform_real_distribution<float>(-1.f, 1.f)(rng);
+    upload(dh.p, hh);
+    gemv2_quantize(dx.p, qx.p, 2048, MAX_T, st);
+    gemv2_quantize(dh.p, qh.p, 9 * 512, MAX_T, st);   // 每列 9*512：列 t 在 t*9*16 块（与 x 列跨度一致）
+    for (int l = 0; l < N_LAYER; ++l) {
+        const std::string pre = "blk." + std::to_string(l) + ".";
+        const WView g = ti.find(pre + "ffn_gate_exps.weight", {"", WType::Q4_K, 2048, 512, N_EXPERT});
+        const WView u = ti.find(pre + "ffn_up_exps.weight", {"", WType::Q4_K, 2048, 512, N_EXPERT});
+        const WView d = ti.find(pre + "ffn_down_exps.weight", {"", WType::Q5_K, 512, 2048, N_EXPERT});
+        if (!g.valid() || !u.valid() || !d.valid()) continue;
+        std::vector<Gemv2Args> gu, dn;
+        for (int k = 0; k < TOPK; ++k) {
+            Gemv2Args a; a.a.w = g; a.a.x = dx.p; a.qx = qx.p; a.a.y = dg.p + k * 512; a.y_stride = 9 * 512; a.a.mat_ids = ids.p; a.a.mat_slot = k;
+            Gemv2Args b = a; b.a.w = u; b.a.y = dg.p + k * 512 + 4 * 512 * 0;
+            gu.push_back(a); gu.push_back(b);
+            Gemv2Args c; c.a.w = d; c.a.x = dh.p + k * 512; c.qx = qh.p + k * 16; c.a.y = dy.p + k * 2048; c.y_stride = 9 * 2048;
+            c.a.mat_ids = ids.p; c.a.mat_slot = k; c.a.y_scale = dsc.p; c.a.y_scale_idx = k; c.y_scale_stride = TOPK;
+            dn.push_back(c);
+        }
+        for (auto* t : {&gu, &dn}) {
+            int acc = 0;
+            for (auto& j : *t) { j.block0 = acc; acc += gemv2_blocks(j); }
+            tabs.push_back(*t); totals.push_back(acc);
+        }
+    }
+    if (tabs.empty()) { std::printf("stream: no expert layers in shard\n"); return; }
+    std::vector<Gemv2Args*> dtabs;
+    for (auto& t : tabs) {
+        Gemv2Args* p; Q4D_CK(cudaMalloc(&p, t.size() * sizeof(Gemv2Args)));
+        Q4D_CK(cudaMemcpy(p, t.data(), t.size() * sizeof(Gemv2Args), cudaMemcpyHostToDevice));
+        dtabs.push_back(p);
+    }
+    const int layers = (int) tabs.size() / 2;
+    cudaEvent_t e0, e1; Q4D_CK(cudaEventCreate(&e0)); Q4D_CK(cudaEventCreate(&e1));
+    for (int T : {1, 2, 3, 4}) {
+        for (int pass = 0; pass < 2; ++pass) {
+            Q4D_CK(cudaEventRecord(e0, st));
+            for (int r = 0; r < reps; ++r)
+                for (size_t i = 0; i < dtabs.size(); ++i) gemv2_batch(dtabs[i], (int) tabs[i].size(), totals[i], T, st);
+            Q4D_CK(cudaEventRecord(e1, st));
+            Q4D_CK(cudaEventSynchronize(e1));
+            float ms; Q4D_CK(cudaEventElapsedTime(&ms, e0, e1));
+            if (pass == 1)
+                std::printf("stream T=%d: %d layers x %d reps, per layer gate_up+down %.2f us\n", T, layers, reps, ms * 1000.f / (layers * reps));
+        }
+    }
+    Q4D_CK(cudaGetLastError());
+    for (auto* p : dtabs) Q4D_CK(cudaFree(p));
+}
+
 }  // namespace
 
 int main(int argc, char** argv) try {
@@ -399,7 +466,8 @@ int main(int argc, char** argv) try {
         std::printf("  %s\n", spec.name);
         cases.back().jobs = {{w}};
     }
-    if (cases.empty()) throw std::runtime_error("unknown case: " + only);
+    const bool stream = only == "stream";
+    if (cases.empty() && !stream) throw std::runtime_error("unknown case: " + only);
 
     int dev;
     cudaDeviceProp prop;
@@ -413,6 +481,7 @@ int main(int argc, char** argv) try {
     cudaStream_t st;
     Q4D_CK(cudaStreamCreate(&st));
     bool ok = true;
+    if (stream) run_stream(tensors, passes, st);
     for (const auto& c : cases) {
         std::printf("%s (%zu jobs, GEMV only, cold L2)\n", c.name, c.jobs.size());
         ok &= run_case(c, passes, cold.p, ncold, prop.multiProcessorCount, st);
