@@ -63,7 +63,7 @@ def rtn_nvfp4(W: torch.Tensor):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--base", required=True)
+    ap.add_argument("--base", required=True, nargs="+", help="base GGUF 的一个或多个分片（专家可能分散在多片里）")
     ap.add_argument("--radix", required=True, help="RadixArk 目录（取 NVFP4 专家；--rtn-from 时只用它的索引判断哪些层要换）")
     ap.add_argument("--rtn-from", nargs="+", default=None, help="BF16 GGUF 分片：从 BF16 专家直接做未校准 NVFP4（对照组）")
     ap.add_argument("--out-dir", required=True)
@@ -81,20 +81,31 @@ def main():
             handles[f] = safe_open(os.path.join(a.radix, f), framework="pt")
         return handles[f].get_tensor(name)
 
-    r = GGUFReader(a.base)
+    readers = [GGUFReader(pth) for pth in a.base]
+    is_exp_raw = lambda n: (lambda p: len(p) == 4 and p[0] == "blk" and p[3] == "weight" and p[2] in ("ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"))(n.split("."))
+    # 只替换 RadixArk 里有 NVFP4 数据的层（blk.40 = MTP 层在 RadixArk 里是 BF16，原样保留）
+    has_nv = lambda n: f"model.language_model.layers.{int(n.split('.')[1])}.mlp.experts.0.gate_proj.weight_scale" in wmap
+    is_exp = lambda n: is_exp_raw(n) and has_nv(n)
+    all_names = [t.name for rr in readers for t in rr.tensors if is_exp(t.name)]
+    n_new = len(all_names)   # 全局：每个被替换的专家张量多一个 .scale（split.tensors.count 是全部分片的总数）
+    bf = {}
+    if a.rtn_from:
+        for pth in a.rtn_from:
+            for tt in GGUFReader(pth).tensors:
+                if is_exp_raw(tt.name):
+                    bf[tt.name] = tt
+    os.makedirs(a.out_dir, exist_ok=True)
+    for si, (base_path, r) in enumerate(zip(a.base, readers)):
+        process_shard(a, r, base_path, si == 0, all_names, n_new, is_exp, bf, get)
+
+
+def process_shard(a, r, base_path, first, all_names, n_new, is_exp, bf, get):
     arch = None
     for f in r.fields.values():
         if f.name == "general.architecture":
             arch = bytes(f.parts[f.data[0]]).decode()
-    os.makedirs(a.out_dir, exist_ok=True)
-    out_path = os.path.join(a.out_dir, os.path.basename(a.base))
+    out_path = os.path.join(a.out_dir, os.path.basename(base_path))
     w = GGUFWriter(out_path, arch, use_temp_file=True)   # 张量先落临时文件，不在内存里攒 ~18 GB
-    is_exp = lambda n: (lambda p: len(p) == 4 and p[0] == "blk" and p[3] == "weight" and p[2] in ("ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"))(n.split("."))
-    # 只替换 RadixArk 里有 NVFP4 数据的层（blk.40 = MTP 层在 RadixArk 里是 BF16，原样保留）
-    has_nv = lambda n: f"model.language_model.layers.{int(n.split('.')[1])}.mlp.experts.0.gate_proj.weight_scale" in wmap
-    is_exp_raw = is_exp
-    is_exp = lambda n: is_exp_raw(n) and has_nv(n)
-    n_new = sum(1 for t in r.tensors if is_exp(t.name))   # 每个被替换的专家张量多一个 .scale
     # 元数据原样复制（跳过 writer 自己写的 GGUF.* 与 architecture）
     for f in r.fields.values():
         if f.name.startswith("GGUF.") or f.name == "general.architecture":
@@ -115,14 +126,8 @@ def main():
                 v += n_new
             w.add_key_value(f.name, v, vt)
 
-    bf = {}
-    if a.rtn_from:
-        for pth in a.rtn_from:
-            for tt in GGUFReader(pth).tensors:
-                if is_exp_raw(tt.name):
-                    bf[tt.name] = tt
-    if not a.allow_a4:   # llama.cpp 默认对 NVFP4 权重走 W4A4（激活也量化到 4 bit）；评测权重质量时关掉
-        names = [t.name for t in r.tensors if is_exp(t.name)]
+    if not a.allow_a4 and first:   # llama.cpp 默认对 NVFP4 权重走 W4A4；评测权重质量时关掉（元数据只从第 0 片读，列全部分片的名字）
+        names = all_names
         w.add_key_value("general.tensor_extra.name", names, gguf.GGUFValueType.ARRAY, sub_type=gguf.GGUFValueType.STRING)
         w.add_key_value("general.tensor_extra.prec_a4", [False] * len(names), gguf.GGUFValueType.ARRAY, sub_type=gguf.GGUFValueType.BOOL)
     n_rep = 0

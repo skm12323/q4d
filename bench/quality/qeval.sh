@@ -58,8 +58,9 @@ print([f.parts[f.data[0]].tolist()[0] for f in r.fields.values() if f.name=='spl
   for vv in basalt_nv basalt_rtn; do
     [ -f "$(model_of $vv)" ] && continue
     extra=""; [ $vv = basalt_rtn ] && extra="--rtn-from $BF1 $BF/Qwen4-35B-A3B-BF16-00002-of-00003.gguf"
-    scope $PY $T/nvfp4_repack.py --base "$V/basalt_base/basalt-00001-of-00003.gguf" --radix "$RX" --out-dir "$V/$vv" --check $extra
-    for f in "$V"/basalt_base/basalt-0000[23]-of-00003.gguf; do ln -sf "$f" "$V/$vv/"; done
+    # 专家分散在 shard 1、2（--keep-split），两片一起处理；shard 3 = PLE 表，链接过去
+    scope $PY $T/nvfp4_repack.py --base "$V/basalt_base/basalt-00001-of-00003.gguf" "$V/basalt_base/basalt-00002-of-00003.gguf"       --radix "$RX" --out-dir "$V/$vv" --check $extra
+    ln -sf "$V/basalt_base/basalt-00003-of-00003.gguf" "$V/$vv/"
   done
   ls -la "$V"/*/
 }
