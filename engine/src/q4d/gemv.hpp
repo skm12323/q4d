@@ -69,7 +69,7 @@ void gemv2(const Gemv2Args& j, int tokens, cudaStream_t st);
 // job 表、输入与输出均由调用方持有，可在同一 stream 上量化后直接发射或捕获进 graph。
 void gemv2_batch(const Gemv2Args* d_jobs, int n_jobs, int total_blocks, int tokens, cudaStream_t st);
 
-// Q4D_EXPERT_GEMV=1 时在捕图前建 plan。表中先放 K-quant，再放共享 Q8，最后可放单行 F32。
+// 默认在捕图前建 plan（Q4D_EXPERT_GEMV=0 关闭）。表中先放 K-quant，再放共享 Q8，最后可放单行 F32。
 struct ExpertGemvPlan {
     int stripes = 0, routed = 0, shared = 0, scalar = 0;
     bool down = false;

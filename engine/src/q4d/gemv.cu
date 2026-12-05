@@ -745,8 +745,9 @@ void launch_gemv2(const Gemv2Args& single, const Gemv2Args* jobs, int n_jobs, in
 }  // namespace
 
 ExpertGemvPlan make_expert_gemv_plan(const Gemv2Args* jobs, int n_jobs) {
+    // 默认开启（2026-12-05 实测逐位相同且更快）；Q4D_EXPERT_GEMV=0 退回旧 gemv2_batch
     const char* enabled = std::getenv("Q4D_EXPERT_GEMV");
-    if (!enabled || enabled[0] != '1' || enabled[1] || n_jobs <= 0 || n_jobs > 67) return {};
+    if ((enabled && enabled[0] == '0') || n_jobs <= 0 || n_jobs > 67) return {};
     ExpertGemvPlan p;
     p.down = jobs[0].a.w.type == WType::Q5_K;
     const int in = p.down ? 512 : 2048, out = p.down ? 2048 : 512;
