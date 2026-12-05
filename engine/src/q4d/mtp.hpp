@@ -47,7 +47,7 @@ private:
     float *d_rl_, *d_rw_, *d_ge_, *d_ue_, *d_he_, *d_ye_, *d_shg_, *d_logits_, *d_tv_;
     int32_t *d_ids_, *d_cells_, *d_ncells_, *d_ti_, *d_tok_;
     // gemv2
-    struct B2 { Gemv2Args* d = nullptr; int n = 0; int total = 0; };
+    struct B2 { Gemv2Args* d = nullptr; int n = 0; int total = 0; ExpertGemvPlan plan; };
     B2 make_b2(std::vector<Gemv2Args> jobs);
     void run_b2(const B2& b, int tokens);
     void build_batches();

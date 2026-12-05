@@ -92,11 +92,12 @@ void Decoder::make_batch2(Batch2& b, std::vector<Gemv2Args> jobs) {
     int acc = 0;
     for (auto& j : jobs) { j.block0 = acc; acc += gemv2_blocks(j); }
     b.total = acc; b.h = std::move(jobs);
+    b.plan = make_expert_gemv_plan(b.h.data(), (int) b.h.size());
     Q4D_CK(cudaMalloc(&b.d, b.h.size() * sizeof(Gemv2Args)));
     Q4D_CK(cudaMemcpy(b.d, b.h.data(), b.h.size() * sizeof(Gemv2Args), cudaMemcpyHostToDevice));
 }
 
-void Decoder::run2(const Batch2& b) { gemv2_batch(b.d, (int) b.h.size(), b.total, 1, st_); }
+void Decoder::run2(const Batch2& b, int tokens) { gemv2_expert_batch(b.plan, b.d, (int) b.h.size(), b.total, tokens, st_); }
 
 void Decoder::build_batches() {
     auto J2 = [](const WView& w, const float* x, const Q8_1Block* qx, float* y) {

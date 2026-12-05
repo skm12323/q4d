@@ -146,9 +146,9 @@ void Decoder::verify_forward(int T) {
         { GemvArgs a; a.w = L.gate_inp; a.x = v_mixed_; a.y = v_rl_; gemv_rows(a, T, SM, SRL, st_); }
         router_top8(v_rl_, v_ids_, v_rw_, st_, T);
         moe_union(v_ids_, v_rw_, T, VMAX, UMAX, u_ids_, u_map_, u_w_, st_);
-        gemv2_batch(bv_gu_[il].d, (int) bv_gu_[il].h.size(), bv_gu_[il].total, T, st_);
+        run2(bv_gu_[il], T);
         swiglu(u_ge_, u_ue_, u_he_, (UMAX + 1) * VMAX * FF_EXP, st_, u_qhe_);
-        gemv2_batch(bv_down_[il].d, (int) bv_down_[il].h.size(), bv_down_[il].total, T, st_);
+        run2(bv_down_[il], T);
         moe_gather(u_yd_, u_map_, T, VMAX, v_ye_, SYE, st_);
         hc_combine_ss(v_R_, nullptr, v_ye_, v_shg_, v_v_, SS(0, 2 * il + 2),
                       il + 1 < N_LAYER ? w_.L[il + 1].hc_attn.norm : w_.hc_head.norm, v_xw_, st_, rc);

@@ -40,11 +40,12 @@ Mtp::B2 Mtp::make_b2(std::vector<Gemv2Args> jobs) {
     B2 b; int acc = 0;
     for (auto& j : jobs) { j.block0 = acc; acc += gemv2_blocks(j); }
     b.n = (int) jobs.size(); b.total = acc;
+    b.plan = make_expert_gemv_plan(jobs.data(), b.n);
     Q4D_CK(cudaMalloc(&b.d, jobs.size() * sizeof(Gemv2Args)));
     Q4D_CK(cudaMemcpy(b.d, jobs.data(), jobs.size() * sizeof(Gemv2Args), cudaMemcpyHostToDevice));
     return b;
 }
-void Mtp::run_b2(const B2& b, int tokens) { gemv2_batch(b.d, b.n, b.total, tokens, st_); }
+void Mtp::run_b2(const B2& b, int tokens) { gemv2_expert_batch(b.plan, b.d, b.n, b.total, tokens, st_); }
 
 void Mtp::build_batches() {
     const LayerW& L = m_.L;
