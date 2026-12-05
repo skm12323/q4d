@@ -32,19 +32,25 @@ SpecLoop::SpecLoop(Decoder& dec, Mtp& mtp, const ModelW& w, int depth, int max_o
     const ggml_tensor* pt = w.ple_table;
     if (pt->type != GGML_TYPE_IQ4_NL) { std::fprintf(stderr, "q4d: PLE table type %d, expected IQ4_NL\n", (int) pt->type); std::abort(); }
     const size_t pt_bytes = ggml_nbytes(pt);
+    // PLE 表（11.5 GB）不能进显存。要求它已在 pinned 主机内存里（加载时 per_layer_token_embd 用 CUDA host buffer type、
+    // use_mmap = false），GPU 经 PCIe 原地读。不在这里另拷一份：64 GB 内存上限下再锁 11.5 GB 会触发 OOM（实测）。
     const uint8_t* dev_tab = nullptr;
-    int dev = 0, pageable = 0;
-    Q4D_CK(cudaGetDevice(&dev));
-    Q4D_CK(cudaDeviceGetAttribute(&pageable, cudaDevAttrPageableMemoryAccess, dev));
-    if (pageable && !std::getenv("Q4D_PLE_PINNED")) {   // HMM：GPU 可直接读可分页内存（llama 的 mmap）
-        dev_tab = (const uint8_t*) pt->data;
-        std::fprintf(stderr, "q4d: PLE table %.1f GB read in place (pageable memory access)\n", pt_bytes / 1e9);
-    } else {   // cudaHostRegister 逐页锁 mmap 太慢（实测 ~16 MB/s），改为拷进 pinned 内存
-        Q4D_CK(cudaHostAlloc(&ple_copy_, pt_bytes, cudaHostAllocMapped));
-        std::memcpy(ple_copy_, pt->data, pt_bytes);
-        void* dp; Q4D_CK(cudaHostGetDevicePointer(&dp, ple_copy_, 0));
-        dev_tab = (const uint8_t*) dp;
-        std::fprintf(stderr, "q4d: PLE table %.1f GB copied to pinned host memory\n", pt_bytes / 1e9);
+    {
+        cudaPointerAttributes at{};
+        if (cudaPointerGetAttributes(&at, pt->data) == cudaSuccess && at.type == cudaMemoryTypeHost && at.devicePointer) {
+            dev_tab = (const uint8_t*) at.devicePointer;
+        } else {
+            cudaGetLastError();
+            int dev = 0, pageable = 0;
+            Q4D_CK(cudaGetDevice(&dev));
+            Q4D_CK(cudaDeviceGetAttribute(&pageable, cudaDevAttrPageableMemoryAccess, dev));
+            if (!pageable) {
+                std::fprintf(stderr, "q4d: PLE table is not in pinned host memory; load per_layer_token_embd with "
+                                     "ggml_backend_cuda_host_buffer_type() and use_mmap = false\n");
+                std::abort();
+            }
+            dev_tab = (const uint8_t*) pt->data;
+        }
     }
     PleParams p;
     p.table = dev_tab; p.row_bytes = pt->nb[1];
@@ -80,8 +86,6 @@ SpecLoop::SpecLoop(Decoder& dec, Mtp& mtp, const ModelW& w, int depth, int max_o
 
 SpecLoop::~SpecLoop() {
     if (g_) cudaGraphExecDestroy(g_);
-    if (ple_registered_) cudaHostUnregister(ple_reg_);
-    if (ple_copy_) cudaFreeHost(ple_copy_);
     cudaFree(tok_embd_);
 }
 

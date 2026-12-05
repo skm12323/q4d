@@ -6,6 +6,7 @@
 #include "llama.h"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
+#include "ggml-cuda.h"
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -23,7 +24,11 @@ int main(int argc, char** argv) {
     llama_backend_init();
     llama_model_params mp = llama_model_default_params();
     mp.n_gpu_layers = 999; mp.load_mtp = true;
-    static llama_model_tensor_buft_override ov[] = {{"per_layer_token_embd", ggml_backend_cpu_buffer_type()}, {nullptr, nullptr}};
+    // PLE 表放 CUDA pinned 主机内存（GPU 常驻循环要原地读它）；不用 mmap，避免文件页 + 锁页双份占内存
+    const bool ple_pinned = !std::getenv("Q4D_NO_GPULOOP");
+    static llama_model_tensor_buft_override ov[] = {{"per_layer_token_embd", nullptr}, {nullptr, nullptr}};
+    ov[0].buft = ple_pinned ? ggml_backend_cuda_host_buffer_type() : ggml_backend_cpu_buffer_type();
+    if (ple_pinned) mp.use_mmap = false;
     mp.tensor_buft_overrides = ov;
     llama_model* model = llama_model_load_from_file(argv[1], mp);
     llama_context_params cp = llama_context_default_params();
