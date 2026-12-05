@@ -111,7 +111,51 @@ template <bool MR> __global__ void __launch_bounds__(32 * GEMV_WARPS) gemv_hc_sp
     if (lane == 0) P[s * a.w.out + r] = acc + red[warp + 1];
 }
 
+// M4 P1：T 行共享权重读的 HC 降维。每个块的权重只读一次，服务 T 行；每行的 lane 分工、块内累加
+// （s += d*q*x，与 row_dot 的 Q8_0 分支同一表达式）和两个 warp 的合并顺序与单行 kernel 相同 -> 逐位一致。
+template <int T>
+__global__ void __launch_bounds__(32 * GEMV_WARPS) gemv_hc_split_rows_kernel(GemvArgs a, float* P, size_t xs, size_t ps) {
+    prefetch_rows(a);
+    pdl_sync();
+    const int s = blockIdx.y;
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    constexpr int WPR = 2, RPB = GEMV_WARPS / WPR;
+    const int r = blockIdx.x * RPB + warp / WPR, part = warp % WPR;
+    __shared__ float red[T][GEMV_WARPS];
+    float acc[T];
+#pragma unroll
+    for (int t = 0; t < T; ++t) acc[t] = 0.f;
+    if (r < a.w.out) {
+        const uint8_t* row = a.w.p + (size_t) r * a.w.row_bytes + (size_t) s * (N_EMBD / 32) * 34;
+        const float* x = a.x + s * N_EMBD;
+        for (int b = part; b < N_EMBD / 32; b += WPR) {
+            const uint8_t* blk = row + b * 34;
+            const float wv = h2f(*(const uint16_t*) blk) * (float) ((const int8_t*) (blk + 2))[lane];
+#pragma unroll
+            for (int t = 0; t < T; ++t) acc[t] += wv * x[t * xs + b * 32 + lane];
+        }
+#pragma unroll
+        for (int t = 0; t < T; ++t) acc[t] = warp_sum(acc[t]);
+    }
+    if (lane == 0) {
+#pragma unroll
+        for (int t = 0; t < T; ++t) red[t][warp] = acc[t];
+    }
+    __syncthreads();
+    if (part != 0 || r >= a.w.out || lane != 0) return;
+#pragma unroll
+    for (int t = 0; t < T; ++t) P[t * ps + s * a.w.out + r] = acc[t] + red[t][warp + 1];
+}
+
 void gemv_hc_split(const GemvArgs& a, float* P, cudaStream_t st, int rows, size_t x_stride, size_t p_stride) {
+    if (rows >= 2 && rows <= 4 && !std::getenv("Q4D_HC_ROWS_OFF")) {
+        const dim3 g((a.w.out + 3) / 4, HC);
+        switch (rows) {
+        case 2: q4d_launch(gemv_hc_split_rows_kernel<2>, g, 32 * GEMV_WARPS, 0, st, a, P, x_stride, p_stride); return;
+        case 3: q4d_launch(gemv_hc_split_rows_kernel<3>, g, 32 * GEMV_WARPS, 0, st, a, P, x_stride, p_stride); return;
+        case 4: q4d_launch(gemv_hc_split_rows_kernel<4>, g, 32 * GEMV_WARPS, 0, st, a, P, x_stride, p_stride); return;
+        }
+    }
     q4d_launch(rows > 1 ? gemv_hc_split_kernel<true> : gemv_hc_split_kernel<false>, dim3((a.w.out + 3) / 4, HC, rows), 32 * GEMV_WARPS, 0, st, a, P, x_stride, p_stride);
 }
 

@@ -2,6 +2,7 @@
 #include "kernels.cuh"
 #include <cuda_fp16.h>
 #include <cmath>
+#include <cstdlib>
 
 namespace q4d {
 
@@ -143,6 +144,80 @@ template <bool MR> __global__ void __launch_bounds__(1024) k_hc_up_mix(const uin
     if (qm) {
         __syncthreads();
         if (warp == 0) quant_warp_q8_1(mo[lane], qm + blockIdx.x);
+    }
+}
+// M4 P1：T 行共享权重读的 HC 升维 + 混合。每行各自的 sc / lo / 门控 / 量化次序与 k_hc_up_mix 相同，
+// up 权重每个 (s, d) 行只读一次、对 T 个 lo 做点积（g += d*q*lo 同一表达式）-> 每行逐位一致。
+template <int T>
+__global__ void __launch_bounds__(1024) k_hc_up_mix_rows(const uint8_t* W, size_t row_bytes, const float* P, int rows,
+                                                         const float* ss, const float* xw, float* mixed, float* v, Q8_1Block* qm,
+                                                         HcRows ro) {
+    const int d0 = blockIdx.x * 32;
+    for (int i = threadIdx.x; i < 128; i += blockDim.x) {
+        const int s = i / 32, d = d0 + i % 32;
+        const char* p = (const char*) (W + (size_t) (s * N_EMBD + d) * row_bytes);
+        asm volatile("prefetch.global.L2 [%0];" :: "l"(p));
+        asm volatile("prefetch.global.L2 [%0];" :: "l"(p + 128));
+        asm volatile("prefetch.global.L2 [%0];" :: "l"(p + 256));
+    }
+    pdl_sync();
+    __shared__ float sc[T][HC];
+    __shared__ float lo[T][HC_LR];
+    __shared__ float mo[T][32];
+    if (threadIdx.x < T * HC) {
+        const int t = threadIdx.x / HC, s = threadIdx.x % HC;
+        const float* sst = ss + t * ro.ss;
+        float u = 0.f;
+        for (int p = 0; p < 8; ++p) u += sst[s * 8 + p];
+        sc[t][s] = 1.f / sqrtf(u / N_EMBD + RMS_EPS);
+    }
+    __syncthreads();
+    for (int idx = threadIdx.x; idx < T * HC_LR; idx += blockDim.x) {
+        const int t = idx / HC_LR, i = idx % HC_LR;
+        const float* Pt = P + t * ro.P;
+        float x = 0.f;
+#pragma unroll
+        for (int s = 0; s < HC; ++s) x += sc[t][s] * Pt[s * rows + i];
+        lo[t][i] = silu(x * (1.f / HC));
+        if (blockIdx.x == 0) {
+            float* vt = v + t * ro.v;
+            vt[i] = x;
+            if (i < rows - HC_LR) { float y = 0.f; for (int s = 0; s < HC; ++s) y += sc[t][s] * Pt[s * rows + HC_LR + i]; vt[HC_LR + i] = y; }
+        }
+    }
+    __syncthreads();
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int d = d0 + warp;
+    float m[T];
+#pragma unroll
+    for (int t = 0; t < T; ++t) m[t] = 0.f;
+#pragma unroll
+    for (int s = 0; s < HC; ++s) {
+        const uint8_t* row = W + (size_t) (s * N_EMBD + d) * row_bytes;
+        float g[T];
+#pragma unroll
+        for (int t = 0; t < T; ++t) g[t] = 0.f;
+#pragma unroll
+        for (int b = 0; b < HC_LR / 32; ++b) {
+            const uint8_t* blk = row + b * 34;
+            const float wv = __half2float(__ushort_as_half(*(const uint16_t*) blk)) * (float) ((const int8_t*) (blk + 2))[lane];
+#pragma unroll
+            for (int t = 0; t < T; ++t) g[t] += wv * lo[t][b * 32 + lane];
+        }
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) g[t] += __shfl_xor_sync(0xffffffffu, g[t], o);
+            const int i = s * N_EMBD + d;
+            m[t] += xw[t * ro.xw + i] * sc[t][s] * sigm(g[t]);
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < T; ++t)
+        if (lane == 0) { mixed[t * ro.mixed + d] = m[t] * (1.f / HC); mo[t][warp] = m[t] * (1.f / HC); }
+    if (qm) {
+        __syncthreads();
+        if (warp < T) quant_warp_q8_1(mo[warp][lane], qm + warp * ro.qm + blockIdx.x);
     }
 }
 __global__ void k_hc_mix_out(const float* xn, const float* gate, float* mixed) {
@@ -735,6 +810,14 @@ void hc_lo_ss(const float* P, int rows, const float* ss, float* lo, float* v, cu
 }
 void hc_up_mix(const WView& up, const float* P, int rows, const float* ss, const float* xw, float* mixed, float* v, cudaStream_t st,
                Q8_1Block* qm, HcRows ro) {
+    if (ro.n >= 2 && ro.n <= 4 && !std::getenv("Q4D_HC_ROWS_OFF")) {   // T 行共享权重读
+        const dim3 g(N_EMBD / 32);
+        switch (ro.n) {
+        case 2: q4d_launch(k_hc_up_mix_rows<2>, g, 1024, 0, st, up.p, up.row_bytes, P, rows, ss, xw, mixed, v, qm, ro); return;
+        case 3: q4d_launch(k_hc_up_mix_rows<3>, g, 1024, 0, st, up.p, up.row_bytes, P, rows, ss, xw, mixed, v, qm, ro); return;
+        case 4: q4d_launch(k_hc_up_mix_rows<4>, g, 1024, 0, st, up.p, up.row_bytes, P, rows, ss, xw, mixed, v, qm, ro); return;
+        }
+    }
     q4d_launch(ro.n > 1 ? k_hc_up_mix<true> : k_hc_up_mix<false>, dim3(N_EMBD / 32, ro.n), 1024, 0, st, up.p, up.row_bytes, P, rows, ss, xw, mixed, v, qm, ro);
 }
 void hc_mix_out(const float* xn, const float* gate, float* mixed, cudaStream_t st) {
