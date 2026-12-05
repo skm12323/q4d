@@ -63,3 +63,23 @@ llama.cpp UD-Q6_K 200K 首 token 94 s、回复 68.9 tok/s（[kutaelee](https://g
 3. **草稿词表**三家都在用（Strata `--mtp-draft-vocab`、Basalt 的 draft vocabulary、我们的 sub96kz），都是只算子集行、全词表验证。
 4. **NVFP4** 把每 token 读的字节从 ~3.1 GB 降到 ~2.3 GB（KLD 0.020–0.023，比 UD-Q4_K_XL 的 0.0375 还低），是我们规划里 deferred 的"NVFP4 QAT"之外更便宜的路线：5090 原生支持 FP4，可以考虑直接用现成 NVFP4 pack。
 5. SGLang 的 512 tok/s 是模拟接受长度，不代表真实；它的真实 MTP 数字（248.7 端到端）低于 Strata / Basalt / 本项目。
+
+## 4. NVFP4 是否比 UD-Q4_K_XL 更划算？（分析，未实测质量）
+
+**读的字节：确实更少，主要省在稠密投影。** 本项目按 GGUF 张量表核算 UD-Q4_K_XL 每 token 读 3.11 GB；Basalt 自报 NVFP4 pack 每 token 2.3 GB：
+
+| 部分 | UD-Q4_K_XL（本项目核算） | NVFP4 pack（Basalt 自报） |
+|---|---|---|
+| 稠密投影（GDN qkv_gate / ssm_out / QSA q,k,v,o / indexer） | ~1.38 GB（Unsloth 保留为 **Q8_0**） | 0.81 GB（FP4） |
+| HC 低秩矩阵 | 0.36 GB（Q8_0） | 0.38 GB（仍是 8-bit，"hc8"） |
+| 路由专家 ×8/256 | 0.67 GB（Q4_K/Q5_K/Q6_K 混合） | 0.57 GB |
+| LM head | 0.42 GB（Q6_K） | 0.54 GB（Q8_0） |
+| 合计 | 3.11 GB | 2.3 GB（−26%） |
+
+**质量：目前不能下结论。** 两个 KLD 数字（NVFP4 0.020–0.023 vs UD-Q4_K_XL 0.0375）来自不同的测量（Basalt PR 自测 vs Unsloth 11 个评测集），参考分布、语料、token 数都不同，不可直接比。
+值得注意的是 Unsloth 有意把 GDN / 注意力投影留在 Q8_0（敏感层），NVFP4 pack 把它们压到 FP4 仍报出更低的 KLD——若属实，说明这个 pack 的量化方式（细粒度 16 元素 FP8 尺度 / 可能来自 QAT 或校准）质量很好，但需要同一口径复核。
+**速度：** 本项目单步受 kernel 延迟链限制（4.2 ms 对带宽下限 1.74 ms），少读 0.8 GB 不会按比例变快；对专家、稠密大 GEMV 这类接近带宽的 kernel 有直接收益。
+
+**要回答"性价比是否更高"需要两件事：**
+1. 同一口径测质量：同一段语料、同一参考（BF16，或 Q8_K_XL 作代理），分别算 NVFP4 pack 与 UD-Q4_K_XL 的 KLD / top-1 一致率 / 下游小基准；
+2. 引擎支持 NVFP4（E2M1 值 + 每 16 元素 FP8 尺度）：E2M1 的 8 个量级可以无损映射成小整数，沿用 int8 dp4a 路径即可，或用 Blackwell 原生 FP4 tensor core。
