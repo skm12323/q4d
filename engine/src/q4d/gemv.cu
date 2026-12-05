@@ -354,7 +354,7 @@ __device__ __forceinline__ void kq_bouter(const Gemv2Args& j, int rbase, int nr,
     const uint8_t* rows[R];
 #pragma unroll
     for (int rr = 0; rr < R; ++rr) rows[rr] = base + (size_t) (rbase + min(rr, nrow - 1)) * a.w.row_bytes;
-#ifndef Q4D_KQ_NO_PREFETCH
+#ifdef Q4D_KQ_PREFETCH   // 实测更慢（22 -> 25 µs），默认关
     {   // ncu：DRAM 只用了 ~27%，停顿在等权重读（每轮只在途一个超块）。先把本 warp 的 R 行整段预取进 L2（不占寄存器）
         const char* p0 = (const char*) rows[0];
         const int lines = (int) ((size_t) nrow * a.w.row_bytes + 127) / 128;
@@ -505,7 +505,7 @@ __global__ void __launch_bounds__(32 * GEMV_WARPS, Q4D_GEMV2_MINB) k_gemv2(const
         const int rbase = (block * GEMV_WARPS + warp) * R;
         if (rbase >= nr) return;
         const bool q5 = a.w.type == WType::Q5_K;
-#ifndef Q4D_KQ_LOOP
+#ifdef Q4D_KQ_BOUTER   // 超块在外版：逐位相同但实测不更快（ncu 分析见 docs/attempts/expert-gemv-ncu.md），默认不用
         if (R == 4) { if (q5) kq_bouter<T, true, 4>(j, rbase, nr, lane); else kq_bouter<T, false, 4>(j, rbase, nr, lane); }
         else { if (q5) kq_bouter<T, true, 2>(j, rbase, nr, lane); else kq_bouter<T, false, 2>(j, rbase, nr, lane); }
 #elif defined(Q4D_RPW_UNROLL)
