@@ -31,6 +31,7 @@ private:
     bool dev_mode_ = false;
     const uint8_t* tok_embd_dev_ = nullptr; size_t tok_row_bytes_ = 0;
     const int32_t* dev_tok_in_ = nullptr; const float* dev_h_in_ = nullptr; int32_t* dev_tok_out_ = nullptr;
+    float* dev_prob_out_ = nullptr;   // 非空时写草稿 top-1 概率（测量用）
     void forward(bool with_head);
     void hc_mix(const HcW& hw, bool head, int slot);
     const ModelW& w_;

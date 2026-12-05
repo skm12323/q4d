@@ -14,7 +14,9 @@ void hc_mix_out(const float* xn, const float* gate, float* mixed, cudaStream_t s
 void hc_combine(float* R, const float* y, const float* inj, cudaStream_t st);              // R[s] += y*2*sigmoid(inj[s])
 void hc_init(float* R, const float* x0, cudaStream_t st);
 // 多行发射（M3 verify）：n 行，各指针每行前进对应步长（float / Q8_1Block 个数）；默认单行
-struct HcRows { int n = 1; size_t P = 0, ss = 0, xw = 0, mixed = 0, v = 0, qm = 0, R = 0, y = 0, ye = 0, shg = 0; };
+struct HcRows { int n = 1; size_t P = 0, ss = 0, xw = 0, mixed = 0, v = 0, qm = 0, R = 0, y = 0, ye = 0, shg = 0;
+                // MoE 汇总直接读并集输出（省掉 moe_gather）：第 k 槽 = yd[(umap[r*8+k]*vmax + r)*N_EMBD]；共享专家仍在 ye[TOPK]
+                const int32_t* umap = nullptr; const float* yd = nullptr; int vmax = 0; };
 // ---- HC 融合版：ss = 每路 8 个平方和分片（[4][8]），由产出 R 的 kernel 写，供下一次 HC_MIX 的归一化用
 // 以下 *_ss kernel 同时写出 xw = R * w_next（下一次 HC_MIX 的归一化权重），供降维矩阵乘与 mix_out 使用
 void hc_init_ss(float* R, const float* x0, float* ss, const float* w_next, float* xw, cudaStream_t st);
@@ -66,6 +68,9 @@ void advance_pos(int32_t* pos_n, cudaStream_t st);   // pos++, n_tail++
 void router_top8(const float* logits, int32_t* ids, float* w, cudaStream_t st, int rows = 1);   // 多行：logits 行距 N_EXPERT，ids/w 行距 8            // softmax + top8 + 归一化
 // M3 MoE 并集（见 kernels.cu）
 void moe_union(const int32_t* ids, const float* rw, int T, int vmax, int umax, int32_t* uids, int32_t* umap, float* uw, cudaStream_t st);
+// 路由 + 并集合一（T ≤ 4）：等价于 router_top8(T 行) + moe_union，结果逐位相同
+void router_union(const float* logits, int32_t* ids, float* w, int T, int vmax, int umax, int32_t* uids, int32_t* umap, float* uw,
+                  cudaStream_t st);
 void moe_gather(const float* yd, const int32_t* umap, int T, int vmax, float* ye, size_t ye_stride, cudaStream_t st);
 void swiglu(const float* g, const float* u, float* h, int n, cudaStream_t st, Q8_1Block* q = nullptr);   // silu(g)*u
 void moe_combine(const float* ye, const float* ysh, const float* sh_gate, float* y, cudaStream_t st);

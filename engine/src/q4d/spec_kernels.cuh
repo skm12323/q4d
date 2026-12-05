@@ -52,4 +52,11 @@ void set_catchup_conds(const cudaGraphConditionalHandle* h, int n, const int32_t
 void set_loop_cond(cudaGraphConditionalHandle h, const int32_t* stop, int32_t* ncyc, int cap, const int32_t* pos_n, int step,
                    int tail_cap, int ctx_cap, cudaStream_t st);
 
+// ---- 测量（Q4D_SPEC_LOG）：GPU globaltimer 时间戳、MTP 草稿 top-1 概率、每轮日志
+void stamp(uint64_t* buf, const int32_t* cyc, int slot, int nslots, int cap, cudaStream_t st);
+// out = softmax(logits[0..n))[argmax] = 1 / Σ exp(x - max)
+void top1_prob(const float* logits, int n, float* out, cudaStream_t st);
+// logbuf[(cyc%cap)*(1+D)] = a, 之后 D 个草稿概率；然后 cyc++
+void log_cycle(int32_t* cyc, const int32_t* a, const float* probs, int D, float* logbuf, int cap, cudaStream_t st);
+
 }  // namespace q4d

@@ -145,14 +145,15 @@ void Decoder::verify_forward(int T) {
         hc_combine_ss(v_R_, v_y_, nullptr, nullptr, v_v_, SS(0, 2 * il + 1), L.hc_ffn.norm, v_xw_, st_, rc);
         hc_mix_v(L.hc_ffn, false, 2 * il + 1, T);
         { GemvArgs a; a.w = L.gate_inp; a.x = v_mixed_; a.y = v_rl_; gemv_rows(a, T, SM, SRL, st_); }
-        router_top8(v_rl_, v_ids_, v_rw_, st_, T);
-        moe_union(v_ids_, v_rw_, T, VMAX, UMAX, u_ids_, u_map_, u_w_, st_);
+        router_union(v_rl_, v_ids_, v_rw_, T, VMAX, UMAX, u_ids_, u_map_, u_w_, st_);   // 路由 + 并集一个 kernel
         run2(bv_gu_[il], T);
         if (!bv_down_[il].plan.fuse_swiglu) swiglu(u_ge_, u_ue_, u_he_, (UMAX + 1) * VMAX * FF_EXP, st_, u_qhe_);
         run2(bv_down_[il], T);
-        moe_gather(u_yd_, u_map_, T, VMAX, v_ye_, SYE, st_);
-        hc_combine_ss(v_R_, nullptr, v_ye_, v_shg_, v_v_, SS(0, 2 * il + 2),
-                      il + 1 < N_LAYER ? w_.L[il + 1].hc_attn.norm : w_.hc_head.norm, v_xw_, st_, rc);
+        {   // MoE 汇总直接按 umap 读并集输出（省掉 moe_gather）
+            HcRows rm = rc; rm.umap = u_map_; rm.yd = u_yd_; rm.vmax = VMAX;
+            hc_combine_ss(v_R_, nullptr, v_ye_, v_shg_, v_v_, SS(0, 2 * il + 2),
+                          il + 1 < N_LAYER ? w_.L[il + 1].hc_attn.norm : w_.hc_head.norm, v_xw_, st_, rm);
+        }
     }
     Q4D_CK(cudaMemcpyAsync(d_vhrow_, v_R_, (size_t) T * SR * 4, cudaMemcpyDeviceToDevice, st_));
     hc_mix_v(w_.hc_head, true, 2 * N_LAYER, T);

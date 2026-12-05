@@ -37,6 +37,10 @@ private:
     void **d_dstS_ = nullptr, **d_srcS_ = nullptr, **d_dstC_ = nullptr, **d_srcC_ = nullptr, **d_dstP_ = nullptr, **d_srcP_ = nullptr;
     int n_gdn_ = 0;
     int stats_[2] = {0, 0};
+    // 测量（Q4D_SPEC_LOG=<文件>）：每轮 5 个时间戳（开始 / 草稿完 / 验证完 / 接受+提交完 / 追赶完）、接受数与草稿概率
+    static constexpr int LOG_CAP = 8192, NSTAMP = 5;
+    const char* log_path_ = nullptr;
+    uint64_t* d_stamps_ = nullptr; float* d_logp_ = nullptr; float* d_probs_ = nullptr; int32_t* d_lcyc_ = nullptr;
 };
 
 }  // namespace q4d

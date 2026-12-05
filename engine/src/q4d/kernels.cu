@@ -194,8 +194,14 @@ template <bool MR> __global__ void k_hc_combine_ss(float* R, const float* y, con
     if (y) yy = y[d];
     else {
         yy = 0.f;
+        if (MR && ro.umap) {   // 并集输出按行取（与先 gather 再求和逐位相同：同样的加法顺序）
+            const int r = blockIdx.y;
 #pragma unroll
-        for (int k = 0; k < TOPK; ++k) yy += ye[k * N_EMBD + d];
+            for (int k = 0; k < TOPK; ++k) yy += ro.yd[((size_t) ro.umap[r * 8 + k] * ro.vmax + r) * N_EMBD + d];
+        } else {
+#pragma unroll
+            for (int k = 0; k < TOPK; ++k) yy += ye[k * N_EMBD + d];
+        }
         yy += ye[TOPK * N_EMBD + d] * sigm(shg[0]);
     }
     const float r = R[i] + yy * 2.f * sigm(v[HC_LR + s] * (1.f / HC));
@@ -519,6 +525,84 @@ __global__ void k_moe_union(const int32_t* ids, const float* rw, int T, int vmax
     __syncwarp();
     if (t < nin) { umap[(t / TOPK) * 8 + t % TOPK] = sm[t]; uw[sm[t] * vmax + t / TOPK] = sw[t]; }
 }
+// 路由 + 并集合一（M4 P0，省掉 moe_union 一个串行 kernel）：一个块 T 组、每组 256 线程算一行 top-8，
+// 组内归约与 block_max / block_sum 的运算序列相同（warp xor 洗牌，再依次累加 8 个 warp）-> 与 k_router 逐位一致；随后同块内求并集（首次出现顺序，同 k_moe_union）。
+__global__ void __launch_bounds__(1024) k_router_union(const float* l, int32_t* ids, float* wout, int T, int vmax, int umax,
+                                                       int32_t* uids, int32_t* umap, float* uw) {
+    pdl_sync();
+    __shared__ float p[4][N_EXPERT];
+    __shared__ int taken[4][N_EXPERT];
+    __shared__ float shr[4][8];
+    __shared__ float bv[4][8]; __shared__ int bi[4][8];
+    __shared__ int sid[4][8]; __shared__ float sw[4][8];
+    const int g = threadIdx.x / N_EXPERT, e = threadIdx.x % N_EXPERT, lane = e & 31, wg = e >> 5;
+    const bool act = g < T;
+    const float* lr = l + (size_t) (act ? g : 0) * N_EXPERT;
+    // 组内 max（= block_max）
+    float v = act ? lr[e] : 0.f;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    __syncthreads();
+    if (lane == 0) shr[g][wg] = v;
+    __syncthreads();
+    float mx = -INFINITY;
+    for (int i = 0; i < 8; ++i) mx = fmaxf(mx, shr[g][i]);
+    const float ex = act ? expf(lr[e] - mx) : 0.f;
+    // 组内 sum（= block_sum）
+    float sv = ex;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) sv += __shfl_xor_sync(0xffffffffu, sv, o);
+    __syncthreads();
+    if (lane == 0) shr[g][wg] = sv;
+    __syncthreads();
+    float sum = 0.f;
+    for (int i = 0; i < 8; ++i) sum += shr[g][i];
+    p[g][e] = ex / sum; taken[g][e] = 0;
+    __syncthreads();
+    float ws = 0.f;
+    for (int k = 0; k < TOPK; ++k) {
+        float val = taken[g][e] ? -INFINITY : p[g][e]; int id = e;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, val, off); const int oi = __shfl_xor_sync(0xffffffffu, id, off);
+            if (ov > val || (ov == val && oi < id)) { val = ov; id = oi; }
+        }
+        if (lane == 0) { bv[g][wg] = val; bi[g][wg] = id; }
+        __syncthreads();
+        if (e == 0) {
+            float b = bv[g][0]; int ib = bi[g][0];
+            for (int i = 1; i < 8; ++i) if (bv[g][i] > b || (bv[g][i] == b && bi[g][i] < ib)) { b = bv[g][i]; ib = bi[g][i]; }
+            sid[g][k] = ib; sw[g][k] = b; taken[g][ib] = 1; ws += b;
+        }
+        __syncthreads();
+    }
+    if (e == 0 && act) {
+        const float s = fmaxf(ws, 6.103515625e-05f);
+        for (int k = 0; k < TOPK; ++k) { sw[g][k] /= s; ids[g * 8 + k] = sid[g][k]; wout[g * 8 + k] = sw[g][k]; }
+    }
+    __syncthreads();
+    // 并集（与 k_moe_union 相同的首次出现顺序）
+    __shared__ int su[64], sm[64], sn;
+    if (threadIdx.x == 0) {
+        int n = 0;
+        for (int r = 0; r < T; ++r)
+            for (int k = 0; k < TOPK; ++k) {
+                const int ex2 = sid[r][k];
+                int u = 0; while (u < n && su[u] != ex2) ++u;
+                if (u == n) su[n++] = ex2;
+                sm[r * TOPK + k] = u;
+            }
+        sn = n;
+    }
+    __syncthreads();
+    for (int u = threadIdx.x; u < umax; u += blockDim.x) uids[u] = u < sn ? su[u] : -1;
+    for (int i = threadIdx.x; i < umax * vmax; i += blockDim.x) uw[i] = 0.f;
+    __syncthreads();
+    if (threadIdx.x < T * TOPK) {
+        const int r = threadIdx.x / TOPK, k = threadIdx.x % TOPK;
+        umap[r * 8 + k] = sm[threadIdx.x]; uw[sm[threadIdx.x] * vmax + r] = sw[r][k];
+    }
+}
 // ye[r][k] = yd[umap[r][k]][r]（逐位拷贝），块 (r, k)
 __global__ void k_moe_gather(const float* yd, const int32_t* umap, int vmax, float* ye, size_t ye_stride) {
     pdl_sync();
@@ -711,6 +795,10 @@ void router_top8(const float* logits, int32_t* ids, float* w, cudaStream_t st, i
 }
 void moe_union(const int32_t* ids, const float* rw, int T, int vmax, int umax, int32_t* uids, int32_t* umap, float* uw, cudaStream_t st) {
     q4d_launch(k_moe_union, 1, 32, 0, st, ids, rw, T, vmax, umax, uids, umap, uw);
+}
+void router_union(const float* logits, int32_t* ids, float* w, int T, int vmax, int umax, int32_t* uids, int32_t* umap, float* uw,
+                  cudaStream_t st) {
+    q4d_launch(k_router_union, 1, N_EXPERT * T, 0, st, logits, ids, w, T, vmax, umax, uids, umap, uw);
 }
 void moe_gather(const float* yd, const int32_t* umap, int T, int vmax, float* ye, size_t ye_stride, cudaStream_t st) {
     q4d_launch(k_moe_gather, dim3(TOPK, T), 256, 0, st, yd, umap, vmax, ye, ye_stride);

@@ -67,6 +67,11 @@ SpecLoop::SpecLoop(Decoder& dec, Mtp& mtp, const ModelW& w, int depth, int max_o
     d_eog_ = dalloc<int32_t>(eog.size() + 1);
     if (n_eog_) Q4D_CK(cudaMemcpy(d_eog_, eog.data(), eog.size() * 4, cudaMemcpyHostToDevice));
     d_hprev_ = dalloc<float>((size_t) HC * N_EMBD);
+    log_path_ = std::getenv("Q4D_SPEC_LOG");
+    if (log_path_ && *log_path_) {
+        d_stamps_ = dalloc<uint64_t>((size_t) LOG_CAP * NSTAMP); d_logp_ = dalloc<float>((size_t) LOG_CAP * (1 + D_));
+        d_probs_ = dalloc<float>(Decoder::VMAX); d_lcyc_ = dalloc<int32_t>(1);
+    } else log_path_ = nullptr;
 
     std::vector<void*> dS, sS, dC, sC;
     for (int il = 0; il < N_LAYER; ++il) {
@@ -119,17 +124,22 @@ void SpecLoop::capture() {
     Q4D_CK(cudaStreamBeginCaptureToGraph(st, B, nullptr, nullptr, 0, cudaStreamCaptureModeThreadLocal));
 
     copy_i32(d_P_, dec_.d_posn_, st);
+    if (log_path_) stamp(d_stamps_, d_lcyc_, 0, NSTAMP, LOG_CAP, st);
     // 草稿：MTP 在 P 处理 (x, h_{P-1})，再链式
     set_pos_from(mtp_.d_posn_, d_P_, 0, st);
     for (int k = 0; k < D_; ++k) {
         mtp_.dev_tok_in_ = k == 0 ? d_x_ : d_draft_ + (k - 1);
         mtp_.dev_h_in_ = k == 0 ? d_hprev_ : mtp_.d_R_;
         mtp_.dev_tok_out_ = d_draft_ + k;
+        mtp_.dev_prob_out_ = log_path_ ? d_probs_ + k : nullptr;
         mtp_.forward(true);
     }
+    mtp_.dev_prob_out_ = nullptr;
+    if (log_path_) stamp(d_stamps_, d_lcyc_, 1, NSTAMP, LOG_CAP, st);
     build_vtok(d_vtok_, d_x_, d_draft_, D_, st);
     dec_.d_vtok_in_ = d_vtok_;
     dec_.verify_forward(T);
+    if (log_path_) stamp(d_stamps_, d_lcyc_, 2, NSTAMP, LOG_CAP, st);
     AcceptArgs aa;
     aa.D = D_; aa.draft = d_draft_; aa.vtok = d_vtok_; aa.vout = dec_.v_tok_; aa.pos_n = dec_.d_posn_; aa.hist = d_hist_;
     aa.x = d_x_; aa.a_out = d_a_; aa.out = d_out_; aa.nout = d_nout_; aa.stop = d_stop_; aa.max_out = max_out_;
@@ -138,6 +148,7 @@ void SpecLoop::capture() {
     select_copy(d_dstS_, d_srcS_, Decoder::VMAX, n_gdn_, (size_t) GDN_HV * GDN_S * GDN_S * 4, d_a_, st);
     select_copy(d_dstC_, d_srcC_, Decoder::VMAX, n_gdn_, (size_t) GDN_QKV * 3 * 4, d_a_, st);
     select_copy(d_dstP_, d_srcP_, Decoder::VMAX, 1, (size_t) HC * N_EMBD * 9 * 4, d_a_, st);
+    if (log_path_) stamp(d_stamps_, d_lcyc_, 3, NSTAMP, LOG_CAP, st);
     // MTP 追赶 P+1..P+a：第 i 步包在 IF(a >= i) 条件节点里
     set_pos_from(mtp_.d_posn_, d_P_, 1, st);
     std::vector<cudaGraphConditionalHandle> hc(D_);
@@ -160,6 +171,10 @@ void SpecLoop::capture() {
         cudaGraph_t tmp;
         Q4D_CK(cudaStreamEndCapture(st2_, &tmp));
         mtp_.st_ = st;
+    }
+    if (log_path_) {
+        stamp(d_stamps_, d_lcyc_, 4, NSTAMP, LOG_CAP, st);
+        log_cycle(d_lcyc_, d_a_, d_probs_, D_, d_logp_, LOG_CAP, st);
     }
     select_rows(d_hprev_, dec_.d_vhrow_, (size_t) HC * N_EMBD, HC * N_EMBD, d_a_, st);
     set_loop_cond(hw, d_stop_, d_ncyc_, cap_, dec_.d_posn_, D_ + 1, dec_.max_tail_, mtp_.max_ctx_, st);
@@ -185,6 +200,24 @@ std::vector<int32_t> SpecLoop::run(int /*batch*/) {
     std::vector<int32_t> out(h_nout);
     if (h_nout) Q4D_CK(cudaMemcpy(out.data(), d_out_, h_nout * 4, cudaMemcpyDeviceToHost));
     Q4D_CK(cudaMemcpy(stats_, d_stats_, 8, cudaMemcpyDeviceToHost));
+    if (log_path_) {   // 每轮一行：t0..t4（ns，相对本轮开始）、a、p1..pD
+        int32_t nc = 0; Q4D_CK(cudaMemcpy(&nc, d_lcyc_, 4, cudaMemcpyDeviceToHost));
+        const int n = std::min(nc, LOG_CAP);
+        std::vector<uint64_t> ts((size_t) n * NSTAMP); std::vector<float> lp((size_t) n * (1 + D_));
+        Q4D_CK(cudaMemcpy(ts.data(), d_stamps_, ts.size() * 8, cudaMemcpyDeviceToHost));
+        Q4D_CK(cudaMemcpy(lp.data(), d_logp_, lp.size() * 4, cudaMemcpyDeviceToHost));
+        if (FILE* f = std::fopen(log_path_, "a")) {
+            for (int c = 0; c < n; ++c) {
+                const uint64_t* t = &ts[(size_t) c * NSTAMP];
+                std::fprintf(f, "%d D%d draft_us %.1f verify_us %.1f commit_us %.1f catchup_us %.1f a %d p", c, D_,
+                             (t[1] - t[0]) / 1e3, (t[2] - t[1]) / 1e3, (t[3] - t[2]) / 1e3, (t[4] - t[3]) / 1e3, (int) lp[(size_t) c * (1 + D_)]);
+                for (int k = 0; k < D_; ++k) std::fprintf(f, " %.4f", lp[(size_t) c * (1 + D_) + 1 + k]);
+                std::fprintf(f, "\n");
+            }
+            std::fclose(f);
+        }
+        Q4D_CK(cudaMemset(d_lcyc_, 0, 4));
+    }
     // 把主机侧镜像同步回 Decoder，便于之后继续用主机路径
     Q4D_CK(cudaMemcpy(posn, dec_.d_posn_, 8, cudaMemcpyDeviceToHost));
     dec_.hist_.resize(posn[0]);

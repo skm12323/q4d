@@ -118,7 +118,48 @@ __global__ void k_set_loop(cudaGraphConditionalHandle h, const int32_t* stop, in
     cudaGraphSetConditional(h, go ? 1u : 0u);
 }
 
+__global__ void k_stamp(uint64_t* buf, const int32_t* cyc, int slot, int nslots, int cap) {
+    pdl_sync();
+    if (threadIdx.x != 0) return;
+    uint64_t t; asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    buf[(size_t) (cyc[0] % cap) * nslots + slot] = t;
+}
+__global__ void k_top1_prob(const float* x, int n, float* out) {
+    pdl_sync();
+    __shared__ float sh[32];
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    float m = -INFINITY;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) m = fmaxf(m, x[i]);
+    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    if (lane == 0) sh[w] = m;
+    __syncthreads();
+    m = -INFINITY; for (int i = 0; i < nw; ++i) m = fmaxf(m, sh[i]);
+    __syncthreads();
+    float s = 0.f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) s += expf(x[i] - m);
+    for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+    if (lane == 0) sh[w] = s;
+    __syncthreads();
+    if (threadIdx.x == 0) { float t = 0.f; for (int i = 0; i < nw; ++i) t += sh[i]; *out = 1.f / t; }
+}
+__global__ void k_log_cycle(int32_t* cyc, const int32_t* a, const float* probs, int D, float* logbuf, int cap) {
+    pdl_sync();
+    if (threadIdx.x != 0) return;
+    float* row = logbuf + (size_t) (cyc[0] % cap) * (1 + D);
+    row[0] = (float) *a;
+    for (int k = 0; k < D; ++k) row[1 + k] = probs[k];
+    cyc[0] += 1;
+}
+
 }  // namespace
+
+void stamp(uint64_t* buf, const int32_t* cyc, int slot, int nslots, int cap, cudaStream_t st) {
+    q4d_launch(k_stamp, 1, 32, 0, st, buf, cyc, slot, nslots, cap);
+}
+void top1_prob(const float* logits, int n, float* out, cudaStream_t st) { q4d_launch(k_top1_prob, 1, 1024, 0, st, logits, n, out); }
+void log_cycle(int32_t* cyc, const int32_t* a, const float* probs, int D, float* logbuf, int cap, cudaStream_t st) {
+    q4d_launch(k_log_cycle, 1, 32, 0, st, cyc, a, probs, D, logbuf, cap);
+}
 
 void embed_iq4nl_rows(const uint8_t* table, size_t row_bytes, const int32_t* tokens, int n, int n_embd, float* out,
                       cudaStream_t st) {

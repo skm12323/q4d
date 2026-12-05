@@ -154,6 +154,7 @@ void Mtp::forward(bool with_head) {
         run_b2(b_head_, 1);
         argmax(d_logits_, n_head_, d_tok_, d_tv_, d_ti_, st_);
         if (d_subids_) remap_index(d_tok_, d_subids_, st_);
+        if (dev_mode_ && dev_prob_out_) top1_prob(d_logits_, n_head_, dev_prob_out_, st_);
         if (dev_mode_) copy_i32(dev_tok_out_, d_tok_, st_);
         else Q4D_CK(cudaMemcpyAsync(h_tok_, d_tok_, 4, cudaMemcpyDeviceToHost, st_));
     }
