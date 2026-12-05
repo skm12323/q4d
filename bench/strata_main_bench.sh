@@ -9,7 +9,11 @@ ARMS=("${@:-base draftvocab}"); [ $# -eq 0 ] && ARMS=(base draftvocab)
 HERE="$(cd "$(dirname "$0")" && pwd)"
 q=$(echo "$Q" | tr 'A-Z' 'a-z' | tr -d '_-' | sed 's/^ud//')
 SHARD1=$(ls "$HOME/models/Qwen4-35B-A3B-GGUF/$Q/"*00001-of-00002.gguf)
-PACK="$HOME/models/strata/pack-$q"
+# 主线配方（docs/QWEN4_35B.md）：trunk GGUF + iq_pack 生成的 pack；--native/--native-dense-gguf 指向 trunk，--ple-gguf 指向 shard 2
+O="$HOME/models/strata/main"
+TRUNK="$O/trunk40-$q.gguf"
+PACK="$O/pack-$q"
+SHARD2=$(ls "$HOME/models/Qwen4-35B-A3B-GGUF/$Q/"*00002-of-00002.gguf)
 MTP="$HOME/models/strata/mtp-rt"
 PY="$HOME/venv/bin/python"
 TAG="strata-main-$(cd "$TREE" && git rev-parse --short HEAD)-$Q"
@@ -17,7 +21,8 @@ mkdir -p "$HOME/logs" "$HERE/results"
 mkcfg() {  # out, extra-args-json
   cat > "$1" <<EOF
 {"exe": "$TREE/build-q4lite/strata",
- "args": ["--pack", "$PACK", "--native", "$SHARD1", "--expert-profile", "$PACK/expert-profile.bin",
+ "args": ["--pack", "$PACK", "--native", "$TRUNK", "--native-dense-gguf", "$TRUNK", "--ple-gguf", "$SHARD2",
+          "--expert-profile", "$PACK/expert-profile.bin",
           "--expert-cache", "auto", "--prefill", "auto", "--spec", "5", "--spec-min-p", "0.5",
           "--mtp", "$MTP", "--max-context", "131072", "--kv", "fp16", "--ple-io", "ram", "--pcie-frac", "0",
           "--conversation-cache-mib", "8192" $2],
