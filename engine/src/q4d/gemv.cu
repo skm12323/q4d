@@ -622,9 +622,83 @@ __device__ __forceinline__ void expert_copy(void* dst, const void* src, int byte
                  :: "r"(sm_addr(dst)), "l"(src), "r"(bytes), "r"(sm_addr(bar)) : "memory");
 }
 
+// ---- 融合用：与 kernels.cu 的 silu / block_sum / block_max / quant_warp_q8_1 / k_router 运算序列完全相同的副本
+__device__ __forceinline__ float fu_silu(float x) { return x / (1.f + expf(-x)); }
+__device__ float fu_block_sum(float v) {
+    __shared__ float sh[32];
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, nw = (blockDim.x + 31) >> 5;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    __syncthreads();
+    if (lane == 0) sh[w] = v;
+    __syncthreads();
+    float t = 0.f;
+    for (int i = 0; i < nw; ++i) t += sh[i];
+    return t;
+}
+__device__ float fu_block_max(float v) {
+    __shared__ float sh[32];
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, nw = (blockDim.x + 31) >> 5;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    __syncthreads();
+    if (lane == 0) sh[w] = v;
+    __syncthreads();
+    float t = -INFINITY;
+    for (int i = 0; i < nw; ++i) t = fmaxf(t, sh[i]);
+    return t;
+}
+__device__ __forceinline__ void fu_quant_warp_q8_1(float v, Q8_1Block* out) {
+    const int lane = threadIdx.x & 31;
+    float amax = fabsf(v);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    const float d = __fdiv_rn(amax, 127.f);
+    const int q = d == 0.f ? 0 : (int) roundf(__fdiv_rn(v, d));
+    reinterpret_cast<unsigned char*>(out->qs)[lane] = (unsigned char) q;
+    int sum = q;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    if (lane == 0) { out->d = d; out->s = d * sum; }
+}
+// 块内路由（blockDim = 256 = N_EXPERT），结果放 smem：sid[8]、sw[8]（已归一化）
+__device__ void fu_router(const float* l, int* sid, float* sw) {
+    __shared__ float p[N_EXPERT];
+    __shared__ int taken[N_EXPERT];
+    __shared__ float bv[8]; __shared__ int bi[8];
+    const int e = threadIdx.x;
+    const float mx = fu_block_max(l[e]);
+    const float ex = expf(l[e] - mx);
+    const float sum = fu_block_sum(ex);
+    p[e] = ex / sum; taken[e] = 0;
+    __syncthreads();
+    float ws = 0.f;
+    for (int k = 0; k < TOPK; ++k) {
+        float v = taken[e] ? -INFINITY : p[e]; int id = e;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, v, off); const int oi = __shfl_xor_sync(0xffffffffu, id, off);
+            if (ov > v || (ov == v && oi < id)) { v = ov; id = oi; }
+        }
+        if ((e & 31) == 0) { bv[e >> 5] = v; bi[e >> 5] = id; }
+        __syncthreads();
+        if (e == 0) {
+            float b = bv[0]; int ib = bi[0];
+            for (int i = 1; i < 8; ++i) if (bv[i] > b || (bv[i] == b && bi[i] < ib)) { b = bv[i]; ib = bi[i]; }
+            sid[k] = ib; sw[k] = b; taken[ib] = 1; ws += b;
+        }
+        __syncthreads();
+    }
+    if (e == 0) {
+        const float s = fmaxf(ws, 6.103515625e-05f);
+        for (int k = 0; k < TOPK; ++k) sw[k] /= s;
+    }
+    __syncthreads();
+}
+
 template <int T, bool DOWN, bool SHARED>
 __device__ __forceinline__ void expert_stripe(const Gemv2Args& j, int stripe, int stripes,
-                                            uint8_t* buf, uint64_t* bar, float red[][8]) {
+                                            uint8_t* buf, uint64_t* bar, float red[][8], int mat_override = -2) {
     constexpr int NX = DOWN ? 16 : 64;
     constexpr int ROWS = DOWN ? 2048 : 512;
     constexpr int WPR = SHARED && !DOWN ? 2 : 1;
@@ -632,18 +706,29 @@ __device__ __forceinline__ void expert_stripe(const Gemv2Args& j, int stripe, in
     constexpr int TILE = SHARED ? 8 / WPR : (DOWN ? 16 : 8);
     constexpr int BYTES = TILE * RB;
     const GemvArgs& a = j.a;
-    const int mat = a.mat_ids ? a.mat_ids[a.mat_slot] : a.mat;
+    const int mat = mat_override != -2 ? mat_override : (a.mat_ids ? a.mat_ids[a.mat_slot] : a.mat);
     if (j.skip_neg && mat < 0) return;
     const int first = stripe * (ROWS / TILE) / stripes;
     const int count = (stripe + 1) * (ROWS / TILE) / stripes - first;
     const uint8_t* src = a.w.p + (size_t) mat * a.w.mat_bytes + first * BYTES;
     auto* x = reinterpret_cast<Q8_1Block*>(buf + 2 * BYTES);
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    // 融合 swiglu：在 smem 里直接生成 q8_1 输入（与 k_swiglu + quant_warp_q8_1 逐位相同），不再从全局搬 qx
+    const bool fused = DOWN && j.sg;
+    if (DOWN && fused) {
+        for (int idx = warp; idx < T * NX; idx += 8) {
+            const int t = idx / NX, b = idx % NX;
+            const int i = t * (NX * 32) + b * 32 + lane;
+            const float v = fu_silu(j.sg[i]) * j.su[i];
+            fu_quant_warp_q8_1(v, &x[t * NX + b]);
+        }
+        __syncthreads();
+    }
     // 先投两笔权重搬运；第一阶段同时等 qx。后续复用同一槽前所有读者都已离开。
     for (int i = 0; i <= count; ++i) {
         const int s = i & 1;
         if (i < count && threadIdx.x == 0) {
-            const int xb = i == 0 ? T * NX * sizeof(Q8_1Block) : 0;
+            const int xb = (i == 0 && !fused) ? T * NX * sizeof(Q8_1Block) : 0;
             asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
                          :: "r"(sm_addr(bar + s)), "r"(BYTES + xb) : "memory");
             expert_copy(buf + s * BYTES, src + i * BYTES, BYTES, bar + s);
@@ -703,6 +788,15 @@ __global__ void __launch_bounds__(256, 4) k_expert_gemv(ExpertGemvPlan p, const 
     }
     __syncthreads();
     pdl_sync();
+    if constexpr (!DOWN && T == 1) {
+        if (p.rl && routed) {   // 融合路由：每个路由 CTA 自算 top-8；块 0 写回供 down / combine 用
+            __shared__ int sid[8]; __shared__ float sw[8];
+            fu_router(p.rl, sid, sw);
+            if (block == 0 && threadIdx.x < TOPK) { p.ids_out[threadIdx.x] = sid[threadIdx.x]; p.rw_out[threadIdx.x] = sw[threadIdx.x]; }
+            expert_stripe<T, DOWN, false>(j, block % p.stripes, p.stripes, buf, bar, red, sid[j.a.mat_slot]);
+            return;
+        }
+    }
     if (routed) {
         expert_stripe<T, DOWN, false>(j, block % p.stripes, p.stripes, buf, bar, red);
     } else if (job < p.routed + p.shared) {
@@ -774,6 +868,10 @@ ExpertGemvPlan make_expert_gemv_plan(const Gemv2Args* jobs, int n_jobs) {
         }
     }
     if (!p.routed) return {};
+    if (p.down) {
+        p.fuse_swiglu = !std::getenv("Q4D_NO_FUSE");
+        for (int i = 0; i < n_jobs; ++i) if (!jobs[i].sg || !jobs[i].su) p.fuse_swiglu = false;
+    }
     int device, sms;
     Q4D_CK(cudaGetDevice(&device));
     Q4D_CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device));
@@ -784,6 +882,11 @@ ExpertGemvPlan make_expert_gemv_plan(const Gemv2Args* jobs, int n_jobs) {
     const int tiles = p.down ? 128 : 64;
     p.stripes = stripes < 1 ? 1 : (stripes > tiles ? tiles : stripes);
     return p;
+}
+
+void expert_plan_set_router(ExpertGemvPlan& p, const float* rl, int32_t* ids, float* rw) {
+    if (!p.stripes || p.down || std::getenv("Q4D_NO_FUSE")) return;
+    p.rl = rl; p.ids_out = ids; p.rw_out = rw;
 }
 
 template <int T>

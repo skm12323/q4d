@@ -61,13 +61,18 @@ void Mtp::build_batches() {
         Gemv2Args g = J(L.gate_exps, d_mixed_, q_mix_, d_ge_ + k * FF_EXP); g.a.mat_ids = d_ids_; g.a.mat_slot = k; gu.push_back(g);
         Gemv2Args u = J(L.up_exps, d_mixed_, q_mix_, d_ue_ + k * FF_EXP); u.a.mat_ids = d_ids_; u.a.mat_slot = k; gu.push_back(u);
         Gemv2Args d = J(L.down_exps, d_he_ + k * FF_EXP, q_he_ + k * (FF_EXP / 32), d_ye_ + k * N_EMBD);
-        d.a.mat_ids = d_ids_; d.a.mat_slot = k; d.a.y_scale = d_rw_; d.a.y_scale_idx = k; dn.push_back(d);
+        d.a.mat_ids = d_ids_; d.a.mat_slot = k; d.a.y_scale = d_rw_; d.a.y_scale_idx = k;
+        d.sg = d_ge_ + k * FF_EXP; d.su = d_ue_ + k * FF_EXP; dn.push_back(d);
     }
     gu.push_back(J(L.gate_sh, d_mixed_, q_mix_, d_ge_ + TOPK * FF_EXP));
     gu.push_back(J(L.up_sh, d_mixed_, q_mix_, d_ue_ + TOPK * FF_EXP));
     gu.push_back(J(L.gate_inp_sh, d_mixed_, q_mix_, d_shg_));
-    dn.push_back(J(L.down_sh, d_he_ + TOPK * FF_EXP, q_he_ + TOPK * (FF_EXP / 32), d_ye_ + TOPK * N_EMBD));
+    {
+        Gemv2Args sh = J(L.down_sh, d_he_ + TOPK * FF_EXP, q_he_ + TOPK * (FF_EXP / 32), d_ye_ + TOPK * N_EMBD);
+        sh.sg = d_ge_ + TOPK * FF_EXP; sh.su = d_ue_ + TOPK * FF_EXP; dn.push_back(sh);
+    }
     b_gu_ = make_b2(gu); b_down_ = make_b2(dn);
+    expert_plan_set_router(b_gu_.plan, d_rl_, d_ids_, d_rw_);
     b_head_ = make_b2({J(w_.output, d_mixed_, q_mix_, d_logits_)});
 }
 
@@ -134,10 +139,10 @@ void Mtp::forward(bool with_head) {
     hc_mix(L.hc_ffn, false, 1);
     // MoE
     { GemvArgs a; a.w = L.gate_inp; a.x = d_mixed_; a.y = d_rl_; gemv(a, st_); }
-    router_top8(d_rl_, d_ids_, d_rw_, st_);
+    if (!b_gu_.plan.rl) router_top8(d_rl_, d_ids_, d_rw_, st_);   // 融合时在 gate/up 专家 kernel 里做
     gemv2_quantize(d_mixed_, q_mix_, N_EMBD, 1, st_);
     run_b2(b_gu_, 1);
-    swiglu(d_ge_, d_ue_, d_he_, (TOPK + 1) * FF_EXP, st_, q_he_);
+    if (!b_down_.plan.fuse_swiglu) swiglu(d_ge_, d_ue_, d_he_, (TOPK + 1) * FF_EXP, st_, q_he_);
     run_b2(b_down_, 1);
     hc_combine_ss(d_R_, nullptr, d_ye_, d_shg_, d_v_, d_ss_ + 64, m_.head_norm, d_xw_, st_);
     if (with_head) {

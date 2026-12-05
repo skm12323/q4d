@@ -118,12 +118,17 @@ void Decoder::build_batches() {
         gu.push_back(J2(L.up_sh, d_mixed_, qx_mixed_, d_ue_ + TOPK * FF_EXP));
         gu.push_back(J2(L.gate_inp_sh, d_mixed_, qx_mixed_, d_shg_));
         make_batch2(b2_gu_[il], gu);
+        expert_plan_set_router(b2_gu_[il].plan, d_rl_, d_ids_, d_rw_);
         std::vector<Gemv2Args> dn;
         for (int k = 0; k < TOPK; ++k) {
             Gemv2Args a = J2(L.down_exps, d_he_ + k * FF_EXP, qx_he_ + k * (FF_EXP / 32), d_ye_ + k * N_EMBD);
-            a.a.mat_ids = d_ids_; a.a.mat_slot = k; a.a.y_scale = d_rw_; a.a.y_scale_idx = k; dn.push_back(a);
+            a.a.mat_ids = d_ids_; a.a.mat_slot = k; a.a.y_scale = d_rw_; a.a.y_scale_idx = k;
+            a.sg = d_ge_ + k * FF_EXP; a.su = d_ue_ + k * FF_EXP; dn.push_back(a);
         }
-        dn.push_back(J2(L.down_sh, d_he_ + TOPK * FF_EXP, qx_he_ + TOPK * (FF_EXP / 32), d_ye_ + TOPK * N_EMBD));
+        {
+            Gemv2Args sh = J2(L.down_sh, d_he_ + TOPK * FF_EXP, qx_he_ + TOPK * (FF_EXP / 32), d_ye_ + TOPK * N_EMBD);
+            sh.sg = d_ge_ + TOPK * FF_EXP; sh.su = d_ue_ + TOPK * FF_EXP; dn.push_back(sh);
+        }
         make_batch2(b2_down_[il], dn);
         j2_out_[il] = is_qsa(il) ? J2(L.attn_out, d_o_, qx_o_, d_y_) : J2(L.ssm_out, d_on_, qx_on_, d_y_);
     }
@@ -287,7 +292,8 @@ void Decoder::layer(int il) {
     hc_mix(L.hc_ffn, false, 2 * il + 1, il);
     // MoE
     { GemvArgs a; a.w = L.gate_inp; a.x = d_mixed_; a.y = d_rl_; gemv(a, st_); }
-    router_top8(d_rl_, d_ids_, d_rw_, st_);
+    // 融合时路由在 gate/up 专家 kernel 里做（调试 / 仿真路径仍单独跑）
+    if (!b2_gu_[il].plan.rl || on_tensor || gemv_emulate_q8()) router_top8(d_rl_, d_ids_, d_rw_, st_);
     if (on_tensor) {
         Q4D_CK(cudaStreamSynchronize(st_));
         int32_t ids[TOPK]; Q4D_CK(cudaMemcpy(ids, d_ids_, sizeof ids, cudaMemcpyDeviceToHost));
@@ -302,7 +308,7 @@ void Decoder::layer(int il) {
         run(b_ffn_down_[il]);
     } else {
         run2(b2_gu_[il]);
-        swiglu(d_ge_, d_ue_, d_he_, (TOPK + 1) * FF_EXP, st_, qx_he_);
+        if (!b2_down_[il].plan.fuse_swiglu) swiglu(d_ge_, d_ue_, d_he_, (TOPK + 1) * FF_EXP, st_, qx_he_);   // 融合时在 down kernel 里做
         run2(b2_down_[il]);
     }
     if (on_tensor) moe_combine(d_ye_, d_ye_ + TOPK * N_EMBD, d_shg_, d_y_, st_);   // 仅调试时物化 ffn_out

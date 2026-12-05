@@ -60,6 +60,8 @@ struct Gemv2Args {
     size_t x3_stride = 0, y_scale_stride = 0;
     int block0 = 0;  // 批量时，本 job 前所有 job 的 gemv2_blocks 之和
     int skip_neg = 0;  // 1: mat_ids[mat_slot] < 0 时整个 job 跳过（M3 MoE 并集表）
+    // 融合 swiglu（专家 down）：输入 = silu(sg)*su（列 t 在 +t*in），在 kernel 内量化，不读 qx
+    const float* sg = nullptr; const float* su = nullptr;
 };
 
 // K-quant 的 in 是 256 的倍数。XM_HCNORM 用于 Q8_0，in = HC * N_EMBD。
@@ -73,7 +75,11 @@ void gemv2_batch(const Gemv2Args* d_jobs, int n_jobs, int total_blocks, int toke
 struct ExpertGemvPlan {
     int stripes = 0, routed = 0, shared = 0, scalar = 0;
     bool down = false;
+    bool fuse_swiglu = false;          // down：全部 job 都给了 sg/su
+    // 融合路由（gate/up，T=1）：每个路由 CTA 从 rl[256] 自算 top-8（与 k_router 相同），块 0 写回 ids/rw
+    const float* rl = nullptr; int32_t* ids_out = nullptr; float* rw_out = nullptr;
 };
+void expert_plan_set_router(ExpertGemvPlan& p, const float* rl, int32_t* ids, float* rw);
 ExpertGemvPlan make_expert_gemv_plan(const Gemv2Args* jobs, int n_jobs);
 // 空 plan 或 T > 4 自动走 gemv2_batch；plan 必须与 d_jobs 对应。
 void gemv2_expert_batch(ExpertGemvPlan plan, const Gemv2Args* d_jobs, int n_jobs,
