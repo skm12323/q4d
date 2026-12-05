@@ -31,7 +31,6 @@ model_of() {
     q4kxl_nv) echo "$V/q4kxl_nv/$(basename "$UD1")";;
     basalt_rtn) echo "$V/basalt_rtn/basalt-00001-of-00003.gguf";;
     basalt_nv) echo "$V/basalt_nv/basalt-00001-of-00003.gguf";;
-    basalt_rtn) echo "$V/basalt_rtn/basalt-00001-of-00003.gguf";;
     basalt_q4k) echo "$V/basalt_q4k/basalt-00001-of-00003.gguf";;
   esac
 }
@@ -68,6 +67,8 @@ print([f.parts[f.data[0]].tolist()[0] for f in r.fields.values() if f.name=='spl
   if [ ! -f "$(model_of basalt_q4k)" ]; then
     mkdir -p "$V/basalt_q4k"
     scope $L/llama-quantize --keep-split       --tensor-type "ffn_gate_exps=q4_k" --tensor-type "ffn_up_exps=q4_k" --tensor-type "ffn_down_exps=q4_k"       --tensor-type "hc_=q8_0" --tensor-type "ffn_gate_inp=bf16" --tensor-type "ssm_beta_alpha=bf16"       --tensor-type "indexer=bf16" --tensor-type "per_layer_token_embd=iq4_nl"       --output-tensor-type q8_0 --token-embedding-type q8_0       "$BF1" "$V/basalt_q4k/basalt.gguf" Q6_K
+    # shard 3 = PLE 表的原样副本（11.5 GB），换成指向 BF16 伪 shard 3 的链接以省空间（内容逐字节相同，已 cmp 验证）
+    rm -f "$V/basalt_q4k/basalt-00003-of-00003.gguf" && ln -s "$BF/Qwen4-35B-A3B-BF16-00003-of-00003.gguf" "$V/basalt_q4k/basalt-00003-of-00003.gguf"
   fi
   ls -la "$V"/*/
 }
