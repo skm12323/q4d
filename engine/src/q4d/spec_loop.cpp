@@ -33,7 +33,7 @@ SpecLoop::SpecLoop(Decoder& dec, Mtp& mtp, const ModelW& w, int depth, int max_o
     if (pt->type != GGML_TYPE_IQ4_NL) { std::fprintf(stderr, "q4d: PLE table type %d, expected IQ4_NL\n", (int) pt->type); std::abort(); }
     const size_t pt_bytes = ggml_nbytes(pt);
     // PLE 表（11.5 GB）不能进显存。要求它已在 pinned 主机内存里（加载时 per_layer_token_embd 用 CUDA host buffer type、
-    // use_mmap = false），GPU 经 PCIe 原地读。不在这里另拷一份：64 GB 内存上限下再锁 11.5 GB 会触发 OOM（实测）。
+    // load_mode = NONE、lazy_mode = OFF），GPU 经 PCIe 原地读。不在这里另拷一份：64 GB 内存上限下再锁 11.5 GB 会触发 OOM（实测）。
     const uint8_t* dev_tab = nullptr;
     {
         cudaPointerAttributes at{};

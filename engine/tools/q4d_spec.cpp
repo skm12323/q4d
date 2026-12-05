@@ -28,7 +28,7 @@ int main(int argc, char** argv) {
     const bool ple_pinned = !std::getenv("Q4D_NO_GPULOOP");
     static llama_model_tensor_buft_override ov[] = {{"per_layer_token_embd", nullptr}, {nullptr, nullptr}};
     ov[0].buft = ple_pinned ? ggml_backend_cuda_host_buffer_type() : ggml_backend_cpu_buffer_type();
-    if (ple_pinned) mp.use_mmap = false;
+    if (ple_pinned) { mp.load_mode = LLAMA_LOAD_MODE_NONE; mp.lazy_mode = LLAMA_LAZY_MODE_OFF; }   // 整张读进 pinned 缓冲（默认 >4GiB 张量按需 mmap 读）
     mp.tensor_buft_overrides = ov;
     llama_model* model = llama_model_load_from_file(argv[1], mp);
     llama_context_params cp = llama_context_default_params();
