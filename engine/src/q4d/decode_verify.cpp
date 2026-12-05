@@ -95,8 +95,13 @@ void Decoder::hc_mix_v(const HcW& hw, bool head, int slot, int T) {
 
 void Decoder::verify_forward(int T) {
     auto SS = [&](int r, int slot) { return v_ss_ + r * SSS + slot * 32; };
-    Q4D_CK(cudaMemcpyAsync(v_x0_, h_vx0_, (size_t) T * SM * 4, cudaMemcpyHostToDevice, st_));
-    Q4D_CK(cudaMemcpyAsync(v_pemb_, h_vpemb_, (size_t) T * SM * 4, cudaMemcpyHostToDevice, st_));
+    if (dev_mode_) {   // GPU 常驻循环：token 在设备上
+        embed_iq4nl_rows(tok_embd_dev_, tok_row_bytes_, d_vtok_in_, T, N_EMBD, v_x0_, st_);
+        ple_rows(ple_dev_, d_hist_, d_posn_, d_vtok_in_, T, v_pemb_, st_);
+    } else {
+        Q4D_CK(cudaMemcpyAsync(v_x0_, h_vx0_, (size_t) T * SM * 4, cudaMemcpyHostToDevice, st_));
+        Q4D_CK(cudaMemcpyAsync(v_pemb_, h_vpemb_, (size_t) T * SM * 4, cudaMemcpyHostToDevice, st_));
+    }
     for (int r = 0; r < T; ++r) hc_init_ss(v_R_ + r * SR, v_x0_ + r * SM, SS(r, 0), w_.L[0].hc_attn.norm, v_xw_ + r * SR, st_);
     for (int il = 0; il < N_LAYER; ++il) {
         const LayerW& L = w_.L[il];
@@ -152,7 +157,7 @@ void Decoder::verify_forward(int T) {
     hc_mix_v(w_.hc_head, true, 2 * N_LAYER, T);
     gemv2(jv_head_, T, st_);
     for (int r = 0; r < T; ++r) argmax(v_logits_ + (size_t) r * N_VOCAB, N_VOCAB, v_tok_ + r, v_tv_ + r * 256, v_ti_ + r * 256, st_);
-    Q4D_CK(cudaMemcpyAsync(h_vtok_, v_tok_, (size_t) T * 4, cudaMemcpyDeviceToHost, st_));
+    if (!dev_mode_) Q4D_CK(cudaMemcpyAsync(h_vtok_, v_tok_, (size_t) T * 4, cudaMemcpyDeviceToHost, st_));
 }
 
 void Decoder::verify(const int32_t* tokens, int T, int32_t* out_tok) {

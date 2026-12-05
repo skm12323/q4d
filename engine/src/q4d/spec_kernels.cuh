@@ -1,0 +1,50 @@
+#pragma once
+// M3 GPU 常驻投机循环用的小 kernel：设备端嵌入（token / PLE）、接受判定、按设备端 a 选择快照提交。
+#include "common.hpp"
+
+namespace q4d {
+
+// IQ4_NL 行（GGUF 原样字节，每 32 元素 18B）-> float，与 ggml dequantize_row_iq4_nl 逐位一致
+// out[i][0..n_embd) = row(tokens[i])
+void embed_iq4nl_rows(const uint8_t* table, size_t row_bytes, const int32_t* tokens, int n, int n_embd, float* out,
+                      cudaStream_t st);
+
+struct PleParams {
+    const uint8_t* table = nullptr;   // 设备可访问指针（映射的主机内存）
+    size_t row_bytes = 0;             // 每行 128 元素 IQ4_NL = 72B
+    uint64_t mult[3] = {0, 0, 0};
+    uint32_t vocab[16] = {}, offset[16] = {};
+    int32_t eos = 0;
+    float scale = 1.f;
+};
+// 第 r 行（r < T）的 PLE 嵌入：位置 pos+r 的 token = vtok[r]，之前的 token 从 vtok / hist 取（pos = pos_n[0]）。
+// 与 Decoder::host_embed 的 PLE 部分逐位一致。out 行距 N_EMBD。
+void ple_rows(const PleParams& p, const int32_t* hist, const int32_t* pos_n, const int32_t* vtok, int T, float* out,
+              cudaStream_t st);
+
+struct AcceptArgs {
+    int D = 0;
+    const int32_t* draft = nullptr;   // [D]
+    const int32_t* vtok = nullptr;    // [D+1]：x 与草稿（verify 输入）
+    const int32_t* vout = nullptr;    // [D+1]：verify 每行 argmax
+    int32_t* pos_n = nullptr;         // 主模型 {pos, n_tail}，提交后 += a+1
+    int32_t* hist = nullptr;          // 历史 token，按绝对位置
+    int32_t* x = nullptr;             // 下一轮输入 token（= vout[a]）
+    int32_t* a_out = nullptr;
+    int32_t* out = nullptr; int32_t* nout = nullptr; int32_t* stop = nullptr; int max_out = 0;
+    const int32_t* eog = nullptr; int n_eog = 0;
+    int32_t* stats = nullptr;         // [0] 轮数 [1] 接受总数
+};
+void spec_accept(const AcceptArgs& a, cudaStream_t st);
+
+// dst[k] = src[k][*a]，每项 bytes 字节（float4 拷贝，要求 16B 对齐）。src 为设备端指针表 [n][VMAX]
+void select_copy(void* const* dst, void* const* src, int vmax, int n, size_t bytes, const int32_t* a, cudaStream_t st);
+// dst = base + (*a) * stride（float）拷 n 个 float
+void select_rows(float* dst, const float* base, size_t stride, int n, const int32_t* a, cudaStream_t st);
+// mtp_pos = {pos_src[0] + off, pos_src[0] + off}
+void set_pos_from(int32_t* mtp_pos, const int32_t* pos_src, int off, cudaStream_t st);
+// dst[0] = x, dst[1..D] = draft[0..D)
+void build_vtok(int32_t* dst, const int32_t* x, const int32_t* draft, int D, cudaStream_t st);
+void copy_i32(int32_t* dst, const int32_t* src, cudaStream_t st);
+
+}  // namespace q4d

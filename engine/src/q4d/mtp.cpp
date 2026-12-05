@@ -2,6 +2,7 @@
 #include "gemv.hpp"
 #include "kernels.cuh"
 #include "qsa_idx.cuh"
+#include "spec_kernels.cuh"
 #include <cstring>
 #include <vector>
 
@@ -108,7 +109,12 @@ void Mtp::hc_mix(const HcW& hw, bool head, int slot) {
 
 void Mtp::forward(bool with_head) {
     const LayerW& L = m_.L;
-    Q4D_CK(cudaMemcpyAsync(d_e_, h_e_, N_EMBD * 4, cudaMemcpyHostToDevice, st_));
+    if (dev_mode_) {
+        embed_iq4nl_rows(tok_embd_dev_, tok_row_bytes_, dev_tok_in_, 1, N_EMBD, d_e_, st_);
+        Q4D_CK(cudaMemcpyAsync(d_h_, dev_h_in_, HC * N_EMBD * 4, cudaMemcpyDeviceToDevice, st_));
+    } else {
+        Q4D_CK(cudaMemcpyAsync(d_e_, h_e_, N_EMBD * 4, cudaMemcpyHostToDevice, st_));
+    }
     mtp_input(d_e_, d_h_, m_.enorm, m_.hnorm, d_X_, st_);
     gemv2_quantize(d_X_, q_X_, 2 * N_EMBD, HC, st_);
     run_b2(b_eh_, HC);   // eh_proj 逐路：4096 -> 2048，4 路当 4 列
@@ -140,7 +146,8 @@ void Mtp::forward(bool with_head) {
         run_b2(b_head_, 1);
         argmax(d_logits_, n_head_, d_tok_, d_tv_, d_ti_, st_);
         if (d_subids_) remap_index(d_tok_, d_subids_, st_);
-        Q4D_CK(cudaMemcpyAsync(h_tok_, d_tok_, 4, cudaMemcpyDeviceToHost, st_));
+        if (dev_mode_) copy_i32(dev_tok_out_, d_tok_, st_);
+        else Q4D_CK(cudaMemcpyAsync(h_tok_, d_tok_, 4, cudaMemcpyDeviceToHost, st_));
     }
     advance_pos(d_posn_, st_);
 }

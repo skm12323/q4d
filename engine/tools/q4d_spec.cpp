@@ -2,6 +2,7 @@
 // 用法: q4d_spec <shard1.gguf> [n_gen=256] [depth=2] ["user prompt"]
 #include "q4d/decode.hpp"
 #include "q4d/mtp.hpp"
+#include "q4d/spec_loop.hpp"
 #include "llama.h"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
@@ -125,5 +126,35 @@ int main(int argc, char** argv) {
                 cycles ? t_draft * 1e3 / cycles : 0.0, cycles ? t_verify * 1e3 / cycles : 0.0,
                 cycles ? t_commit * 1e3 / cycles : 0.0, cycles ? t_catch * 1e3 / cycles : 0.0);
     std::printf("identical prefix: %zu / %zu %s\n", same, n, same == n ? "(SPEC == GREEDY)" : "(MISMATCH)");
+
+    // ---- GPU 常驻循环（同一起点重来一遍）
+    if (D >= 1 && !std::getenv("Q4D_NO_GPULOOP")) {
+        auto prep = [&]() {
+            dec.attach(ctx, N, hist);
+            mtp.set_pos(0);
+            Q4D_CK(cudaMemset(dh, 0, (size_t) HW * 4));
+            for (int p = 0; p < N; ++p) {
+                if (p > 0) Q4D_CK(cudaMemcpy(dh, hrows.data() + (size_t) (p - 1) * HW, (size_t) HW * 4, cudaMemcpyHostToDevice));
+                mtp.step(toks[p], dh, false);
+            }
+            Q4D_CK(cudaMemcpy(dh, hrows.data() + (size_t) (N - 1) * HW, (size_t) HW * 4, cudaMemcpyHostToDevice));
+        };
+        std::vector<int32_t> eog;
+        for (int t = 0; t < q4d::N_VOCAB; ++t) if (llama_vocab_is_eog(vocab, t)) eog.push_back(t);
+        const int batch = std::getenv("Q4D_BATCH") ? std::atoi(std::getenv("Q4D_BATCH")) : 8;
+        q4d::SpecLoop loop(dec, mtp, w, D, n_gen, eog);
+        prep(); loop.start(hist, first, dh); loop.run(batch);   // 预热（graph 捕获与上传）
+        prep(); loop.start(hist, first, dh);
+        Q4D_CK(cudaDeviceSynchronize());
+        const auto g0 = std::chrono::steady_clock::now();
+        const std::vector<int32_t> gout = loop.run(batch);
+        const double t_gpu = std::chrono::duration<double>(std::chrono::steady_clock::now() - g0).count();
+        size_t gs = 0; while (gs < ref.size() && gs < gout.size() && ref[gs] == gout[gs]) ++gs;
+        const size_t gn = std::min(ref.size(), gout.size());
+        std::printf("gpu loop : %zu tokens in %.3f s -> %.1f tok/s | cycles %d, tokens/cycle %.2f, batch %d\n", gout.size(), t_gpu,
+                    gout.size() / t_gpu, loop.cycles(), loop.cycles() ? (double) gout.size() / loop.cycles() : 0.0, batch);
+        std::printf("gpu identical prefix: %zu / %zu (ref %zu) %s\n", gs, gn, ref.size(),
+                    gs == gn && gout.size() == ref.size() ? "(GPU == GREEDY)" : "(MISMATCH)");
+    }
     return 0;
 }

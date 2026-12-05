@@ -1,0 +1,130 @@
+#include "launch.cuh"
+#include "spec_kernels.cuh"
+#include <cuda_fp16.h>
+
+namespace q4d {
+
+namespace {
+
+__constant__ int8_t kIq4nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+
+// 一个 IQ4_NL 块（18B）的第 j 个元素（j < 32）
+__device__ __forceinline__ float iq4nl_at(const uint8_t* blk, int j) {
+    const float d = __half2float(__ushort_as_half((uint16_t) (blk[0] | (blk[1] << 8))));
+    const uint8_t q = blk[2 + (j & 15)];
+    return d * (float) kIq4nl[j < 16 ? (q & 0xf) : (q >> 4)];
+}
+
+__global__ void k_embed_iq4nl(const uint8_t* table, size_t row_bytes, const int32_t* tokens, int n_embd, float* out) {
+    pdl_sync();
+    const uint8_t* row = table + (size_t) tokens[blockIdx.x] * row_bytes;
+    float* o = out + (size_t) blockIdx.x * n_embd;
+    for (int i = threadIdx.x; i < n_embd; i += blockDim.x) o[i] = iq4nl_at(row + (i / 32) * 18, i % 32);
+}
+
+// 块 = 行 r；16 组 × 128 元素，256 线程每线程 8 个元素
+__global__ void k_ple_rows(PleParams p, const int32_t* hist, const int32_t* pos_n, const int32_t* vtok, float* out) {
+    pdl_sync();
+    const int r = blockIdx.x;
+    const int pos = pos_n[0];
+    __shared__ int64_t c[3];
+    if (threadIdx.x == 0) {
+        c[0] = vtok[r];
+        bool cut = false;
+        for (int s = 1; s < 3; ++s) {
+            const int ap = pos + r - s;   // 绝对位置
+            int32_t t;
+            if (cut || ap < 0) t = -1;
+            else t = ap >= pos ? vtok[ap - pos] : hist[ap];
+            cut = cut || t < 0 || t == p.eos;
+            c[s] = cut ? p.eos : t;
+        }
+    }
+    __syncthreads();
+    float* o = out + (size_t) r * N_EMBD;
+    for (int i = threadIdx.x; i < N_EMBD; i += blockDim.x) {
+        const int h = i / 128, e = i % 128;
+        const int n = h < 8 ? 2 : 3;
+        uint64_t mixed = (uint64_t) c[0] * p.mult[0];
+        for (int j = 1; j < n; ++j) mixed ^= (uint64_t) c[j] * p.mult[j];
+        const int64_t row = (int64_t) (mixed % p.vocab[h] + p.offset[h]);
+        float v = iq4nl_at(p.table + (size_t) row * p.row_bytes + (e / 32) * 18, e % 32);
+        if (p.scale != 1.f) v *= p.scale;
+        o[i] = v;
+    }
+}
+
+__global__ void k_accept(AcceptArgs g) {
+    pdl_sync();
+    if (threadIdx.x != 0) return;
+    int a = 0;
+    while (a < g.D && g.draft[a] == g.vout[a]) ++a;
+    const int pos = g.pos_n[0];
+    for (int r = 0; r <= a; ++r) g.hist[pos + r] = g.vtok[r];
+    g.pos_n[0] = pos + a + 1; g.pos_n[1] += a + 1;
+    *g.a_out = a; *g.x = g.vout[a];
+    g.stats[0] += 1; g.stats[1] += a;
+    if (*g.stop) return;
+    auto is_eog = [&](int t) { for (int i = 0; i < g.n_eog; ++i) if (g.eog[i] == t) return true; return false; };
+    int n = *g.nout;
+    for (int r = 0; r <= a && n < g.max_out; ++r) {
+        g.out[n++] = g.vtok[r];
+        if (is_eog(g.vtok[r])) { *g.stop = 1; break; }
+    }
+    if (!*g.stop && is_eog(g.vout[a]) && n < g.max_out) { g.out[n++] = g.vout[a]; *g.stop = 1; }
+    if (n >= g.max_out) *g.stop = 1;
+    *g.nout = n;
+}
+
+__global__ void k_select_copy(void* const* dst, void* const* src, int vmax, size_t n4, const int32_t* a) {
+    pdl_sync();
+    const int k = blockIdx.y;
+    const float4* s = (const float4*) src[k * vmax + *a];
+    float4* d = (float4*) dst[k];
+    for (size_t i = blockIdx.x * (size_t) blockDim.x + threadIdx.x; i < n4; i += (size_t) gridDim.x * blockDim.x) d[i] = s[i];
+}
+
+__global__ void k_select_rows(float* dst, const float* base, size_t stride, int n, const int32_t* a) {
+    pdl_sync();
+    const float* s = base + (size_t) (*a) * stride;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) dst[i] = s[i];
+}
+
+__global__ void k_set_pos_from(int32_t* mp, const int32_t* ps, int off) {
+    pdl_sync();
+    if (threadIdx.x == 0) { mp[0] = ps[0] + off; mp[1] = ps[0] + off; }
+}
+
+__global__ void k_build_vtok(int32_t* dst, const int32_t* x, const int32_t* draft, int D) {
+    pdl_sync();
+    const int i = threadIdx.x;
+    if (i == 0) dst[0] = *x;
+    else if (i <= D) dst[i] = draft[i - 1];
+}
+
+__global__ void k_copy_i32(int32_t* dst, const int32_t* src) { pdl_sync(); if (threadIdx.x == 0) *dst = *src; }
+
+}  // namespace
+
+void embed_iq4nl_rows(const uint8_t* table, size_t row_bytes, const int32_t* tokens, int n, int n_embd, float* out,
+                      cudaStream_t st) {
+    q4d_launch(k_embed_iq4nl, n, 256, 0, st, table, row_bytes, tokens, n_embd, out);
+}
+void ple_rows(const PleParams& p, const int32_t* hist, const int32_t* pos_n, const int32_t* vtok, int T, float* out,
+              cudaStream_t st) {
+    q4d_launch(k_ple_rows, T, 256, 0, st, p, hist, pos_n, vtok, out);
+}
+void spec_accept(const AcceptArgs& a, cudaStream_t st) { q4d_launch(k_accept, 1, 32, 0, st, a); }
+void select_copy(void* const* dst, void* const* src, int vmax, int n, size_t bytes, const int32_t* a, cudaStream_t st) {
+    q4d_launch(k_select_copy, dim3(64, n), 256, 0, st, dst, src, vmax, bytes / 16, a);
+}
+void select_rows(float* dst, const float* base, size_t stride, int n, const int32_t* a, cudaStream_t st) {
+    q4d_launch(k_select_rows, 8, 256, 0, st, dst, base, stride, n, a);
+}
+void set_pos_from(int32_t* mp, const int32_t* ps, int off, cudaStream_t st) { q4d_launch(k_set_pos_from, 1, 32, 0, st, mp, ps, off); }
+void build_vtok(int32_t* dst, const int32_t* x, const int32_t* draft, int D, cudaStream_t st) {
+    q4d_launch(k_build_vtok, 1, 32, 0, st, dst, x, draft, D);
+}
+void copy_i32(int32_t* dst, const int32_t* src, cudaStream_t st) { q4d_launch(k_copy_i32, 1, 32, 0, st, dst, src); }
+
+}  // namespace q4d

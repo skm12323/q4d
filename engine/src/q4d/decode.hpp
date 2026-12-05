@@ -3,6 +3,7 @@
 // KV 的已有部分原地只读，新 token 的 K/V 写进自己的 tail 缓冲。
 #include "model.hpp"
 #include "gemv.hpp"
+#include "spec_kernels.cuh"
 #include <functional>
 #include <map>
 #include <string>
@@ -40,6 +41,13 @@ public:
     const float* hrow_dev(int r) const { return d_vhrow_ + (size_t) r * HC * N_EMBD; }
 
 private:
+    friend class SpecLoop;
+    // GPU 常驻循环（SpecLoop 捕获时打开）：verify 的嵌入由设备端 token 生成，结果不拷回主机
+    bool dev_mode_ = false;
+    const int32_t* d_vtok_in_ = nullptr;
+    const uint8_t* tok_embd_dev_ = nullptr; size_t tok_row_bytes_ = 0;
+    PleParams ple_dev_;
+    int32_t* d_hist_ = nullptr;
     void layer(int il);
     void forward();   // 一步前向（可被 CUDA graph 捕获）
     // ---- M3 验证路径
