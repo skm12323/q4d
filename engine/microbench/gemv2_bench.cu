@@ -1,6 +1,7 @@
 #include <cstdlib>
 // 用法：gemv2_bench shard1.gguf [passes=20] [case]
 #include "q4d/gemv.hpp"
+#include "q4d/gemv_tma.hpp"
 #include "ggml.h"
 #include "gguf.h"
 
@@ -36,6 +37,27 @@ template <class T> void upload(T* dst, const std::vector<T>& src) {
 template <class T> void download(std::vector<T>& dst, const T* src) {
     Q4D_CK(cudaMemcpy(dst.data(), src, dst.size() * sizeof(T), cudaMemcpyDeviceToHost));
 }
+
+// GEMV2_TMA=1：用 v2 TMA 路径（tile 表由主机 job 表生成）。返回 false 表示该批不支持
+struct Launcher {
+    bool tma = false; TmaTile* d_tiles = nullptr; int ntiles = 0; int grid = 0;
+    void prepare(const std::vector<Gemv2Args>& jobs) {
+        tma = std::getenv("GEMV2_TMA") != nullptr;
+        if (!tma) return;
+        std::vector<TmaTile> t;
+        if (!gemv2_tma_tiles(jobs, t)) { std::printf("  (TMA path unsupported for this batch, using gemv2)\n"); tma = false; return; }
+        ntiles = (int) t.size();
+        Q4D_CK(cudaMalloc(&d_tiles, t.size() * sizeof(TmaTile)));
+        Q4D_CK(cudaMemcpy(d_tiles, t.data(), t.size() * sizeof(TmaTile), cudaMemcpyHostToDevice));
+        int dev, sms; Q4D_CK(cudaGetDevice(&dev)); Q4D_CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
+        const int per = std::getenv("GEMV2_TMA_BPS") ? std::atoi(std::getenv("GEMV2_TMA_BPS")) : 2;
+        grid = sms * per;
+    }
+    void run(const Gemv2Args* d_jobs, int njobs, int blocks, int T, cudaStream_t st) const {
+        if (tma) gemv2_tma_batch(d_jobs, d_tiles, ntiles, T, grid, st);
+        else gemv2_batch(d_jobs, njobs, blocks, T, st);
+    }
+};
 
 void load_file(std::ifstream& file, uint8_t* d_file, size_t bytes) {
     const size_t chunk = 256ull << 20;
@@ -218,6 +240,7 @@ bool run_case(const Workload& c, int passes, uint4* cold, size_t ncold, int sms,
         j.block0 = blocks;
         blocks += gemv2_blocks(j);
     }
+    Launcher L; L.prepare(jobs);
 
     // 同一列单独运算一次，再走 M1 row_dot 的 QDQ 参考。
     std::vector<Gemv2Args> singles = jobs;
@@ -236,7 +259,7 @@ bool run_case(const Workload& c, int passes, uint4* cold, size_t ncold, int sms,
             gemv(ref, st);
         }
         upload(d_jobs.p, singles);
-        gemv2_batch(d_jobs.p, njobs, blocks, 1, st);
+        L.run(d_jobs.p, njobs, blocks, 1, st);
         Q4D_CK(cudaStreamSynchronize(st));
     }
     std::vector<float> single(ny), ref(ny), out(ny);
@@ -254,7 +277,7 @@ bool run_case(const Workload& c, int passes, uint4* cold, size_t ncold, int sms,
     bool ok = true;
     float t1 = 0.f;
     for (int t = 1; t <= MAX_T; ++t) {
-        gemv2_batch(d_jobs.p, njobs, blocks, t, st);
+        L.run(d_jobs.p, njobs, blocks, t, st);
         Q4D_CK(cudaGetLastError());
         Q4D_CK(cudaStreamSynchronize(st));
         download(out, dy.p);
@@ -289,7 +312,7 @@ bool run_case(const Workload& c, int passes, uint4* cold, size_t ncold, int sms,
         for (int p = 0; p < passes + 2; ++p) {
             evict_l2<<<2 * sms, 256, 0, st>>>(cold, ncold);
             Q4D_CK(cudaEventRecord(e0, st));
-            gemv2_batch(d_jobs.p, njobs, blocks, t, st);
+            L.run(d_jobs.p, njobs, blocks, t, st);
             Q4D_CK(cudaEventRecord(e1, st));
             Q4D_CK(cudaEventSynchronize(e1));
             float ms;
@@ -377,6 +400,8 @@ void run_stream(const TensorIndex& ti, int reps, cudaStream_t st) {
         }
     }
     if (tabs.empty()) { std::printf("stream: no expert layers in shard\n"); return; }
+    std::vector<Launcher> Ls(tabs.size());
+    for (size_t i = 0; i < tabs.size(); ++i) Ls[i].prepare(tabs[i]);
     std::vector<Gemv2Args*> dtabs;
     for (auto& t : tabs) {
         Gemv2Args* p; Q4D_CK(cudaMalloc(&p, t.size() * sizeof(Gemv2Args)));
@@ -389,7 +414,7 @@ void run_stream(const TensorIndex& ti, int reps, cudaStream_t st) {
         for (int pass = 0; pass < 2; ++pass) {
             Q4D_CK(cudaEventRecord(e0, st));
             for (int r = 0; r < reps; ++r)
-                for (size_t i = 0; i < dtabs.size(); ++i) gemv2_batch(dtabs[i], (int) tabs[i].size(), totals[i], T, st);
+                for (size_t i = 0; i < dtabs.size(); ++i) Ls[i].run(dtabs[i], (int) tabs[i].size(), totals[i], T, st);
             Q4D_CK(cudaEventRecord(e1, st));
             Q4D_CK(cudaEventSynchronize(e1));
             float ms; Q4D_CK(cudaEventElapsedTime(&ms, e0, e1));
