@@ -405,8 +405,31 @@ __global__ void __launch_bounds__(32 * GEMV_WARPS, Q4D_GEMV2_MINB) k_gemv2(const
         const int rbase = (block * GEMV_WARPS + warp) * R;
         if (rbase >= nr) return;
         const bool q5 = a.w.type == WType::Q5_K;
+#ifdef Q4D_RPW_UNROLL
         if (R == 4) { if (q5) kq_rows<T, true, 4>(j, rbase, nr, lane); else kq_rows<T, false, 4>(j, rbase, nr, lane); }
         else { if (q5) kq_rows<T, true, 2>(j, rbase, nr, lane); else kq_rows<T, false, 2>(j, rbase, nr, lane); }
+#else
+        // 逐行循环（不展开）：寄存器与单行版相同，序言（定位 job、读 mat_ids）摊到 R 行上
+        const int mat = a.mat_ids ? a.mat_ids[a.mat_slot] : a.mat;
+        const uint8_t* base = a.w.p + (size_t) mat * a.w.mat_bytes + (size_t) a.r0 * a.w.row_bytes;
+        const size_t stride = j.y_stride ? j.y_stride : nr;
+        const int nx = a.w.in / 32;
+#pragma unroll 1
+        for (int rr = 0; rr < R && rbase + rr < nr; ++rr) {
+            float sum[T] = {};
+            const uint8_t* row = base + (size_t) (rbase + rr) * a.w.row_bytes;
+            if (q5) dp_q45_K<T, true>(row, j.qx, nx, lane, 0, 1, sum);
+            else dp_q45_K<T, false>(row, j.qx, nx, lane, 0, 1, sum);
+#pragma unroll
+            for (int t = 0; t < T; ++t) {
+                float v = warp_sum(sum[t]);
+                if (lane != 0) continue;
+                if (a.y_scale) v = __fmul_rn(v, a.y_scale[t * j.y_scale_stride + a.y_scale_idx]);
+                float& y = a.y[t * stride + rbase + rr];
+                if (a.mode == 0) y = v; else y += v;
+            }
+        }
+#endif
         return;
     }
 #endif
