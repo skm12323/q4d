@@ -1,0 +1,65 @@
+# Qwen4-35B-A3B 各推理框架速度调研（截至 2026-12-05）
+
+> 口径说明：除"本项目实测"外，所有数字均来自公开来源（GitHub PR/issue、官方指南、社区仓库），**提示词、KV 精度、思考档位、功耗、量化各不相同，不能直接横比**，只看量级。
+> 单路贪心解码（batch 1）为主；"MTP / spec"= 投机解码；"关草稿"= 不投机。
+
+## 1. 单张 RTX 5090（32 GB）单路解码
+
+| 引擎 | 状态 | 量化 | 投机 | 场景 | 解码 tok/s | 来源 |
+|---|---|---|---|---|---|---|
+| **本项目 q4d** | 自研 | UD-Q4_K_XL | 关 | 散文 | **~237** | 本项目实测（`q4d_bench`） |
+| **本项目 q4d（GPU 常驻投机）** | 自研 | UD-Q4_K_XL | MTP d1 + 96K 草稿词表 | 代码 / 英文散文 / 中文 | **327–334 / 309 / 289** | 本项目实测（`q4d_spec`，全部 == 贪心） |
+| llama.cpp（本项目实测） | 主线 | UD-Q4_K_XL | 关 / MTP d2 | 代码 / 散文 | 172.6 / 171.7；196.9 / 151.3 | `bench/BASELINES.md` |
+| llama.cpp（Unsloth 指南） | 主线 | UD-Q4_K_XL | 关 / n-max 1 / n-max 3 | 代码 / 散文 | 174.9 / 168.6；224.0 / 205.3；221.2 / 174.9 | [Unsloth](https://unsloth.ai/docs/models/qwen4) |
+| llama.cpp b12973 | 主线 | UD-Q4_K_M | 关 / MTP | — | 187.5–190.2；219.9 / 207.3 | [Basalt PR #1258](https://github.com/jesdga95/basalt/pull/1258) |
+| Strata（本项目实测，PR #7774 头） | PR | UD-Q4_K_XL | MTP | 代码 / 散文 | 346.6 / 270.2 | `bench/BASELINES.md` |
+| **Strata main（f73230dbd）** | 主线 | UD-Q4_K_XL | `--spec 5 --spec-min-p 0.5`（MTP） | 未注明（tokens-file） | **393.7** | [Strata #8058](https://github.com/Niko1221/Strata/issues/8058) |
+| Strata main + 12 个性能 PR | PR 堆叠 | UD-Q4_K_XL | 同上 | 同上 | **441.0**（贪心逐位一致 3/3） | 同上 |
+| Strata 堆叠 + 英文草稿词表 + HC_Q8 + SPEC_COST | 实验开关 | UD-Q4_K_XL | 同上 | 英文 | **500.1** | 同上 |
+| Strata（同表其他量化） | PR 堆叠 | UD-IQ2_XXS / UD-IQ4_XS / UD-Q5_K_XL | 同上 | — | 605 / 458 / 437（IQ2_XXS + 草稿词表 681） | 同上 |
+| Strata v0.2.27 | 发布版 | AD-Q6_K + Q8_0 MTP | MTP | 短聊天 / agent | 306.6 / 338.9 | [Strata #7940](https://github.com/Niko1221/Strata/issues/7940) |
+| **Basalt**（400 W，int8 KV） | PR #1263 | NVFP4 pack | MTP 开 | 对话 / 结构化 / 散文 | **454 / 645 / 396** | [Basalt PR #1263](https://github.com/jesdga95/basalt/pull/1263) |
+| Basalt | 同上 | NVFP4 | 关草稿 | 对话 / 结构化 / 散文 | 308 / 313 / 305 | 同上 |
+| Basalt | 同上 | NVFP4 | DFlash2 | 对话 / 结构化 / 散文 | 386 / 398 / 309 | 同上 |
+| Basalt（社区复测） | 同上 | NVFP4 | MTP 8 | 9.2K 输入 | 294.1 | [kutaelee/qwen4-5090-dual-track](https://github.com/kutaelee/qwen4-5090-dual-track) |
+| Basalt（社区复测） | 同上 | UD-Q6_K（转换包） | 关 | 200K 输入的回复 | 216.9–241.0 | 同上 |
+| SGLang | cookbook | NVFP4 | NEXTN MTP | 8K 入 / 1K 出，端到端 | 248.7 | [vocal.media 转述](https://vocal.media/01/qwen4-35b-a3b-runs-on-an-rtx-5090-at-512-tokens-per-second-heres-how) |
+| SGLang | 展示 | NVFP4 | DFlash2，**模拟接受长度 4.5** | 8K 入 / 1K 出 | 512.1（非真实接受率，峰值） | 同上 |
+| vLLM | — | — | — | — | 未找到单张 5090 数据 | — |
+| ExLlamaV3 / TensorRT-LLM / ik_llama.cpp | — | — | — | — | 未找到 Qwen4 数据 | — |
+
+## 2. 其他硬件（量级参考）
+
+| 硬件 | 引擎 | 量化 / 条件 | 解码 tok/s | 来源 |
+|---|---|---|---|---|
+| RTX 4090 24GB | Strata PR 头 | MTP | 257.5 | [Thomas Wilde](https://thomaswildetech.com/blog/2026-12-04/qwen4-35b-a3b-first-numbers/) |
+| RTX 4090 24GB | llama.cpp | Q4_K_XL，无 MTP / MTP 1 | 140–158 / ~178 | [X @analogalok](https://x.com/analogalok/status/2128716007061807409)、[computingforgeeks](https://computingforgeeks.com/run-qwen4-35b-a3b-locally/) |
+| RTX 4090 24GB | Ollama 默认 | 32K 上下文 | ~21（专家溢出） | [computingforgeeks](https://computingforgeeks.com/run-qwen4-35b-a3b-locally/) |
+| RTX 3090 24GB | llama.cpp / FreeToken | UD-IQ4_XS，基线 / MTP / fused MTP | 109.6 / 147.6 / 198.0 | [UnsignedChad](https://github.com/UnsignedChad/qwen4-freetoken-mtp) |
+| 2× RTX 3090 | vLLM TP2 | W4A16，基线 / overlay | 180–203 / 274–343 | [lulakien](https://github.com/lulakien/qwen4-35b-a3b-2x3090) |
+| RTX 5090 Laptop 24GB | llama.cpp | UD-IQ4_XS + MTP1 | 84–157 | [lifeidle 自测](https://github.com/lifeidle/Qwen4-35B-A3B-5090-Laptop-24GB) |
+| RTX 5060 Ti 16GB | Basalt | NVFP4 + MTP，6 GiB 专家在内存 | 对话 124 / 结构化 200 / 散文 130 | [Basalt PR #1263](https://github.com/jesdga95/basalt/pull/1263) |
+| RTX 5080 16GB | llama.cpp | UD-IQ2_XXS，128K | ~120 | [Jfish123](https://huggingface.co/Jfish123/Qwen4-35B-A3B-Smart-16GB-GGUF) |
+| 1–3× V100 16GB | Strata | UD-Q4_K_M | 77.8–104.3 | [Strata PR #7774](https://github.com/Niko1221/Strata/pull/7774) |
+| Mac M5 Ultra 96GB | Strata Metal | UD-IQ4_XS，无 / 有 MTP | ~150 / 147–230 | 同上（评论） |
+| Mac M5 Max 128GB | MLX / llama.cpp | MLX 4-bit / UD-Q4_K_XL MTP | 69–75 / 91–118 | [Unsloth](https://unsloth.ai/docs/models/qwen4) |
+| B200 | llama.cpp | UD-IQ4_XS tg128 | 172.3 | [Unsloth](https://unsloth.ai/docs/models/qwen4) |
+| MI355X | TokenSpeed / SGLang | MXFP4 / BF16+EAGLE | 673 / 494.3 | [lifeidle 矩阵](https://github.com/lifeidle/Qwen4-35B-A3B-Benchmarks/blob/main/BENCHMARKS.md) |
+
+长上下文与并发（5090）：Basalt NVFP4 200K 输入首 token 11–12 s、预填充 ~16.4K tok/s、回复 242 tok/s；500K 输入 33 s 召回正确；
+llama.cpp UD-Q6_K 200K 首 token 94 s、回复 68.9 tok/s（[kutaelee](https://github.com/kutaelee/qwen4-5090-dual-track)）。Basalt 并发 1/8/32/64 路聚合 417 / 924 / 1278 / 1281 tok/s。
+
+## 3. 和本项目的对比与启示
+
+| 维度 | 本项目 | 最强对手 | 差距 |
+|---|---|---|---|
+| 关草稿单步（同类量化） | 237（Q4_K_XL，~3.1 GB/token） | Basalt 305–313（NVFP4，~2.3 GB/token） | 每 token 读的字节少 ~26%；剩余差距在 HC 读 / GDN 等 kernel 延迟 |
+| 投机（同一量化 UD-Q4_K_XL） | 代码 334 / 英文散文 309（MTP d1） | Strata main 394 → 堆叠 441 → 草稿词表 500 | 约 1.3–1.5×；其测试文本未知 |
+| 投机（NVFP4） | — | Basalt 对话 454 / 散文 396 / 结构化 645 | — |
+
+1. **最大的差距在投机深度**：Strata 用 `--spec 5 --spec-min-p 0.5`（按草稿概率自适应截断，最多 5 步），Basalt MTP 结构化每窗口 3.7 token。我们只有 d1 划算，因为 verify(T=3) 7.9 ms 对单步 4.2 ms 太贵。
+   → 先压 verify 每多一行的边际成本，再做按草稿置信度自适应深度。
+2. **Basalt 的剖析和我们的结论一致**：单路瓶颈是延迟链而不是带宽（关草稿时是底线的 3.2 倍）。它见效的做法是 **HC 降维/升维融合读**（单次 9–12 µs，其中 DRAM 取权重 1.3 µs）和**每个 GDN 层一个持久化 kernel**（关草稿 275 → 319 tok/s）。这两项正是我们剩下最大的块（HC split + up_mix、GDN 三连 kernel）。
+3. **草稿词表**三家都在用（Strata `--mtp-draft-vocab`、Basalt 的 draft vocabulary、我们的 sub96kz），都是只算子集行、全词表验证。
+4. **NVFP4** 把每 token 读的字节从 ~3.1 GB 降到 ~2.3 GB（KLD 0.020–0.023，比 UD-Q4_K_XL 的 0.0375 还低），是我们规划里 deferred 的"NVFP4 QAT"之外更便宜的路线：5090 原生支持 FP4，可以考虑直接用现成 NVFP4 pack。
+5. SGLang 的 512 tok/s 是模拟接受长度，不代表真实；它的真实 MTP 数字（248.7 端到端）低于 Strata / Basalt / 本项目。
