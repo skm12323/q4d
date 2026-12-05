@@ -19,6 +19,8 @@ using namespace q4d;
 namespace {
 
 constexpr int MAX_T = 8;
+constexpr int UNION_SLOTS = 4 * TOPK;
+constexpr float UNWRITTEN = -12345.f;
 
 template <class T> struct DeviceBuffer {
     T* p = nullptr;
@@ -99,7 +101,7 @@ struct JobSpec { WView w; int input = 0, slot = -1; };
 struct Workload {
     const char* name;
     std::vector<JobSpec> jobs;
-    bool norm = false, scale = false;
+    bool norm = false, scale = false, union_table = false;
 };
 
 // 在计时前读写超过 L2 大小的独立缓冲，避免小矩阵被当成 DRAM 带宽。
@@ -132,26 +134,36 @@ void quantize_reference(const std::vector<float>& x, std::vector<Q8_1Block>& qx,
 }
 
 bool run_case(const Workload& c, int passes, uint4* cold, size_t ncold, int sms, cudaStream_t st) {
-    const int njobs = (int) c.jobs.size();
+    const int njobs = (int) c.jobs.size(), max_t = c.union_table ? 4 : MAX_T;
+    std::vector<int32_t> ids{3, 223, 91, 35, 149, 61, 11, 191};
+    if (c.union_table) {
+        // 每 8 槽取 5 个，20 个不同专家与 12 个空槽交错。
+        ids.assign(UNION_SLOTS, -1);
+        for (int u = 0; u < UNION_SLOTS; ++u) {
+            if (u % 8 < 5) ids[u] = (37 * u + 3) % N_EXPERT;
+        }
+    }
     size_t weight_bytes = 0, ny = 0;
+    bool routed = false;
     std::vector<int> dims;
     std::vector<size_t> y_offset;
     for (const auto& j : c.jobs) {
         if (j.input == (int) dims.size()) dims.push_back(j.w.in);
         y_offset.push_back(ny);
-        ny += MAX_T * (size_t) j.w.out;
-        weight_bytes += j.w.mat_bytes;
+        ny += max_t * (size_t) j.w.out;
+        if (j.slot < 0 || ids[j.slot] >= 0) weight_bytes += j.w.mat_bytes;
+        routed |= j.slot >= 0;
     }
     std::vector<size_t> x_offset;
     size_t nx = 0;
     for (int in : dims) {
         x_offset.push_back(nx);
-        nx += MAX_T * (size_t) in;
+        nx += max_t * (size_t) in;
     }
 
     std::mt19937 rng(123);
     std::uniform_real_distribution<float> dist(-1.f, 1.f);
-    std::vector<float> x(nx), qdq(nx), x3(MAX_T * HC * 8), scales(MAX_T * TOPK);
+    std::vector<float> x(nx), qdq(nx), x3(max_t * HC * 8), scales(max_t * ids.size());
     for (float& v : x) v = dist(rng);
     for (float& v : x3) v = 64.f + 32.f * dist(rng);
     for (float& v : scales) v = 0.125f + 0.0625f * dist(rng);
@@ -162,7 +174,6 @@ bool run_case(const Workload& c, int passes, uint4* cold, size_t ncold, int sms,
         x[off + 33] = 0.5f;
         x[off + 34] = -0.5f;
     }
-    const std::vector<int32_t> ids{3, 223, 91, 35, 149, 61, 11, 191};
     DeviceBuffer<float> dx(nx), dq(nx), dy(ny), d_single(ny), d_ref(ny), d_x3(x3.size()), d_scales(scales.size());
     DeviceBuffer<Q8_1Block> d_qx(nx / 32);
     DeviceBuffer<int32_t> d_ids(ids.size());
@@ -171,13 +182,14 @@ bool run_case(const Workload& c, int passes, uint4* cold, size_t ncold, int sms,
     upload(d_x3.p, x3);
     upload(d_scales.p, scales);
     upload(d_ids.p, ids);
-    Q4D_CK(cudaMemset(dy.p, 0, ny * sizeof(float)));
+    std::vector<float> out(ny, UNWRITTEN);
+    if (c.union_table) upload(d_single.p, out);
 
     std::vector<Q8_1Block> expected(nx / 32), got(nx / 32);
     quantize_reference(x, expected, qdq);
     for (size_t i = 0; i < dims.size(); ++i) {
         const size_t off = x_offset[i];
-        gemv2_quantize(dx.p + off, d_qx.p + off / 32, dims[i], MAX_T, st);
+        gemv2_quantize(dx.p + off, d_qx.p + off / 32, dims[i], max_t, st);
     }
     Q4D_CK(cudaGetLastError());
     Q4D_CK(cudaStreamSynchronize(st));
@@ -200,13 +212,20 @@ bool run_case(const Workload& c, int passes, uint4* cold, size_t ncold, int sms,
         j.a.x = dx.p + x_offset[spec.input];
         j.qx = d_qx.p + x_offset[spec.input] / 32;
         j.a.y = dy.p + y_offset[i];
+        if (c.union_table) j.y_stride = spec.w.out;
         if (spec.slot >= 0) {
             j.a.mat_ids = d_ids.p;
             j.a.mat_slot = spec.slot;
+            j.skip_neg = c.union_table;
             if (c.scale) {
-                j.a.y_scale = d_scales.p;
-                j.a.y_scale_idx = spec.slot;
-                j.y_scale_stride = TOPK;
+                if (c.union_table) {
+                    j.a.y_scale = d_scales.p + spec.slot * max_t;
+                    j.y_scale_stride = 1;
+                } else {
+                    j.a.y_scale = d_scales.p;
+                    j.a.y_scale_idx = spec.slot;
+                    j.y_scale_stride = TOPK;
+                }
             }
         }
         if (c.norm) {
@@ -218,9 +237,9 @@ bool run_case(const Workload& c, int passes, uint4* cold, size_t ncold, int sms,
         blocks += gemv2_blocks(j);
     }
 
-    // 同一列单独运算一次，再走 M1 row_dot 的 QDQ 参考。
+    // 同一列单独运算一次，另算旧 GEMV2 与 M1 row_dot 的 QDQ 参考。
     std::vector<Gemv2Args> singles = jobs;
-    for (int t = 0; t < MAX_T; ++t) {
+    for (int t = 0; t < max_t; ++t) {
         for (int i = 0; i < njobs; ++i) {
             const Gemv2Args& j = jobs[i];
             Gemv2Args& s = singles[i];
@@ -229,6 +248,18 @@ bool run_case(const Workload& c, int passes, uint4* cold, size_t ncold, int sms,
             s.qx = j.qx + t * (j.a.w.in / 32);
             if (j.a.x3) s.a.x3 = j.a.x3 + t * j.x3_stride;
             if (j.a.y_scale) s.a.y_scale = j.a.y_scale + t * j.y_scale_stride;
+            const int slot = c.jobs[i].slot;
+            if (slot >= 0) {
+                if (ids[slot] < 0) continue;
+                // 直接指向同一专家的单矩阵视图，走原分块与原读取路径。
+                Gemv2Args legacy = s;
+                legacy.a.w.p += (size_t) ids[slot] * legacy.a.w.mat_bytes;
+                legacy.a.w.n_mat = 1;
+                legacy.a.mat_ids = nullptr;
+                legacy.skip_neg = 0;
+                legacy.a.y = dy.p + y_offset[i] + (size_t) t * j.a.w.out;
+                gemv2(legacy, 1, st);
+            }
             GemvArgs ref = s.a;
             ref.x = dq.p + x_offset[c.jobs[i].input] + (size_t) t * j.a.w.in;
             ref.y = d_ref.p + y_offset[i] + (size_t) t * j.a.w.out;
@@ -238,9 +269,11 @@ bool run_case(const Workload& c, int passes, uint4* cold, size_t ncold, int sms,
         gemv2_batch(d_jobs.p, njobs, blocks, 1, st);
         Q4D_CK(cudaStreamSynchronize(st));
     }
-    std::vector<float> single(ny), ref(ny), out(ny);
+    std::vector<float> single(ny), ref(ny), legacy(routed ? ny : 0);
     download(single, d_single.p);
     download(ref, d_ref.p);
+    if (routed) download(legacy, dy.p);
+    upload(dy.p, out);
     upload(d_jobs.p, jobs);
 
     cudaEvent_t e0, e1;
@@ -248,18 +281,26 @@ bool run_case(const Workload& c, int passes, uint4* cold, size_t ncold, int sms,
     Q4D_CK(cudaEventCreate(&e1));
     bool ok = true;
     float t1 = 0.f;
-    for (int t = 1; t <= MAX_T; ++t) {
+    for (int t = 1; t <= max_t; ++t) {
         gemv2_batch(d_jobs.p, njobs, blocks, t, st);
         Q4D_CK(cudaGetLastError());
         Q4D_CK(cudaStreamSynchronize(st));
         download(out, dy.p);
 
         double rel = 0.0, max_abs = 0.0;
-        bool bits = true;
+        bool bits = true, legacy_bits = true, skipped = true;
         for (int i = 0; i < njobs; ++i) {
             const int rows = jobs[i].a.w.out;
             const size_t off = y_offset[i];
-            bits &= std::memcmp(out.data() + off, single.data() + off, t * (size_t) rows * sizeof(float)) == 0;
+            const int slot = c.jobs[i].slot;
+            if (slot >= 0 && ids[slot] < 0) {
+                for (size_t k = off; k < off + max_t * (size_t) rows; ++k)
+                    skipped &= out[k] == UNWRITTEN && single[k] == UNWRITTEN;
+                continue;
+            }
+            const size_t bytes = t * (size_t) rows * sizeof(float);
+            bits &= std::memcmp(out.data() + off, single.data() + off, bytes) == 0;
+            if (slot >= 0) legacy_bits &= std::memcmp(out.data() + off, legacy.data() + off, bytes) == 0;
             for (int col = 0; col < t; ++col) {
                 double err2 = 0.0, ref2 = 0.0;
                 for (int r = 0; r < rows; ++r) {
@@ -274,9 +315,12 @@ bool run_case(const Workload& c, int passes, uint4* cold, size_t ncold, int sms,
                 else rel = std::max(rel, std::sqrt(rel2));
             }
         }
-        ok &= bits && rel <= 1e-4;
-        if (t & (t - 1)) {
-            if (!bits || rel > 1e-4) std::printf("T=%d FAILED: rel_L2 %.3g bits %s\n", t, rel, bits ? "OK" : "FAIL");
+        const bool correct = bits && legacy_bits && skipped && rel <= 1e-4;
+        ok &= correct;
+        if ((t & (t - 1)) && !(routed && t == 3)) {
+            if (!correct)
+                std::printf("T=%d FAILED: rel_L2 %.3g bits %s legacy bits %s skipped %s\n",
+                            t, rel, bits ? "OK" : "FAIL", legacy_bits ? "OK" : "FAIL", skipped ? "OK" : "FAIL");
             continue;
         }
 
@@ -294,14 +338,17 @@ bool run_case(const Workload& c, int passes, uint4* cold, size_t ncold, int sms,
         std::sort(times.begin(), times.end());
         const float ms = times[times.size() / 2];
         if (t == 1) t1 = ms;
-        std::printf("  T=%d  %8.2f us  %5.3f TB/s  vs %dxT1 %4.2fx  rel_L2 %.3g  max_abs %.3g  bits %s\n",
+        std::printf("  T=%d  %8.2f us  %5.3f TB/s  vs %dxT1 %4.2fx  rel_L2 %.3g  max_abs %.3g  bits %s",
                     t, ms * 1000.f, weight_bytes / (ms * 1e9), t, t * t1 / ms, rel, max_abs, bits ? "OK" : "FAIL");
+        if (routed) std::printf("  legacy bits %s", legacy_bits ? "OK" : "FAIL");
+        if (c.union_table) std::printf("  skipped %s", skipped ? "OK" : "FAIL");
+        std::printf("\n");
     }
     Q4D_CK(cudaEventDestroy(e0));
     Q4D_CK(cudaEventDestroy(e1));
 
-    if (c.scale) {
-        // 检查路由缩放后的累加、r0 行切片和显式输出 stride。
+    if (routed) {
+        // 检查累加、r0 行切片和显式输出 stride（down 另带路由缩放）。
         Gemv2Args sliced = jobs.front();
         const int rows = sliced.a.w.out;
         sliced.a.r0 = 1;
@@ -309,21 +356,21 @@ bool run_case(const Workload& c, int passes, uint4* cold, size_t ncold, int sms,
         sliced.a.y = dy.p + 1;
         sliced.a.mode = 1;
         sliced.y_stride = rows;
-        std::vector<float> init(MAX_T * rows, 0.75f);
+        std::vector<float> init(max_t * rows, 0.75f);
         upload(dy.p, init);
-        gemv2(sliced, MAX_T, st);
+        gemv2(sliced, max_t, st);
         Q4D_CK(cudaGetLastError());
         Q4D_CK(cudaStreamSynchronize(st));
         download(init, dy.p);
         bool accum = true;
-        for (int t = 0; t < MAX_T; ++t) {
+        for (int t = 0; t < max_t; ++t) {
             for (int r = 0; r < rows; ++r) {
                 const int i = t * rows + r;
                 const float want = r == 0 || r == rows - 1 ? 0.75f : 0.75f + single[i];
                 accum &= std::memcmp(&init[i], &want, sizeof(float)) == 0;
             }
         }
-        std::printf("  scaled accumulate / row slice %s\n", accum ? "OK" : "FAIL");
+        std::printf("  %saccumulate / row slice %s\n", c.scale ? "scaled " : "", accum ? "OK" : "FAIL");
         ok &= accum;
     }
     return ok;
@@ -333,7 +380,8 @@ bool run_case(const Workload& c, int passes, uint4* cold, size_t ncold, int sms,
 
 int main(int argc, char** argv) try {
     if (argc < 2 || argc > 4) {
-        std::fprintf(stderr, "usage: %s shard1.gguf [passes=20] [gate_up|down|gdn|hc_down|hc_up|out_proj|lm_head]\n", argv[0]);
+        std::fprintf(stderr, "usage: %s shard1.gguf [passes=20] "
+                             "[gate_up|down|gate_up_union|down_union|gdn|hc_down|hc_up|out_proj|lm_head]\n", argv[0]);
         return 1;
     }
     const int passes = argc > 2 ? std::stoi(argv[2]) : 20;
@@ -358,24 +406,31 @@ int main(int argc, char** argv) try {
         cases.push_back({name, {}});
         return true;
     };
-    if (select("gate_up")) {
-        const auto w = tensors.layer({{"ffn_gate_exps.weight", Q4_K, 2048, 512, N_EXPERT},
-                                      {"ffn_up_exps.weight", Q4_K, 2048, 512, N_EXPERT},
-                                      {"ffn_gate_shexp.weight", Q8_0, 2048, 512},
-                                      {"ffn_up_shexp.weight", Q8_0, 2048, 512}});
-        for (int k = 0; k < TOPK; ++k) {
-            cases.back().jobs.push_back({w[0], 0, k});
-            cases.back().jobs.push_back({w[1], 0, k});
+    for (bool union_table : {false, true}) {
+        const int slots = union_table ? UNION_SLOTS : TOPK;
+        if (select(union_table ? "gate_up_union" : "gate_up")) {
+            const auto w = tensors.layer({{"ffn_gate_exps.weight", Q4_K, 2048, 512, N_EXPERT},
+                                          {"ffn_up_exps.weight", Q4_K, 2048, 512, N_EXPERT},
+                                          {"ffn_gate_shexp.weight", Q8_0, 2048, 512},
+                                          {"ffn_up_shexp.weight", Q8_0, 2048, 512}});
+            Workload& c = cases.back();
+            c.union_table = union_table;
+            for (int k = 0; k < slots; ++k) {
+                c.jobs.push_back({w[0], 0, k});
+                c.jobs.push_back({w[1], 0, k});
+            }
+            c.jobs.push_back({w[2]});
+            c.jobs.push_back({w[3]});
         }
-        cases.back().jobs.push_back({w[2]});
-        cases.back().jobs.push_back({w[3]});
-    }
-    if (select("down")) {
-        const auto w = tensors.layer({{"ffn_down_exps.weight", Q5_K, 512, 2048, N_EXPERT},
-                                      {"ffn_down_shexp.weight", Q8_0, 512, 2048}});
-        for (int k = 0; k < TOPK; ++k) cases.back().jobs.push_back({w[0], k, k});
-        cases.back().jobs.push_back({w[1], TOPK});
-        cases.back().scale = true;
+        if (select(union_table ? "down_union" : "down")) {
+            const auto w = tensors.layer({{"ffn_down_exps.weight", Q5_K, 512, 2048, N_EXPERT},
+                                          {"ffn_down_shexp.weight", Q8_0, 512, 2048}});
+            Workload& c = cases.back();
+            c.union_table = union_table;
+            c.scale = true;
+            for (int k = 0; k < slots; ++k) c.jobs.push_back({w[0], k, k});
+            c.jobs.push_back({w[1], slots});
+        }
     }
     if (select("gdn")) {
         const auto w = tensors.layer({{"attn_qkv_gate.weight", Q8_0, 2048, 12288}, {"ssm_beta_alpha.weight", Q8_0, 2048, 64}});
