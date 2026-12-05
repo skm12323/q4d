@@ -111,8 +111,65 @@ template <bool MR> __global__ void __launch_bounds__(32 * GEMV_WARPS) gemv_hc_sp
     if (lane == 0) P[s * a.w.out + r] = acc + red[warp + 1];
 }
 
+template <int T> __global__ void __launch_bounds__(32 * GEMV_WARPS)
+gemv_hc_split_rows(WView w, const float* x, float* P, size_t xs, size_t ps) {
+    constexpr int WPR = 2, RPB = GEMV_WARPS / WPR, RouteBytes = N_EMBD / 32 * 34;
+    const int s = blockIdx.y, r0 = blockIdx.x * RPB;
+    for (int offset = threadIdx.x * 128; offset < RPB * RouteBytes; offset += blockDim.x * 128) {
+        const int r = r0 + offset / RouteBytes;
+        if (r < w.out) {
+            const uint8_t* p = w.p + r * w.row_bytes + s * RouteBytes + offset % RouteBytes;
+            asm volatile("prefetch.global.L2 [%0];" :: "l"(p));
+        }
+    }
+    pdl_sync();
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int r = r0 + warp / WPR, part = warp % WPR;
+    __shared__ float red[T][GEMV_WARPS];
+    float acc[T] = {};
+    if (r < w.out) {
+        const uint8_t* row = w.p + r * w.row_bytes + s * RouteBytes;
+        const float* route = x + s * N_EMBD;
+#pragma unroll 4
+        for (int b = part; b < N_EMBD / 32; b += WPR) {
+            const float weight = q8_weight(row + b * 34, lane);
+#pragma unroll
+            for (int t = 0; t < T; ++t) acc[t] += weight * route[t * xs + b * 32 + lane];
+        }
+#pragma unroll
+        for (int t = 0; t < T; ++t) acc[t] = warp_sum(acc[t]);
+    }
+    if (lane == 0) {
+#pragma unroll
+        for (int t = 0; t < T; ++t) red[t][warp] = acc[t];
+    }
+    __syncthreads();
+    if (lane == 0 && part == 0 && r < w.out) {
+#pragma unroll
+        for (int t = 0; t < T; ++t) P[t * ps + s * w.out + r] = acc[t] + red[t][warp + 1];
+    }
+}
+
+bool hc_shared_rows_enabled() {
+    static const bool legacy = [] {
+        const char* env = std::getenv("Q4D_HC_LEGACY_ROWS");
+        return env && env[0] == '1';
+    }();
+    return !legacy;
+}
+
 void gemv_hc_split(const GemvArgs& a, float* P, cudaStream_t st, int rows, size_t x_stride, size_t p_stride) {
-    q4d_launch(rows > 1 ? gemv_hc_split_kernel<true> : gemv_hc_split_kernel<false>, dim3((a.w.out + 3) / 4, HC, rows), 32 * GEMV_WARPS, 0, st, a, P, x_stride, p_stride);
+    const dim3 tile((a.w.out + 3) / 4, HC);
+    if (rows == 1) {
+        q4d_launch(gemv_hc_split_kernel<false>, tile, 32 * GEMV_WARPS, 0, st, a, P, x_stride, p_stride);
+        return;
+    }
+    if (rows >= 2 && rows <= 4 && hc_shared_rows_enabled()) {
+        const auto kernel = rows == 2 ? gemv_hc_split_rows<2> : rows == 3 ? gemv_hc_split_rows<3> : gemv_hc_split_rows<4>;
+        q4d_launch(kernel, tile, 32 * GEMV_WARPS, 0, st, a.w, a.x, P, x_stride, p_stride);
+        return;
+    }
+    q4d_launch(gemv_hc_split_kernel<true>, dim3(tile.x, tile.y, rows), 32 * GEMV_WARPS, 0, st, a, P, x_stride, p_stride);
 }
 
 void gemv_batch(const GemvArgs* d_jobs, int n_jobs, int max_blocks, cudaStream_t st, int smem_floats) {

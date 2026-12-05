@@ -1,6 +1,7 @@
 #include "launch.cuh"
 #include "kernels.cuh"
-#include <cuda_fp16.h>
+#include "gemv.cuh"
+#include <cuda/atomic>
 #include <cmath>
 
 namespace q4d {
@@ -86,16 +87,7 @@ __global__ void k_hc_lo_ss(const float* P, int rows, const float* ss, float* lo,
         if (i < HC_LR) lo[i] = silu(x * (1.f / HC));
     }
 }
-template <bool MR> __global__ void __launch_bounds__(1024) k_hc_up_mix(const uint8_t* W, size_t row_bytes, const float* P, int rows,
-                                                    const float* ss, const float* xw, float* mixed, float* v, Q8_1Block* qm,
-                                                    HcRows ro) {
-    if constexpr (MR) {   // 多行（M3 verify）：blockIdx.y = 行；T=1 实例不含这段
-        const size_t y = blockIdx.y;
-        P += y * ro.P; ss += y * ro.ss; xw += y * ro.xw; mixed += y * ro.mixed; v += y * ro.v;
-        if (qm) qm += y * ro.qm;
-    }
-    // 权重不依赖上游：先预取本块 128 行
-    const int d0 = blockIdx.x * 32;
+__device__ __forceinline__ void hc_prefetch_up(const uint8_t* W, size_t row_bytes, int d0) {
     for (int i = threadIdx.x; i < 128; i += blockDim.x) {
         const int s = i / 32, d = d0 + i % 32;
         const char* p = (const char*) (W + (size_t) (s * N_EMBD + d) * row_bytes);
@@ -103,6 +95,18 @@ template <bool MR> __global__ void __launch_bounds__(1024) k_hc_up_mix(const uin
         asm volatile("prefetch.global.L2 [%0];" :: "l"(p + 128));
         asm volatile("prefetch.global.L2 [%0];" :: "l"(p + 256));
     }
+}
+
+template <bool MR> __global__ void __launch_bounds__(1024) k_hc_up_mix(const uint8_t* W, size_t row_bytes, const float* P, int rows,
+                                                    const float* ss, const float* xw, float* mixed, float* v, Q8_1Block* qm,
+                                                    HcRows ro) {
+    if constexpr (MR) {
+        const size_t y = blockIdx.y;
+        P += y * ro.P; ss += y * ro.ss; xw += y * ro.xw; mixed += y * ro.mixed; v += y * ro.v;
+        if (qm) qm += y * ro.qm;
+    }
+    const int d0 = blockIdx.x * 32;
+    hc_prefetch_up(W, row_bytes, d0);
     pdl_sync();
     __shared__ float sc[HC];
     __shared__ float lo[HC_LR];
@@ -143,6 +147,202 @@ template <bool MR> __global__ void __launch_bounds__(1024) k_hc_up_mix(const uin
     if (qm) {
         __syncthreads();
         if (warp == 0) quant_warp_q8_1(mo[lane], qm + blockIdx.x);
+    }
+}
+
+__device__ __forceinline__ float hc_scaled_dot(const float* P, int rows, int i, const float* sc) {
+    float x = 0.f;
+#pragma unroll
+    for (int s = 0; s < HC; ++s) x += sc[s] * P[s * rows + i];
+    return x;
+}
+
+template <int T> __global__ void __launch_bounds__(1024)
+k_hc_up_mix_rows(const uint8_t* W, size_t row_bytes, const float* P, int rows,
+                 const float* ss, const float* xw, float* mixed, float* v, Q8_1Block* qm, HcRows ro) {
+    const int d0 = blockIdx.x * 32;
+    hc_prefetch_up(W, row_bytes, d0);
+    pdl_sync();
+    __shared__ float sc[T][HC], lo[T][HC_LR], mo[T][32];
+    const int tid = threadIdx.x;
+    if (tid < T * HC) sc[tid / HC][tid % HC] = hc_rms_scale(ss + (tid / HC) * ro.ss, tid % HC);
+    __syncthreads();
+    if (tid < T * HC_LR) {
+        const int t = tid / HC_LR, i = tid % HC_LR;
+        const float* pt = P + t * ro.P;
+        const float x = hc_scaled_dot(pt, rows, i, sc[t]);
+        lo[t][i] = silu(x * (1.f / HC));
+        if (blockIdx.x == 0) {
+            v[t * ro.v + i] = x;
+            if (i < rows - HC_LR) v[t * ro.v + HC_LR + i] = hc_scaled_dot(pt, rows, HC_LR + i, sc[t]);
+        }
+    }
+    __syncthreads();
+    const int warp = tid / 32, lane = tid % 32, d = d0 + warp;
+    float m[T] = {};
+#pragma unroll
+    for (int s = 0; s < HC; ++s) {
+        const int i = s * N_EMBD + d;
+        const uint8_t* row = W + i * row_bytes;
+        float g[T] = {};
+#pragma unroll
+        for (int b = 0; b < HC_LR / 32; ++b) {
+            const float weight = q8_weight(row + b * 34, lane);
+#pragma unroll
+            for (int t = 0; t < T; ++t) g[t] += weight * lo[t][b * 32 + lane];
+        }
+#pragma unroll
+        for (int t = 0; t < T; ++t) m[t] += xw[t * ro.xw + i] * sc[t][s] * sigm(warp_sum(g[t]));
+    }
+    if (lane == 0) {
+#pragma unroll
+        for (int t = 0; t < T; ++t) mixed[t * ro.mixed + d] = mo[t][warp] = m[t] * (1.f / HC);
+    }
+    if (qm) {
+        __syncthreads();
+        if (warp < T) quant_warp_q8_1(mo[warp][lane], qm + warp * ro.qm + blockIdx.x);
+    }
+}
+
+constexpr int HC_FUSE_D = 16, HC_FUSE_THREADS = HC_FUSE_D * 32;
+constexpr int HC_FUSE_TILES = N_EMBD / HC_FUSE_D, HC_FUSE_GROUP = 16;
+constexpr int HC_FUSE_GROUPS = HC_FUSE_TILES / HC_FUSE_GROUP;
+constexpr int HC_UP_ROW_BYTES = HC_LR / 32 * 34;
+constexpr unsigned long long HC_FUSE_ARRIVE = 1ull << HC_FUSE_GROUP;
+constexpr unsigned long long HC_FUSE_READY = 1ull << 32;
+constexpr unsigned long long HC_FUSE_RETIRED = HC_FUSE_ARRIVE - 1;
+static_assert(HC_FUSE_TILES * 2 == HC_LR && HC_FUSE_THREADS / 32 == 2 * HC * 2);
+static_assert(HC_UP_ROW_BYTES % sizeof(uint4) == 0);
+
+using HcAtomic = cuda::atomic_ref<unsigned, cuda::thread_scope_device>;
+using HcGroupAtomic = cuda::atomic_ref<unsigned long long, cuda::thread_scope_device>;
+
+// The two warps for each (row, route) see the same even/odd Q8 blocks as split-K.
+__device__ __forceinline__ void hc_fused_down(const WView& down, const float* xw, int r0,
+                                              float* partial, const float* sc, float* v, float* lo) {
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int r = r0 + warp / (HC * 2), s = (warp / 2) % HC;
+    const uint8_t* row = down.p + r * down.row_bytes + s * (N_EMBD / 32 * 34);
+    const float acc = row_dot(row, WType::Q8_0, N_EMBD, xw + s * N_EMBD, lane, warp % 2, 2);
+    if (lane == 0) partial[warp] = acc;
+    __syncthreads();
+    if (threadIdx.x < 2) {
+        const int i = threadIdx.x;
+        float x = 0.f;
+#pragma unroll
+        for (int route = 0; route < HC; ++route) {
+            const int w = (i * HC + route) * 2;
+            const float p = partial[w] + partial[w + 1];
+            x += sc[route] * p;
+        }
+        v[r0 + i] = x;
+        if (r0 < HC_LR) lo[r0 + i] = silu(x * (1.f / HC));
+    }
+}
+
+// A 16-channel tile has one warp per channel. The second half to publish mixed[]
+// runs the original 32-lane quantizer on both halves and clears their rendezvous bit.
+template <bool Staged> __device__ __forceinline__ void hc_fused_up(
+    const uint8_t* W, const uint8_t* weights, int tile, const float* sc, const float* lo,
+    const float* xw, float* mixed, Q8_1Block* qm, HcFuseScratch* scratch, bool& quantize) {
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int d = tile * HC_FUSE_D + warp;
+    float m = 0.f;
+#pragma unroll
+    for (int s = 0; s < HC; ++s) {
+        const int i = s * N_EMBD + d;
+        const uint8_t* row = Staged ? weights + (s * HC_FUSE_D + warp) * HC_UP_ROW_BYTES : W + i * HC_UP_ROW_BYTES;
+        float g = 0.f;
+#pragma unroll
+        for (int b = 0; b < HC_LR / 32; ++b) g += q8_weight(row + b * 34, lane) * lo[b * 32 + lane];
+        m += xw[i] * sc[s] * sigm(warp_sum(g));
+    }
+    if (lane == 0) mixed[d] = m * (1.f / HC);
+    if (qm) {
+        const int pair = tile / 2;
+        __syncthreads();
+        if (threadIdx.x == 0)
+            quantize = HcAtomic(scratch->quant_pairs[pair]).fetch_xor(1, cuda::memory_order_acq_rel) != 0;
+        __syncthreads();
+        if (warp == 0 && quantize) quant_warp_q8_1(mixed[pair * 32 + lane], qm + pair);
+        __syncthreads();  // The recovery path can immediately reuse quantize.
+    }
+}
+
+__global__ void __launch_bounds__(HC_FUSE_THREADS) k_hc_mix_fused(
+    WView down, const uint8_t* up, const float* ss, const float* xw, float* mixed, float* v,
+    Q8_1Block* qm, HcFuseScratch* scratch) {
+    constexpr int TileVecs = HC_FUSE_D * HC_UP_ROW_BYTES / sizeof(uint4);
+    __shared__ __align__(16) uint8_t weights[HC * TileVecs * sizeof(uint4)];
+    __shared__ float sc[HC], partial[HC_FUSE_D], inject_partial[HC_FUSE_D], lo[HC_LR];
+    __shared__ unsigned retired[HC_FUSE_GROUPS];
+    __shared__ bool last, active, quantize;
+    const int tid = threadIdx.x, tile = blockIdx.x, group = tile / HC_FUSE_GROUP;
+    // Each route's contiguous 16-row slice is 16-byte aligned. Stage only immutable
+    // up weights before the PDL wait and overlap their transfer with down.
+    for (int i = tid; i < HC * TileVecs; i += HC_FUSE_THREADS) {
+        const int s = i / TileVecs;
+        const uint8_t* src = up + (s * N_EMBD + tile * HC_FUSE_D) * HC_UP_ROW_BYTES + (i % TileVecs) * sizeof(uint4);
+        const unsigned dst = static_cast<unsigned>(__cvta_generic_to_shared(weights + i * sizeof(uint4)));
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(dst), "l"(src) : "memory");
+    }
+    asm volatile("cp.async.commit_group;" ::: "memory");
+    pdl_sync();
+    if (tid < HC) sc[tid] = hc_rms_scale(ss, tid);
+    hc_fused_down(down, xw, tile * 2, partial, sc, v, scratch->lo);
+    if (down.out > HC_LR && tile < HC / 2)
+        hc_fused_down(down, xw, HC_LR + tile * 2, inject_partial, sc, v, scratch->lo);
+    asm volatile("cp.async.wait_group 0;" ::: "memory");
+    __syncthreads();
+
+    HcGroupAtomic state(scratch->groups[group].state);
+    if (tid == 0) {
+        const auto prior = state.fetch_add(HC_FUSE_ARRIVE, cuda::memory_order_acq_rel);
+        last = ((prior >> HC_FUSE_GROUP) + 1 == HC_FUSE_GROUP) &&
+               HcAtomic(scratch->arrived_groups).fetch_add(1, cuda::memory_order_acq_rel) == HC_FUSE_GROUPS - 1;
+        active = true;
+    }
+    __syncthreads();
+    if (last) {
+        if (tid < HC_FUSE_GROUPS) {
+            HcGroupAtomic other(scratch->groups[tid].state);
+            retired[tid] = other.fetch_or(HC_FUSE_READY, cuda::memory_order_acq_rel) & HC_FUSE_RETIRED;
+        }
+    } else if (tid == 0) {
+        unsigned long long ready = state.load(cuda::memory_order_acquire);
+        for (int attempt = 0; attempt < 32 && !(ready & HC_FUSE_READY); ++attempt) {
+            __nanosleep(128);
+            ready = state.load(cuda::memory_order_acquire);
+        }
+        if (!(ready & HC_FUSE_READY)) {
+            // The RMW orders retirement against READY. The last producer takes
+            // this tile iff this CTA retires before READY is published.
+            const auto bit = 1ull << (tile % HC_FUSE_GROUP);
+            active = (state.fetch_or(bit, cuda::memory_order_acq_rel) & HC_FUSE_READY) != 0;
+        }
+    }
+    __syncthreads();
+
+    if (active) {
+        if (tid < HC_LR) lo[tid] = scratch->lo[tid];
+        __syncthreads();
+        hc_fused_up<true>(up, weights, tile, sc, lo, xw, mixed, qm, scratch, quantize);
+        if (last) {
+            // A CTA can leave while other producers are still queued. The final
+            // producer covers those up tiles, so correctness needs no residency assumption.
+            for (int g = 0; g < HC_FUSE_GROUPS; ++g) {
+                for (unsigned mask = retired[g]; mask; mask &= mask - 1) {
+                    const int missed = g * HC_FUSE_GROUP + __ffs(mask) - 1;
+                    hc_fused_up<false>(up, nullptr, missed, sc, lo, xw, mixed, qm, scratch, quantize);
+                }
+            }
+        }
+    }
+    __syncthreads();
+    if (tid == 0 && HcAtomic(scratch->finished).fetch_add(1, cuda::memory_order_acq_rel) == HC_FUSE_TILES - 1) {
+        for (int g = 0; g < HC_FUSE_GROUPS; ++g) HcGroupAtomic(scratch->groups[g].state).store(0, cuda::memory_order_relaxed);
+        HcAtomic(scratch->arrived_groups).store(0, cuda::memory_order_relaxed);
+        HcAtomic(scratch->finished).store(0, cuda::memory_order_relaxed);
     }
 }
 __global__ void k_hc_mix_out(const float* xn, const float* gate, float* mixed) {
@@ -735,7 +935,34 @@ void hc_lo_ss(const float* P, int rows, const float* ss, float* lo, float* v, cu
 }
 void hc_up_mix(const WView& up, const float* P, int rows, const float* ss, const float* xw, float* mixed, float* v, cudaStream_t st,
                Q8_1Block* qm, HcRows ro) {
-    q4d_launch(ro.n > 1 ? k_hc_up_mix<true> : k_hc_up_mix<false>, dim3(N_EMBD / 32, ro.n), 1024, 0, st, up.p, up.row_bytes, P, rows, ss, xw, mixed, v, qm, ro);
+    if (ro.n == 1) {
+        q4d_launch(k_hc_up_mix<false>, N_EMBD / 32, 1024, 0, st, up.p, up.row_bytes, P, rows, ss, xw, mixed, v, qm, ro);
+        return;
+    }
+    if (ro.n >= 2 && ro.n <= 4 && hc_shared_rows_enabled()) {
+        const auto kernel = ro.n == 2 ? k_hc_up_mix_rows<2> : ro.n == 3 ? k_hc_up_mix_rows<3> : k_hc_up_mix_rows<4>;
+        q4d_launch(kernel, N_EMBD / 32, 1024, 0, st, up.p, up.row_bytes, P, rows, ss, xw, mixed, v, qm, ro);
+        return;
+    }
+    q4d_launch(k_hc_up_mix<true>, dim3(N_EMBD / 32, ro.n), 1024, 0, st, up.p, up.row_bytes, P, rows, ss, xw, mixed, v, qm, ro);
+}
+
+bool hc_fuse_enabled() {
+    static const bool enabled = [] {
+        const char* env = std::getenv("Q4D_HC_FUSE");
+        return env && env[0] == '1';
+    }();
+    return enabled;
+}
+
+bool hc_mix_fused(const WView& down, const WView& up, const float* ss, const float* xw,
+                  float* mixed, float* v, Q8_1Block* qm, HcFuseScratch* scratch, cudaStream_t st) {
+    if (!scratch || down.type != WType::Q8_0 || down.in != HC * N_EMBD ||
+        (down.out != HC_LR && down.out != HC_LR + HC) || up.type != WType::Q8_0 ||
+        up.in != HC_LR || up.out != HC * N_EMBD || up.row_bytes != HC_UP_ROW_BYTES ||
+        reinterpret_cast<uintptr_t>(up.p) % sizeof(uint4) != 0) return false;
+    q4d_launch(k_hc_mix_fused, HC_FUSE_TILES, HC_FUSE_THREADS, 0, st, down, up.p, ss, xw, mixed, v, qm, scratch);
+    return true;
 }
 void hc_mix_out(const float* xn, const float* gate, float* mixed, cudaStream_t st) {
     q4d_launch(k_hc_mix_out, N_EMBD / 256, 256, 0, st, xn, gate, mixed);

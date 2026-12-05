@@ -47,6 +47,10 @@ Decoder::Decoder(const ModelW& w, int max_tail) : w_(w), max_tail_(max_tail) {
     d_ple_hist_ = dalloc((size_t) HC * N_EMBD * 9);
     d_ss_ = dalloc(2 * N_LAYER * 32 + 32);
     d_P_ = dalloc(HC * 512);
+    if (hc_fuse_enabled()) {
+        Q4D_CK(cudaMalloc(&hc_fuse_scratch_, sizeof(HcFuseScratch)));
+        Q4D_CK(cudaMemsetAsync(hc_fuse_scratch_, 0, sizeof(HcFuseScratch), st_));
+    }
     d_kraw_ = dalloc(IDX_DIM); d_qraw_ = dalloc(IDX_HEADS * IDX_DIM); d_qi_ = dalloc(IDX_HEADS * IDX_DIM);
     d_score_ = dalloc(IDX_MAX_POOLS);
     Q4D_CK(cudaMalloc(&d_cells_, (IDX_TOPK + KPOOL) * 4)); Q4D_CK(cudaMalloc(&d_ncells_, 4));
@@ -161,7 +165,11 @@ void Decoder::build_batches() {
     }
 }
 
-Decoder::~Decoder() { if (gexec_) cudaGraphExecDestroy(gexec_); cudaStreamDestroy(st_); }
+Decoder::~Decoder() {
+    if (gexec_) cudaGraphExecDestroy(gexec_);
+    if (hc_fuse_scratch_) cudaFree(hc_fuse_scratch_);
+    cudaStreamDestroy(st_);
+}
 
 void Decoder::attach(llama_context* ctx, int n_past, const std::vector<int32_t>& hist) {
     llama_synchronize(ctx);
@@ -237,7 +245,7 @@ void Decoder::hc_mix(const HcW& hw, bool head, int slot, int il) {
         hc_lo(d_v_, HC_LR, d_lo_, nullptr, st_);
         GemvArgs b; b.w = hw.up; b.x = d_lo_; b.y = d_gate_; gemv(b, st_);
         hc_mix_out_ss(d_xn_, ss(slot), d_gate_, d_mixed_, st_);
-    } else {
+    } else if (!hc_fuse_scratch_ || !hc_mix_fused(a.w, hw.up, a.x3, a.x, d_mixed_, d_v_, qx_mixed_, hc_fuse_scratch_, st_)) {
         gemv_hc_split(a, d_P_, st_);
         hc_up_mix(hw.up, d_P_, a.w.out, ss(slot), d_xn_, d_mixed_, d_v_, st_, qx_mixed_);
     }

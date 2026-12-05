@@ -10,6 +10,11 @@ namespace q4d {
 __device__ __forceinline__ float h2f(uint16_t h) { return __half2float(__ushort_as_half(h)); }
 __device__ __forceinline__ float bf2f(uint16_t b) { return __uint_as_float(((uint32_t) b) << 16); }
 
+__device__ __forceinline__ float q8_weight(const uint8_t* block, int lane) {
+    return h2f(*reinterpret_cast<const uint16_t*>(block)) *
+           static_cast<float>(reinterpret_cast<const int8_t*>(block + 2)[lane]);
+}
+
 __device__ __forceinline__ float hc_rms_scale(const float* x3, int route) {
     float t = 0.f;
     for (int p = 0; p < 8; ++p) t += x3[route * 8 + p];

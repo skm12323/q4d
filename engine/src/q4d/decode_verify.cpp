@@ -86,12 +86,13 @@ void Decoder::alloc_verify() {
     jv_head_ = J2(w_.output, v_mixed_, v_qmixed_, v_logits_, N_VOCAB);
 }
 
-// T 行一起做 HC_MIX（每行与 T=1 的同一 kernel 逐位相同）
+// T 行一起做 HC_MIX，沿用 T=1 的 lane 累加和归约顺序。
 void Decoder::hc_mix_v(const HcW& hw, bool head, int slot, int T) {
     GemvArgs a; a.w = head ? hw.down : hw.down_inject; a.x = v_xw_; a.x3 = v_ss_ + slot * 32; a.xmode = XM_HCNORM;
+    if (T == 1 && hc_fuse_scratch_ && hc_mix_fused(a.w, hw.up, a.x3, a.x, v_mixed_, v_v_, v_qmixed_, hc_fuse_scratch_, st_)) return;
     gemv_hc_split(a, v_P_, st_, T, SR, SP);
     HcRows ro; ro.n = T; ro.P = SP; ro.ss = SSS; ro.xw = SR; ro.mixed = SM; ro.v = SV; ro.qm = QM;
-    hc_up_mix(hw.up, v_P_, a.w.out, v_ss_ + slot * 32, v_xw_, v_mixed_, v_v_, st_, v_qmixed_, ro);
+    hc_up_mix(hw.up, v_P_, a.w.out, a.x3, a.x, v_mixed_, v_v_, st_, v_qmixed_, ro);
 }
 
 void Decoder::verify_forward(int T) {

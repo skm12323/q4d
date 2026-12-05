@@ -17,6 +17,19 @@ void hc_init(float* R, const float* x0, cudaStream_t st);
 struct HcRows { int n = 1; size_t P = 0, ss = 0, xw = 0, mixed = 0, v = 0, qm = 0, R = 0, y = 0, ye = 0, shg = 0;
                 // MoE 汇总直接读并集输出（省掉 moe_gather）：第 k 槽 = yd[(umap[r*8+k]*vmax + r)*N_EMBD]；共享专家仍在 ye[TOPK]
                 const int32_t* umap = nullptr; const float* yd = nullptr; int vmax = 0; };
+
+// One zero-initialized workspace per stream. Each fused launch resets its completion state.
+struct HcFuseScratch {
+    struct alignas(32) Group { unsigned long long state; };
+    float lo[HC_LR];
+    Group groups[N_EMBD / 16 / 16];
+    unsigned arrived_groups, finished;
+    unsigned quant_pairs[N_EMBD / 32];
+};
+bool hc_fuse_enabled();   // Q4D_HC_FUSE=1
+// Returns false for shapes outside the fused path, without launching any work.
+bool hc_mix_fused(const WView& down, const WView& up, const float* ss, const float* xw,
+                  float* mixed, float* v, Q8_1Block* qm, HcFuseScratch* scratch, cudaStream_t st);
 // ---- HC 融合版：ss = 每路 8 个平方和分片（[4][8]），由产出 R 的 kernel 写，供下一次 HC_MIX 的归一化用
 // 以下 *_ss kernel 同时写出 xw = R * w_next（下一次 HC_MIX 的归一化权重），供降维矩阵乘与 mix_out 使用
 void hc_init_ss(float* R, const float* x0, float* ss, const float* w_next, float* xw, cudaStream_t st);
