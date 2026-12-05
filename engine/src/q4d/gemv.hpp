@@ -75,6 +75,7 @@ void gemv2_batch(const Gemv2Args* d_jobs, int n_jobs, int total_blocks, int toke
 struct ExpertGemvPlan {
     int stripes = 0, routed = 0, shared = 0, scalar = 0;
     bool down = false;
+    int kt = 0;                        // 路由专家格式：4/5/6 = Q4_K/Q5_K/Q6_K
     bool fuse_swiglu = false;          // down：全部 job 都给了 sg/su
     // 融合路由（gate/up，T=1）：每个路由 CTA 从 rl[256] 自算 top-8（与 k_router 相同），块 0 写回 ids/rw
     const float* rl = nullptr; int32_t* ids_out = nullptr; float* rw_out = nullptr;

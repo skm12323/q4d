@@ -696,13 +696,17 @@ __device__ void fu_router(const float* l, int* sid, float* sw) {
     __syncthreads();
 }
 
-template <int T, bool DOWN, bool SHARED>
+// KT：路由专家的权重格式（4 = Q4_K，5 = Q5_K，6 = Q6_K）。UD 量化各层不同：gate/up 有 Q4_K/Q5_K，down 有 Q5_K/Q6_K
+__host__ __device__ constexpr int expert_rb(bool down, int kt) {
+    return down ? (kt == 6 ? 420 : 352) : (kt == 5 ? 1408 : 1152);
+}
+template <int T, bool DOWN, bool SHARED, int KT>
 __device__ __forceinline__ void expert_stripe(const Gemv2Args& j, int stripe, int stripes,
                                             uint8_t* buf, uint64_t* bar, float red[][8], int mat_override = -2) {
     constexpr int NX = DOWN ? 16 : 64;
     constexpr int ROWS = DOWN ? 2048 : 512;
     constexpr int WPR = SHARED && !DOWN ? 2 : 1;
-    constexpr int RB = SHARED ? NX * 34 : (DOWN ? 352 : 1152);
+    constexpr int RB = SHARED ? NX * 34 : expert_rb(DOWN, KT);
     constexpr int TILE = SHARED ? 8 / WPR : (DOWN ? 16 : 8);
     constexpr int BYTES = TILE * RB;
     const GemvArgs& a = j.a;
@@ -746,7 +750,8 @@ __device__ __forceinline__ void expert_stripe(const Gemv2Args& j, int stripe, in
             const uint8_t* row = buf + slot * BYTES + r * RB;
             float sum[T] = {};
             if constexpr (SHARED) dp_q8_0<T, false>(row, x, NX, lane, warp % WPR, WPR, nullptr, sum);
-            else dp_q45_K<T, DOWN, true>(row, x, NX, lane, 0, 1, sum);
+            else if constexpr (KT == 6) dp_q6_K<T>(row, x, NX, lane, 0, 1, sum);
+            else dp_q45_K<T, KT == 5, true>(row, x, NX, lane, 0, 1, sum);
 #pragma unroll
             for (int t = 0; t < T; ++t) {
                 sum[t] = warp_sum(sum[t]);
@@ -772,7 +777,7 @@ __device__ __forceinline__ void expert_stripe(const Gemv2Args& j, int stripe, in
     }
 }
 
-template <int T, bool DOWN>
+template <int T, bool DOWN, int KT>
 __global__ void __launch_bounds__(256, 4) k_expert_gemv(ExpertGemvPlan p, const Gemv2Args* jobs) {
     extern __shared__ __align__(128) uint8_t buf[];
     __shared__ uint64_t bar[2];
@@ -793,14 +798,14 @@ __global__ void __launch_bounds__(256, 4) k_expert_gemv(ExpertGemvPlan p, const 
             __shared__ int sid[8]; __shared__ float sw[8];
             fu_router(p.rl, sid, sw);
             if (block == 0 && threadIdx.x < TOPK) { p.ids_out[threadIdx.x] = sid[threadIdx.x]; p.rw_out[threadIdx.x] = sw[threadIdx.x]; }
-            expert_stripe<T, DOWN, false>(j, block % p.stripes, p.stripes, buf, bar, red, sid[j.a.mat_slot]);
+            expert_stripe<T, DOWN, false, KT>(j, block % p.stripes, p.stripes, buf, bar, red, sid[j.a.mat_slot]);
             return;
         }
     }
     if (routed) {
-        expert_stripe<T, DOWN, false>(j, block % p.stripes, p.stripes, buf, bar, red);
+        expert_stripe<T, DOWN, false, KT>(j, block % p.stripes, p.stripes, buf, bar, red);
     } else if (job < p.routed + p.shared) {
-        expert_stripe<T, DOWN, true>(j, (block - kblocks) % dense_stripes, dense_stripes, buf, bar, red);
+        expert_stripe<T, DOWN, true, KT>(j, (block - kblocks) % dense_stripes, dense_stripes, buf, bar, red);
     } else {
         // gate_inp_sh：沿用两个 warp 的 FP32 点积和归约。
         const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
@@ -843,13 +848,13 @@ ExpertGemvPlan make_expert_gemv_plan(const Gemv2Args* jobs, int n_jobs) {
     const char* enabled = std::getenv("Q4D_EXPERT_GEMV");
     if ((enabled && enabled[0] == '0') || n_jobs <= 0 || n_jobs > 67) return {};
     ExpertGemvPlan p;
-    p.down = jobs[0].a.w.type == WType::Q5_K;
+    p.down = jobs[0].a.w.in == 512;
     const int in = p.down ? 512 : 2048, out = p.down ? 2048 : 512;
     for (int i = 0; i < n_jobs; ++i) {
         const auto& j = jobs[i];
         const auto& a = j.a;
         const auto& w = a.w;
-        if (!w.valid() || (uintptr_t(w.p) & 31) || ((w.row_bytes | w.mat_bytes) & 15) ||
+        if (!w.valid() || (uintptr_t(w.p) & 31) || (w.mat_bytes & 15) ||
             w.in != in || !a.y || a.xmode != XM_PLAIN || a.mode || a.r0 ||
             (a.nrows >= 0 && a.nrows != w.out)) return {};
         if (!p.down && w.type == WType::F32 && w.out == 1 && i == n_jobs - 1) {
@@ -858,11 +863,14 @@ ExpertGemvPlan make_expert_gemv_plan(const Gemv2Args* jobs, int n_jobs) {
         } else {
             if (w.out != out || !j.qx || (uintptr_t(j.qx) & 15)) return {};
             if (w.type == WType::Q8_0) {
+                if (w.row_bytes & 15) return {};
                 if (a.mat_ids || j.skip_neg || w.row_bytes != size_t(in / 32 * 34)) return {};
                 ++p.shared;
             } else {
-                if (p.shared || !a.mat_ids || w.type != (p.down ? WType::Q5_K : WType::Q4_K) ||
-                    w.row_bytes != size_t(p.down ? 352 : 1152)) return {};
+                const int kt = w.type == WType::Q4_K ? 4 : w.type == WType::Q5_K ? 5 : w.type == WType::Q6_K ? 6 : 0;
+                const bool ok_t = p.down ? (kt == 5 || kt == 6) : (kt == 4 || kt == 5);
+                if (p.shared || !a.mat_ids || !ok_t || (p.kt && p.kt != kt) || w.row_bytes != size_t(expert_rb(p.down, kt))) return {};
+                p.kt = kt;
                 ++p.routed;
             }
         }
@@ -892,8 +900,10 @@ void expert_plan_set_router(ExpertGemvPlan& p, const float* rl, int32_t* ids, fl
 template <int T>
 static void launch_expert(ExpertGemvPlan p, const Gemv2Args* jobs, cudaStream_t st) {
     const int blocks = p.stripes * (p.routed + 2 * p.shared) + p.scalar;
-    const int bytes = 2 * (p.down ? 16 * 352 : 8 * 1152) + T * (p.down ? 16 : 64) * sizeof(Q8_1Block);
-    q4d_launch(p.down ? k_expert_gemv<T, true> : k_expert_gemv<T, false>, blocks, 256, bytes, st, p, jobs);
+    const int bytes = 2 * (p.down ? 16 : 8) * expert_rb(p.down, p.kt) + T * (p.down ? 16 : 64) * sizeof(Q8_1Block);
+    auto k = p.down ? (p.kt == 6 ? k_expert_gemv<T, true, 6> : k_expert_gemv<T, true, 5>)
+                    : (p.kt == 5 ? k_expert_gemv<T, false, 5> : k_expert_gemv<T, false, 4>);
+    q4d_launch(k, blocks, 256, bytes, st, p, jobs);
 }
 
 void gemv2_expert_batch(ExpertGemvPlan plan, const Gemv2Args* jobs, int n_jobs, int blocks,
