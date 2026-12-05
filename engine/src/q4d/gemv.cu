@@ -196,7 +196,10 @@ __host__ __device__ int gemv2_wpr(WType type, int in) {
 // 每个 warp 处理几行（只对 wpr == 1 的 Q4_K/Q5_K：专家 gate/up in=2048、down in=512）。
 // 多行时每个超块迭代同时发出 R 行的读，提高在途字节；每行内累加顺序与单行完全相同 -> 结果逐位不变。
 __host__ __device__ int gemv2_rpw(WType type, int in) {
-    if ((type == WType::Q4_K || type == WType::Q5_K) && gemv2_wpr(type, in) == 1) return in <= 512 ? 4 : 2;
+#ifndef Q4D_RPW
+#define Q4D_RPW 1
+#endif
+    if (Q4D_RPW > 1 && (type == WType::Q4_K || type == WType::Q5_K) && gemv2_wpr(type, in) == 1) return in <= 512 ? Q4D_RPW : (Q4D_RPW > 2 ? 2 : Q4D_RPW);
     return 1;
 }
 
@@ -363,8 +366,11 @@ __device__ __forceinline__ void dp_q6_K(const uint8_t* row, const Q8_1Block* x, 
     }
 }
 
+#ifndef Q4D_GEMV2_MINB
+#define Q4D_GEMV2_MINB 1
+#endif
 template <int T>
-__global__ void __launch_bounds__(32 * GEMV_WARPS) k_gemv2(const __grid_constant__ Gemv2Args single,
+__global__ void __launch_bounds__(32 * GEMV_WARPS, Q4D_GEMV2_MINB) k_gemv2(const __grid_constant__ Gemv2Args single,
                                                          const Gemv2Args* jobs, int n_jobs) {
     int block = blockIdx.x;
     int job = 0;
@@ -393,6 +399,7 @@ __global__ void __launch_bounds__(32 * GEMV_WARPS) k_gemv2(const __grid_constant
     if (j.skip_neg && a.mat_ids[a.mat_slot] < 0) return;   // 未用的专家槽（M3 并集表），整块退出
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     const int wpr = gemv2_wpr(a.w.type, a.w.in), rpb = GEMV_WARPS / wpr;
+#if Q4D_RPW > 1
     if (const int R = gemv2_rpw(a.w.type, a.w.in); R > 1) {   // 多行 K-quant（wpr == 1）
         const int nr = a.nrows < 0 ? a.w.out - a.r0 : a.nrows;
         const int rbase = (block * GEMV_WARPS + warp) * R;
@@ -402,6 +409,7 @@ __global__ void __launch_bounds__(32 * GEMV_WARPS) k_gemv2(const __grid_constant
         else { if (q5) kq_rows<T, true, 2>(j, rbase, nr, lane); else kq_rows<T, false, 2>(j, rbase, nr, lane); }
         return;
     }
+#endif
     const int r = block * rpb + warp / wpr, part = warp % wpr;
     const int nrows = a.nrows < 0 ? a.w.out - a.r0 : a.nrows;
     const int nx = a.w.in / 32;
