@@ -75,9 +75,9 @@ private:
     void build_batches();
     Batch b_attn_[N_LAYER], b_ffn_gu_[N_LAYER], b_ffn_down_[N_LAYER];
     // M2：int8 GEMV（gemv2，Codex 版）路径
-    struct Batch2 { std::vector<Gemv2Args> h; Gemv2Args* d = nullptr; int total = 0; };
+    struct Batch2 { std::vector<Gemv2Args> h; Gemv2Args* d = nullptr; int total = 0; ExpertGemvPlan plan; };
     void make_batch2(Batch2& b, std::vector<Gemv2Args> jobs);
-    void run2(const Batch2& b);
+    void run2(const Batch2& b, int tokens = 1);
     Batch2 b2_attn_[N_LAYER], b2_gu_[N_LAYER], b2_down_[N_LAYER];
     Gemv2Args j2_out_[N_LAYER], j2_head_;
     // M3 verify 批量表：稠密投影/输出投影/LM head 按 T 列；专家按行

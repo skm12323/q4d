@@ -78,7 +78,7 @@ struct TensorIndex {
         return {data + begin + off, spec.type, spec.in, spec.out, spec.mats, t->nb[1], t->nb[2]};
     }
 
-    std::vector<WView> layer(std::initializer_list<TensorSpec> specs) const {
+    std::vector<WView> layer(const std::vector<TensorSpec>& specs) const {
         for (int l = 0; l < N_LAYER; ++l) {
             const std::string prefix = "blk." + std::to_string(l) + ".";
             std::vector<WView> result;
@@ -100,7 +100,7 @@ struct JobSpec { WView w; int input = 0, slot = -1; };
 struct Workload {
     const char* name;
     std::vector<JobSpec> jobs;
-    bool norm = false, scale = false;
+    bool norm = false, scale = false, union_slots = false;
 };
 
 // 在计时前读写超过 L2 大小的独立缓冲，避免小矩阵被当成 DRAM 带宽。
@@ -152,7 +152,8 @@ bool run_case(const Workload& c, int passes, uint4* cold, size_t ncold, int sms,
 
     std::mt19937 rng(123);
     std::uniform_real_distribution<float> dist(-1.f, 1.f);
-    std::vector<float> x(nx), qdq(nx), x3(MAX_T * HC * 8), scales(MAX_T * TOPK);
+    const int slots = c.union_slots ? 32 : TOPK;
+    std::vector<float> x(nx), qdq(nx), x3(MAX_T * HC * 8), scales(MAX_T * slots);
     for (float& v : x) v = dist(rng);
     for (float& v : x3) v = 64.f + 32.f * dist(rng);
     for (float& v : scales) v = 0.125f + 0.0625f * dist(rng);
@@ -163,7 +164,11 @@ bool run_case(const Workload& c, int passes, uint4* cold, size_t ncold, int sms,
         x[off + 33] = 0.5f;
         x[off + 34] = -0.5f;
     }
-    const std::vector<int32_t> ids{3, 223, 91, 35, 149, 61, 11, 191};
+    std::vector<int32_t> ids{3, 223, 91, 35, 149, 61, 11, 191};
+    if (c.union_slots) {
+        ids.resize(slots);
+        for (int i = 0; i < slots; ++i) ids[i] = i % 2 ? -1 : (3 + 7 * i) % N_EXPERT;
+    }
     DeviceBuffer<float> dx(nx), dq(nx), dy(ny), d_single(ny), d_ref(ny), d_x3(x3.size()), d_scales(scales.size());
     DeviceBuffer<Q8_1Block> d_qx(nx / 32);
     DeviceBuffer<int32_t> d_ids(ids.size());
@@ -172,7 +177,8 @@ bool run_case(const Workload& c, int passes, uint4* cold, size_t ncold, int sms,
     upload(d_x3.p, x3);
     upload(d_scales.p, scales);
     upload(d_ids.p, ids);
-    Q4D_CK(cudaMemset(dy.p, 0, ny * sizeof(float)));
+    // 空槽应保留原值；参考、单列和批量输出都从相同的非零位模式开始。
+    for (float* p : {dy.p, d_single.p, d_ref.p}) Q4D_CK(cudaMemset(p, 0x3f, ny * sizeof(float)));
 
     std::vector<Q8_1Block> expected(nx / 32), got(nx / 32);
     quantize_reference(x, expected, qdq);
@@ -204,10 +210,11 @@ bool run_case(const Workload& c, int passes, uint4* cold, size_t ncold, int sms,
         if (spec.slot >= 0) {
             j.a.mat_ids = d_ids.p;
             j.a.mat_slot = spec.slot;
+            j.skip_neg = c.union_slots;
             if (c.scale) {
                 j.a.y_scale = d_scales.p;
-                j.a.y_scale_idx = spec.slot;
-                j.y_scale_stride = TOPK;
+                j.a.y_scale_idx = spec.slot * (c.union_slots ? MAX_T : 1);
+                j.y_scale_stride = c.union_slots ? 1 : TOPK;
             }
         }
         if (c.norm) {
@@ -219,6 +226,8 @@ bool run_case(const Workload& c, int passes, uint4* cold, size_t ncold, int sms,
         blocks += gemv2_blocks(j);
     }
 
+    const ExpertGemvPlan plan = make_expert_gemv_plan(jobs.data(), njobs);
+    std::printf("  T=1..4 kernel %s, stripes/job %d\n", plan.stripes ? "bulk" : "legacy", plan.stripes);
     // 同一列单独运算一次，再走 M1 row_dot 的 QDQ 参考。
     std::vector<Gemv2Args> singles = jobs;
     for (int t = 0; t < MAX_T; ++t) {
@@ -231,12 +240,12 @@ bool run_case(const Workload& c, int passes, uint4* cold, size_t ncold, int sms,
             if (j.a.x3) s.a.x3 = j.a.x3 + t * j.x3_stride;
             if (j.a.y_scale) s.a.y_scale = j.a.y_scale + t * j.y_scale_stride;
             GemvArgs ref = s.a;
-            ref.x = dq.p + x_offset[c.jobs[i].input] + (size_t) t * j.a.w.in;
+            if (j.a.w.type != WType::F32) ref.x = dq.p + x_offset[c.jobs[i].input] + (size_t) t * j.a.w.in;
             ref.y = d_ref.p + y_offset[i] + (size_t) t * j.a.w.out;
-            gemv(ref, st);
+            if (!s.skip_neg || ids[s.a.mat_slot] >= 0) gemv(ref, st);
         }
         upload(d_jobs.p, singles);
-        gemv2_batch(d_jobs.p, njobs, blocks, 1, st);
+        gemv2_expert_batch(plan, d_jobs.p, njobs, blocks, 1, st);
         Q4D_CK(cudaStreamSynchronize(st));
     }
     std::vector<float> single(ny), ref(ny), out(ny);
@@ -244,9 +253,20 @@ bool run_case(const Workload& c, int passes, uint4* cold, size_t ncold, int sms,
     download(ref, d_ref.p);
     if (const char* dp = std::getenv("GEMV2_DUMP")) {   // 逐位对比不同版本：写出单列结果
         const std::string fn = std::string(dp) + "." + c.name + ".bin";
-        if (FILE* f = std::fopen(fn.c_str(), "wb")) { std::fwrite(single.data(), sizeof(float), single.size(), f); std::fclose(f); }
+        FILE* f = std::fopen(fn.c_str(), "wb");
+        if (!f) throw std::runtime_error("cannot open dump: " + fn);
+        const size_t written = std::fwrite(single.data(), sizeof(float), single.size(), f);
+        if (std::fclose(f) || written != single.size()) throw std::runtime_error("short dump: " + fn);
     }
     upload(d_jobs.p, jobs);
+    std::vector<float> legacy;
+    if (plan.stripes) {
+        legacy.resize(ny);
+        gemv2_batch(d_jobs.p, njobs, blocks, MAX_T, st);
+        Q4D_CK(cudaStreamSynchronize(st));
+        download(legacy, dy.p);
+        Q4D_CK(cudaMemset(dy.p, 0x3f, ny * sizeof(float)));
+    }
 
     cudaEvent_t e0, e1;
     Q4D_CK(cudaEventCreate(&e0));
@@ -254,7 +274,8 @@ bool run_case(const Workload& c, int passes, uint4* cold, size_t ncold, int sms,
     bool ok = true;
     float t1 = 0.f;
     for (int t = 1; t <= MAX_T; ++t) {
-        gemv2_batch(d_jobs.p, njobs, blocks, t, st);
+        Q4D_CK(cudaMemsetAsync(dy.p, 0x3f, ny * sizeof(float), st));
+        gemv2_expert_batch(plan, d_jobs.p, njobs, blocks, t, st);
         Q4D_CK(cudaGetLastError());
         Q4D_CK(cudaStreamSynchronize(st));
         download(out, dy.p);
@@ -265,6 +286,7 @@ bool run_case(const Workload& c, int passes, uint4* cold, size_t ncold, int sms,
             const int rows = jobs[i].a.w.out;
             const size_t off = y_offset[i];
             bits &= std::memcmp(out.data() + off, single.data() + off, t * (size_t) rows * sizeof(float)) == 0;
+            if (!legacy.empty()) bits &= std::memcmp(out.data() + off, legacy.data() + off, t * (size_t) rows * sizeof(float)) == 0;
             for (int col = 0; col < t; ++col) {
                 double err2 = 0.0, ref2 = 0.0;
                 for (int r = 0; r < rows; ++r) {
@@ -280,7 +302,7 @@ bool run_case(const Workload& c, int passes, uint4* cold, size_t ncold, int sms,
             }
         }
         ok &= bits && rel <= 1e-4;
-        if (t & (t - 1)) {
+        if (t > 4 && (t & (t - 1))) {
             if (!bits || rel > 1e-4) std::printf("T=%d FAILED: rel_L2 %.3g bits %s\n", t, rel, bits ? "OK" : "FAIL");
             continue;
         }
@@ -289,7 +311,7 @@ bool run_case(const Workload& c, int passes, uint4* cold, size_t ncold, int sms,
         for (int p = 0; p < passes + 2; ++p) {
             evict_l2<<<2 * sms, 256, 0, st>>>(cold, ncold);
             Q4D_CK(cudaEventRecord(e0, st));
-            gemv2_batch(d_jobs.p, njobs, blocks, t, st);
+            gemv2_expert_batch(plan, d_jobs.p, njobs, blocks, t, st);
             Q4D_CK(cudaEventRecord(e1, st));
             Q4D_CK(cudaEventSynchronize(e1));
             float ms;
@@ -336,13 +358,14 @@ bool run_case(const Workload& c, int passes, uint4* cold, size_t ncold, int sms,
 
 // 流式：shard 里每个含专家的层各一张 gate_up 表与 down 表（权重各不相同，像 decode 那样逐层发射），
 // 连续发射 reps 轮，总时间 / (层数 * reps) = 每层 gate_up + down 的稳态时间（含发射间隙）。
-void run_stream(const TensorIndex& ti, int reps, cudaStream_t st) {
+void run_stream(const TensorIndex& ti, int reps, bool full, cudaStream_t st) {
     std::vector<std::vector<Gemv2Args>> tabs;
     std::vector<int> totals;
     std::mt19937 rng(7);
     std::vector<float> hx(MAX_T * 2048);
     for (auto& v : hx) v = std::uniform_real_distribution<float>(-1.f, 1.f)(rng);
-    DeviceBuffer<float> dx(MAX_T * 2048), dh(MAX_T * 9 * 512), dg(MAX_T * 9 * 512), dy(MAX_T * 9 * 2048), dsc(MAX_T * TOPK);
+    DeviceBuffer<float> dx(MAX_T * 2048), dh(MAX_T * 9 * 512), dg(MAX_T * 9 * 512), du(MAX_T * 9 * 512),
+                        dy(MAX_T * 9 * 2048), dsc(MAX_T * TOPK), dgate(MAX_T);
     DeviceBuffer<Q8_1Block> qx(MAX_T * 64), qh(MAX_T * 9 * 16);
     DeviceBuffer<int32_t> ids(TOPK);
     upload(dx.p, hx);
@@ -354,7 +377,8 @@ void run_stream(const TensorIndex& ti, int reps, cudaStream_t st) {
     for (auto& v : hh) v = std::uniform_real_distribution<float>(-1.f, 1.f)(rng);
     upload(dh.p, hh);
     gemv2_quantize(dx.p, qx.p, 2048, MAX_T, st);
-    gemv2_quantize(dh.p, qh.p, 9 * 512, MAX_T, st);   // 每列 9*512：列 t 在 t*9*16 块（与 x 列跨度一致）
+    for (int k = 0; k <= TOPK; ++k)
+        gemv2_quantize(dh.p + k * MAX_T * 512, qh.p + k * MAX_T * 16, 512, MAX_T, st);
     for (int l = 0; l < N_LAYER; ++l) {
         const std::string pre = "blk." + std::to_string(l) + ".";
         const WView g = ti.find(pre + "ffn_gate_exps.weight", {"", WType::Q4_K, 2048, 512, N_EXPERT});
@@ -364,11 +388,26 @@ void run_stream(const TensorIndex& ti, int reps, cudaStream_t st) {
         std::vector<Gemv2Args> gu, dn;
         for (int k = 0; k < TOPK; ++k) {
             Gemv2Args a; a.a.w = g; a.a.x = dx.p; a.qx = qx.p; a.a.y = dg.p + k * 512; a.y_stride = 9 * 512; a.a.mat_ids = ids.p; a.a.mat_slot = k;
-            Gemv2Args b = a; b.a.w = u; b.a.y = dg.p + k * 512 + 4 * 512 * 0;
+            Gemv2Args b = a; b.a.w = u; b.a.y = du.p + k * 512;
             gu.push_back(a); gu.push_back(b);
-            Gemv2Args c; c.a.w = d; c.a.x = dh.p + k * 512; c.qx = qh.p + k * 16; c.a.y = dy.p + k * 2048; c.y_stride = 9 * 2048;
+            Gemv2Args c; c.a.w = d; c.a.x = dh.p + k * MAX_T * 512; c.qx = qh.p + k * MAX_T * 16; c.a.y = dy.p + k * 2048; c.y_stride = 9 * 2048;
             c.a.mat_ids = ids.p; c.a.mat_slot = k; c.a.y_scale = dsc.p; c.a.y_scale_idx = k; c.y_scale_stride = TOPK;
             dn.push_back(c);
+        }
+        if (full) {
+            auto shared = [&](const char* name, WType type, int in, int out, float* y, size_t stride) {
+                Gemv2Args j;
+                j.a.w = ti.find(pre + name, {"", type, in, out});
+                if (!j.a.w.valid()) throw std::runtime_error("missing tensor: " + pre + name);
+                j.a.x = in == 2048 ? dx.p : dh.p + TOPK * MAX_T * 512;
+                j.qx = in == 2048 ? qx.p : qh.p + TOPK * MAX_T * 16;
+                j.a.y = y; j.y_stride = stride;
+                return j;
+            };
+            gu.push_back(shared("ffn_gate_shexp.weight", WType::Q8_0, 2048, 512, dg.p + TOPK * 512, 9 * 512));
+            gu.push_back(shared("ffn_up_shexp.weight", WType::Q8_0, 2048, 512, du.p + TOPK * 512, 9 * 512));
+            gu.push_back(shared("ffn_gate_inp_shexp.weight", WType::F32, 2048, 1, dgate.p, 1));
+            dn.push_back(shared("ffn_down_shexp.weight", WType::Q8_0, 512, 2048, dy.p + TOPK * 2048, 9 * 2048));
         }
         for (auto* t : {&gu, &dn}) {
             int acc = 0;
@@ -376,20 +415,25 @@ void run_stream(const TensorIndex& ti, int reps, cudaStream_t st) {
             tabs.push_back(*t); totals.push_back(acc);
         }
     }
-    if (tabs.empty()) { std::printf("stream: no expert layers in shard\n"); return; }
+    if (tabs.empty()) throw std::runtime_error("no expert layers in shard");
     std::vector<Gemv2Args*> dtabs;
+    std::vector<ExpertGemvPlan> plans;
     for (auto& t : tabs) {
         Gemv2Args* p; Q4D_CK(cudaMalloc(&p, t.size() * sizeof(Gemv2Args)));
         Q4D_CK(cudaMemcpy(p, t.data(), t.size() * sizeof(Gemv2Args), cudaMemcpyHostToDevice));
         dtabs.push_back(p);
+        plans.push_back(make_expert_gemv_plan(t.data(), (int) t.size()));
     }
     const int layers = (int) tabs.size() / 2;
+    const auto bulk = std::count_if(plans.begin(), plans.end(), [](const ExpertGemvPlan& p) { return p.stripes != 0; });
+    std::printf("%s: %zu/%zu bulk batches\n", full ? "stream_full" : "stream", (size_t) bulk, plans.size());
     cudaEvent_t e0, e1; Q4D_CK(cudaEventCreate(&e0)); Q4D_CK(cudaEventCreate(&e1));
     for (int T : {1, 2, 3, 4}) {
         for (int pass = 0; pass < 2; ++pass) {
             Q4D_CK(cudaEventRecord(e0, st));
             for (int r = 0; r < reps; ++r)
-                for (size_t i = 0; i < dtabs.size(); ++i) gemv2_batch(dtabs[i], (int) tabs[i].size(), totals[i], T, st);
+                for (size_t i = 0; i < dtabs.size(); ++i)
+                    gemv2_expert_batch(plans[i], dtabs[i], (int) tabs[i].size(), totals[i], T, st);
             Q4D_CK(cudaEventRecord(e1, st));
             Q4D_CK(cudaEventSynchronize(e1));
             float ms; Q4D_CK(cudaEventElapsedTime(&ms, e0, e1));
@@ -399,13 +443,15 @@ void run_stream(const TensorIndex& ti, int reps, cudaStream_t st) {
     }
     Q4D_CK(cudaGetLastError());
     for (auto* p : dtabs) Q4D_CK(cudaFree(p));
+    Q4D_CK(cudaEventDestroy(e0));
+    Q4D_CK(cudaEventDestroy(e1));
 }
 
 }  // namespace
 
 int main(int argc, char** argv) try {
     if (argc < 2 || argc > 4) {
-        std::fprintf(stderr, "usage: %s shard1.gguf [passes=20] [gate_up|down|gdn|hc_down|hc_up|out_proj|lm_head]\n", argv[0]);
+        std::fprintf(stderr, "usage: %s shard1.gguf [passes=20] [stream|stream_full|gate_up|down|gate_up_union|down_union|gdn|hc_down|hc_up|out_proj|lm_head]\n", argv[0]);
         return 1;
     }
     const int passes = argc > 2 ? std::stoi(argv[2]) : 20;
@@ -430,23 +476,30 @@ int main(int argc, char** argv) try {
         cases.push_back({name, {}});
         return true;
     };
-    if (select("gate_up")) {
-        const auto w = tensors.layer({{"ffn_gate_exps.weight", Q4_K, 2048, 512, N_EXPERT},
+    const bool gu_union = only == "gate_up_union", dn_union = only == "down_union";
+    if (select(gu_union ? "gate_up_union" : "gate_up")) {
+        std::vector<TensorSpec> specs{{"ffn_gate_exps.weight", Q4_K, 2048, 512, N_EXPERT},
                                       {"ffn_up_exps.weight", Q4_K, 2048, 512, N_EXPERT},
                                       {"ffn_gate_shexp.weight", Q8_0, 2048, 512},
-                                      {"ffn_up_shexp.weight", Q8_0, 2048, 512}});
-        for (int k = 0; k < TOPK; ++k) {
+                                      {"ffn_up_shexp.weight", Q8_0, 2048, 512}};
+        if (gu_union) specs.push_back({"ffn_gate_inp_shexp.weight", F32, 2048, 1});
+        const auto w = tensors.layer(specs);
+        cases.back().union_slots = gu_union;
+        for (int k = 0; k < (gu_union ? 32 : TOPK); ++k) {
             cases.back().jobs.push_back({w[0], 0, k});
             cases.back().jobs.push_back({w[1], 0, k});
         }
         cases.back().jobs.push_back({w[2]});
         cases.back().jobs.push_back({w[3]});
+        if (gu_union) cases.back().jobs.push_back({w[4]});   // 常规 gate_up 保持历史 dump 布局
     }
-    if (select("down")) {
+    if (select(dn_union ? "down_union" : "down")) {
         const auto w = tensors.layer({{"ffn_down_exps.weight", Q5_K, 512, 2048, N_EXPERT},
                                       {"ffn_down_shexp.weight", Q8_0, 512, 2048}});
-        for (int k = 0; k < TOPK; ++k) cases.back().jobs.push_back({w[0], k, k});
-        cases.back().jobs.push_back({w[1], TOPK});
+        cases.back().union_slots = dn_union;
+        const int slots = dn_union ? 32 : TOPK;
+        for (int k = 0; k < slots; ++k) cases.back().jobs.push_back({w[0], k, k});
+        cases.back().jobs.push_back({w[1], slots});
         cases.back().scale = true;
     }
     if (select("gdn")) {
@@ -466,7 +519,7 @@ int main(int argc, char** argv) try {
         std::printf("  %s\n", spec.name);
         cases.back().jobs = {{w}};
     }
-    const bool stream = only == "stream";
+    const bool stream = only == "stream" || only == "stream_full";
     if (cases.empty() && !stream) throw std::runtime_error("unknown case: " + only);
 
     int dev;
@@ -481,7 +534,7 @@ int main(int argc, char** argv) try {
     cudaStream_t st;
     Q4D_CK(cudaStreamCreate(&st));
     bool ok = true;
-    if (stream) run_stream(tensors, passes, st);
+    if (stream) run_stream(tensors, passes, only == "stream_full", st);
     for (const auto& c : cases) {
         std::printf("%s (%zu jobs, GEMV only, cold L2)\n", c.name, c.jobs.size());
         ok &= run_case(c, passes, cold.p, ncold, prop.multiProcessorCount, st);
