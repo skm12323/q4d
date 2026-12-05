@@ -64,25 +64,16 @@ llama.cpp UD-Q6_K 200K 首 token 94 s、回复 68.9 tok/s（[kutaelee](https://g
 4. **NVFP4** 把每 token 读的字节从 ~3.1 GB 降到 ~2.3 GB（KLD 0.020–0.023，比 UD-Q4_K_XL 的 0.0375 还低），是我们规划里 deferred 的"NVFP4 QAT"之外更便宜的路线：5090 原生支持 FP4，可以考虑直接用现成 NVFP4 pack。
 5. SGLang 的 512 tok/s 是模拟接受长度，不代表真实；它的真实 MTP 数字（248.7 端到端）低于 Strata / Basalt / 本项目。
 
-## 4. NVFP4 是否比 UD-Q4_K_XL 更划算？（分析，未实测质量）
+## 4. NVFP4 是否比 UD-Q4_K_XL 更划算？（已更正，见下）
 
-**读的字节：确实更少，主要省在稠密投影。** 本项目按 GGUF 张量表核算 UD-Q4_K_XL 每 token 读 3.11 GB；Basalt 自报 NVFP4 pack 每 token 2.3 GB：
+**更正（同日）**：之前把 Basalt 少读的字节归因于"稠密层压到 FP4"，这是错的。Basalt PR #1263 的格式表：
+路由专家 NVFP4（来自 RadixArk 的 ModelOpt 校准检查点）；稠密投影 Q6_K / Q8_0；路由器、GDN α/β、indexer BF16；HC int8；n-gram 表 / 输出头 / 嵌入 Q8_0。
 
-| 部分 | UD-Q4_K_XL（本项目核算） | NVFP4 pack（Basalt 自报） |
-|---|---|---|
-| 稠密投影（GDN qkv_gate / ssm_out / QSA q,k,v,o / indexer） | ~1.38 GB（Unsloth 保留为 **Q8_0**） | 0.81 GB（FP4） |
-| HC 低秩矩阵 | 0.36 GB（Q8_0） | 0.38 GB（仍是 8-bit，"hc8"） |
-| 路由专家 ×8/256 | 0.67 GB（Q4_K/Q5_K/Q6_K 混合） | 0.57 GB |
-| LM head | 0.42 GB（Q6_K） | 0.54 GB（Q8_0） |
-| 合计 | 3.11 GB | 2.3 GB（−26%） |
-
-**质量：目前不能下结论。** 两个 KLD 数字（NVFP4 0.020–0.023 vs UD-Q4_K_XL 0.0375）来自不同的测量（Basalt PR 自测 vs Unsloth 11 个评测集），参考分布、语料、token 数都不同，不可直接比。
-值得注意的是 Unsloth 有意把 GDN / 注意力投影留在 Q8_0（敏感层），NVFP4 pack 把它们压到 FP4 仍报出更低的 KLD——若属实，说明这个 pack 的量化方式（细粒度 16 元素 FP8 尺度 / 可能来自 QAT 或校准）质量很好，但需要同一口径复核。
-**速度：** 本项目单步受 kernel 延迟链限制（4.2 ms 对带宽下限 1.74 ms），少读 0.8 GB 不会按比例变快；对专家、稠密大 GEMV 这类接近带宽的 kernel 有直接收益。
-
-**要回答"性价比是否更高"需要两件事：**
-1. 同一口径测质量：同一段语料、同一参考（BF16，或 Q8_K_XL 作代理），分别算 NVFP4 pack 与 UD-Q4_K_XL 的 KLD / top-1 一致率 / 下游小基准；
-2. 引擎支持 NVFP4（E2M1 值 + 每 16 元素 FP8 尺度）：E2M1 的 8 个量级可以无损映射成小整数，沿用 int8 dp4a 路径即可，或用 Blackwell 原生 FP4 tensor core。
+- **NVFP4 与 Q4_K 码率相同**：都是 4.5 bit/权重（NVFP4 64 元素 36 B；Q4_K 256 元素 144 B）。格式本身并不更小。
+- Basalt 每 token 2.3 GB vs 我们 3.11 GB，差别来自：稠密投影 Q6_K（UD 是 Q8_0）、专家统一 4.5 bit（UD 部分层用 Q5_K/Q6_K），以及若干小项。
+- Basalt 的 KLD（对 transformers BF16，28 段文本）：RadixArk NVFP4 专家 0.0196、自己从 BF16 量化 0.0230；Unsloth 报 UD-Q4_K_XL 0.0375（另一套测法）——不可直接比。
+- 真正的问题是：**同样 4.5 bit 下，校准 NVFP4 是否比带 imatrix 的 Q4_K 质量更好**；以及稠密 Q8_0 → Q6_K 掉多少。需要同口径实测（计划：llama.cpp `llama-perplexity --kl-divergence`，同一 BF16 参考、同一语料、所有模型共用同一张 PLE 表）。
+- llama.cpp 已原生支持 `GGML_TYPE_NVFP4`（64 元素块 = 4 个 UE4M3 尺度 + 32 B E2M1）并通过 `<张量>.scale` 伴随张量支持每张量全局尺度，可把 RadixArk 的 ModelOpt 专家无损重打包进 GGUF。
 
 ## 5. 同口径实测：Strata 最新主线 vs 本项目（2026-12-05 晚，本项目服务器）
 
