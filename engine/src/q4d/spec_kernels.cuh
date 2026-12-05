@@ -46,5 +46,10 @@ void set_pos_from(int32_t* mtp_pos, const int32_t* pos_src, int off, cudaStream_
 // dst[0] = x, dst[1..D] = draft[0..D)
 void build_vtok(int32_t* dst, const int32_t* x, const int32_t* draft, int D, cudaStream_t st);
 void copy_i32(int32_t* dst, const int32_t* src, cudaStream_t st);
+// 条件节点控制（CUDA graph IF/WHILE）：h[i] = (*a >= i+1)，i < n
+void set_catchup_conds(const cudaGraphConditionalHandle* h, int n, const int32_t* a, cudaStream_t st);
+// WHILE 继续条件：!stop && ++ncyc < cap && pos_n[1] + step <= tail_cap && pos_n[0] + step <= ctx_cap
+void set_loop_cond(cudaGraphConditionalHandle h, const int32_t* stop, int32_t* ncyc, int cap, const int32_t* pos_n, int step,
+                   int tail_cap, int ctx_cap, cudaStream_t st);
 
 }  // namespace q4d

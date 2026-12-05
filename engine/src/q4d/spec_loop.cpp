@@ -62,7 +62,7 @@ SpecLoop::SpecLoop(Decoder& dec, Mtp& mtp, const ModelW& w, int depth, int max_o
     d_hist_ = dalloc<int32_t>(max_ctx);
     d_x_ = dalloc<int32_t>(1); d_draft_ = dalloc<int32_t>(Decoder::VMAX); d_vtok_ = dalloc<int32_t>(Decoder::VMAX);
     d_a_ = dalloc<int32_t>(1); d_P_ = dalloc<int32_t>(1); d_out_ = dalloc<int32_t>(max_out + Decoder::VMAX + 1);
-    d_nout_ = dalloc<int32_t>(1); d_stop_ = dalloc<int32_t>(1); d_stats_ = dalloc<int32_t>(2);
+    d_nout_ = dalloc<int32_t>(1); d_stop_ = dalloc<int32_t>(1); d_stats_ = dalloc<int32_t>(2); d_ncyc_ = dalloc<int32_t>(1);
     n_eog_ = (int) eog.size();
     d_eog_ = dalloc<int32_t>(eog.size() + 1);
     if (n_eog_) Q4D_CK(cudaMemcpy(d_eog_, eog.data(), eog.size() * 4, cudaMemcpyHostToDevice));
@@ -101,11 +101,23 @@ void SpecLoop::start(const std::vector<int32_t>& hist, int32_t x, const float* h
 void SpecLoop::capture() {
     cudaStream_t st = dec_.st_;
     cudaStream_t mst = mtp_.st_;
-    mtp_.st_ = st;
+    if (!st2_) Q4D_CK(cudaStreamCreateWithFlags(&st2_, cudaStreamNonBlocking));
     dec_.dev_mode_ = mtp_.dev_mode_ = true;
+    mtp_.st_ = st;
     const int T = D_ + 1;
-    cudaGraph_t gr;
-    Q4D_CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+    // 顶层：一个 WHILE 节点，循环体 = 一轮；每轮末尾由 kernel 决定是否继续（EOS / 轮数上限 / 上下文余量）
+    cudaGraph_t G;
+    Q4D_CK(cudaGraphCreate(&G, 0));
+    cudaGraphConditionalHandle hw;
+    Q4D_CK(cudaGraphConditionalHandleCreate(&hw, G, 1, cudaGraphCondAssignDefault));
+    cudaGraphNodeParams wp{};
+    wp.type = cudaGraphNodeTypeConditional;
+    wp.conditional.handle = hw; wp.conditional.type = cudaGraphCondTypeWhile; wp.conditional.size = 1;
+    cudaGraphNode_t wn;
+    Q4D_CK(cudaGraphAddNode(&wn, G, nullptr, nullptr, 0, &wp));
+    cudaGraph_t B = wp.conditional.phGraph_out[0];
+    Q4D_CK(cudaStreamBeginCaptureToGraph(st, B, nullptr, nullptr, 0, cudaStreamCaptureModeThreadLocal));
+
     copy_i32(d_P_, dec_.d_posn_, st);
     // 草稿：MTP 在 P 处理 (x, h_{P-1})，再链式
     set_pos_from(mtp_.d_posn_, d_P_, 0, st);
@@ -126,35 +138,50 @@ void SpecLoop::capture() {
     select_copy(d_dstS_, d_srcS_, Decoder::VMAX, n_gdn_, (size_t) GDN_HV * GDN_S * GDN_S * 4, d_a_, st);
     select_copy(d_dstC_, d_srcC_, Decoder::VMAX, n_gdn_, (size_t) GDN_QKV * 3 * 4, d_a_, st);
     select_copy(d_dstP_, d_srcP_, Decoder::VMAX, 1, (size_t) HC * N_EMBD * 9 * 4, d_a_, st);
-    // MTP 追赶 P+1..P+D（a 之后的步写到下一轮会先覆盖的位置）
+    // MTP 追赶 P+1..P+a：第 i 步包在 IF(a >= i) 条件节点里
     set_pos_from(mtp_.d_posn_, d_P_, 1, st);
+    std::vector<cudaGraphConditionalHandle> hc(D_);
+    for (int i = 0; i < D_; ++i) Q4D_CK(cudaGraphConditionalHandleCreate(&hc[i], B, 0, 0));
+    set_catchup_conds(hc.data(), D_, d_a_, st);
     for (int i = 1; i <= D_; ++i) {
+        cudaStreamCaptureStatus cs; cudaGraph_t cg; const cudaGraphNode_t* deps; const cudaGraphEdgeData* ed; size_t nd;
+        Q4D_CK(cudaStreamGetCaptureInfo(st, &cs, nullptr, &cg, &deps, &ed, &nd));
+        cudaGraphNodeParams ip{};
+        ip.type = cudaGraphNodeTypeConditional;
+        ip.conditional.handle = hc[i - 1]; ip.conditional.type = cudaGraphCondTypeIf; ip.conditional.size = 1;
+        cudaGraphNode_t in;
+        Q4D_CK(cudaGraphAddNode(&in, cg, deps, ed, nd, &ip));
+        Q4D_CK(cudaStreamUpdateCaptureDependencies(st, &in, nullptr, 1, cudaStreamSetCaptureDependencies));
+        Q4D_CK(cudaStreamBeginCaptureToGraph(st2_, ip.conditional.phGraph_out[0], nullptr, nullptr, 0, cudaStreamCaptureModeThreadLocal));
+        mtp_.st_ = st2_;
         mtp_.dev_tok_in_ = d_draft_ + (i - 1);
         mtp_.dev_h_in_ = dec_.hrow_dev(i - 1);
         mtp_.forward(false);
+        cudaGraph_t tmp;
+        Q4D_CK(cudaStreamEndCapture(st2_, &tmp));
+        mtp_.st_ = st;
     }
     select_rows(d_hprev_, dec_.d_vhrow_, (size_t) HC * N_EMBD, HC * N_EMBD, d_a_, st);
-    Q4D_CK(cudaStreamEndCapture(st, &gr));
-    Q4D_CK(cudaGraphInstantiate(&g_, gr, 0));
-    cudaGraphDestroy(gr);
+    set_loop_cond(hw, d_stop_, d_ncyc_, cap_, dec_.d_posn_, D_ + 1, dec_.max_tail_, mtp_.max_ctx_, st);
+    cudaGraph_t tmp;
+    Q4D_CK(cudaStreamEndCapture(st, &tmp));
+    Q4D_CK(cudaGraphInstantiate(&g_, G, 0));
+    cudaGraphDestroy(G);
     dec_.dev_mode_ = mtp_.dev_mode_ = false;
     mtp_.st_ = mst;
 }
 
-std::vector<int32_t> SpecLoop::run(int batch) {
+std::vector<int32_t> SpecLoop::run(int /*batch*/) {
     cudaStream_t st = dec_.st_;
     int32_t h_nout = 0, h_stop = 0, posn[2];
-    while (true) {
-        Q4D_CK(cudaMemcpy(posn, dec_.d_posn_, 8, cudaMemcpyDeviceToHost));
-        const int room = std::min(dec_.max_tail_ - posn[1], mtp_.max_ctx_ - posn[0]) / (D_ + 1) - 1;
-        const int nb = std::min(batch, room);
-        if (nb <= 0) { std::fprintf(stderr, "q4d: SpecLoop out of context\n"); break; }
-        for (int i = 0; i < nb; ++i) Q4D_CK(cudaGraphLaunch(g_, st));
-        Q4D_CK(cudaMemcpyAsync(&h_nout, d_nout_, 4, cudaMemcpyDeviceToHost, st));
-        Q4D_CK(cudaMemcpyAsync(&h_stop, d_stop_, 4, cudaMemcpyDeviceToHost, st));
-        Q4D_CK(cudaStreamSynchronize(st));
-        if (h_stop) break;
-    }
+    Q4D_CK(cudaMemcpy(posn, dec_.d_posn_, 8, cudaMemcpyDeviceToHost));
+    if (posn[1] + D_ + 1 > dec_.max_tail_) { std::fprintf(stderr, "q4d: SpecLoop out of context\n"); return {}; }
+    Q4D_CK(cudaMemsetAsync(d_ncyc_, 0, 4, st));
+    Q4D_CK(cudaGraphLaunch(g_, st));   // 一次发射跑完整段生成
+    Q4D_CK(cudaMemcpyAsync(&h_nout, d_nout_, 4, cudaMemcpyDeviceToHost, st));
+    Q4D_CK(cudaMemcpyAsync(&h_stop, d_stop_, 4, cudaMemcpyDeviceToHost, st));
+    Q4D_CK(cudaStreamSynchronize(st));
+    if (!h_stop) std::fprintf(stderr, "q4d: SpecLoop stopped by cycle cap / context limit\n");
     std::vector<int32_t> out(h_nout);
     if (h_nout) Q4D_CK(cudaMemcpy(out.data(), d_out_, h_nout * 4, cudaMemcpyDeviceToHost));
     Q4D_CK(cudaMemcpy(stats_, d_stats_, 8, cudaMemcpyDeviceToHost));

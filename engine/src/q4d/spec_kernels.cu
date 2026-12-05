@@ -104,6 +104,20 @@ __global__ void k_build_vtok(int32_t* dst, const int32_t* x, const int32_t* draf
 
 __global__ void k_copy_i32(int32_t* dst, const int32_t* src) { pdl_sync(); if (threadIdx.x == 0) *dst = *src; }
 
+struct Conds { cudaGraphConditionalHandle h[4]; };
+__global__ void k_set_catchup(Conds c, int n, const int32_t* a) {
+    pdl_sync();
+    if (threadIdx.x == 0) for (int i = 0; i < n; ++i) cudaGraphSetConditional(c.h[i], *a >= i + 1 ? 1u : 0u);
+}
+__global__ void k_set_loop(cudaGraphConditionalHandle h, const int32_t* stop, int32_t* ncyc, int cap, const int32_t* pos_n, int step,
+                           int tail_cap, int ctx_cap) {
+    pdl_sync();
+    if (threadIdx.x != 0) return;
+    const int n = ++*ncyc;
+    const bool go = !*stop && n < cap && pos_n[1] + step <= tail_cap && pos_n[0] + step <= ctx_cap;
+    cudaGraphSetConditional(h, go ? 1u : 0u);
+}
+
 }  // namespace
 
 void embed_iq4nl_rows(const uint8_t* table, size_t row_bytes, const int32_t* tokens, int n, int n_embd, float* out,
@@ -126,5 +140,13 @@ void build_vtok(int32_t* dst, const int32_t* x, const int32_t* draft, int D, cud
     q4d_launch(k_build_vtok, 1, 32, 0, st, dst, x, draft, D);
 }
 void copy_i32(int32_t* dst, const int32_t* src, cudaStream_t st) { q4d_launch(k_copy_i32, 1, 32, 0, st, dst, src); }
+void set_catchup_conds(const cudaGraphConditionalHandle* h, int n, const int32_t* a, cudaStream_t st) {
+    Conds c{}; for (int i = 0; i < n && i < 4; ++i) c.h[i] = h[i];
+    k_set_catchup<<<1, 32, 0, st>>>(c, n, a);
+}
+void set_loop_cond(cudaGraphConditionalHandle h, const int32_t* stop, int32_t* ncyc, int cap, const int32_t* pos_n, int step,
+                   int tail_cap, int ctx_cap, cudaStream_t st) {
+    k_set_loop<<<1, 32, 0, st>>>(h, stop, ncyc, cap, pos_n, step, tail_cap, ctx_cap);
+}
 
 }  // namespace q4d

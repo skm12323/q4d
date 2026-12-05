@@ -1,7 +1,7 @@
 #pragma once
 // M3：GPU 常驻投机循环。一轮（草稿 D 步 -> verify(D+1) -> 接受 -> 按设备端 a 提交 -> MTP 追赶 -> 选下一轮 h）
 // 捕获成一个 CUDA graph，主机连续发射若干轮后才同步一次（看 EOS / 取输出）。token 全程在设备上。
-// MTP 追赶固定跑 D 步：a 之后的几步只写到下一轮草稿会先覆盖的位置，结果与主机循环逐位一致。
+// 整段生成是一个 WHILE 条件节点（一次发射跑到 EOS）；MTP 追赶第 i 步包在 IF(a >= i) 里。
 #include "decode.hpp"
 #include "mtp.hpp"
 #include <vector>
@@ -27,10 +27,12 @@ private:
     int D_, max_out_;
     cudaGraphExec_t g_ = nullptr;
     uint8_t* tok_embd_ = nullptr;
-    void* ple_reg_ = nullptr; bool ple_registered_ = false; uint8_t* ple_copy_ = nullptr;
     int32_t *d_hist_ = nullptr, *d_x_ = nullptr, *d_draft_ = nullptr, *d_vtok_ = nullptr, *d_a_ = nullptr, *d_P_ = nullptr;
     int32_t *d_out_ = nullptr, *d_nout_ = nullptr, *d_stop_ = nullptr, *d_eog_ = nullptr, *d_stats_ = nullptr;
     int n_eog_ = 0;
+    int32_t* d_ncyc_ = nullptr;
+    int cap_ = 1 << 30;   // 每次发射的轮数上限
+    cudaStream_t st2_ = nullptr;
     float* d_hprev_ = nullptr;
     void **d_dstS_ = nullptr, **d_srcS_ = nullptr, **d_dstC_ = nullptr, **d_srcC_ = nullptr, **d_dstP_ = nullptr, **d_srcP_ = nullptr;
     int n_gdn_ = 0;
