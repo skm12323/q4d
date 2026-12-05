@@ -148,7 +148,7 @@ __global__ void __launch_bounds__(32 * GEMV_WARPS) gemv_hc_split_rows_kernel(Gem
 }
 
 void gemv_hc_split(const GemvArgs& a, float* P, cudaStream_t st, int rows, size_t x_stride, size_t p_stride) {
-    if (rows >= 2 && rows <= 4 && !std::getenv("Q4D_HC_ROWS_OFF")) {
+    if (rows >= 2 && rows <= 4 && std::getenv("Q4D_HC_ROWS")) {   // 实测无收益（额外行的权重读本来就命中 L2；合并后各行串行），默认关
         const dim3 g((a.w.out + 3) / 4, HC);
         switch (rows) {
         case 2: q4d_launch(gemv_hc_split_rows_kernel<2>, g, 32 * GEMV_WARPS, 0, st, a, P, x_stride, p_stride); return;

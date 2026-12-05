@@ -21,5 +21,10 @@
   `engine/data/sub64k_p1.i32`。
 - MTP 多步微调已交给训练子 agent（2–4 GPU h，报告 `docs/draft-train/MTP-FT-REPORT.md`）。
 
+## P1 进行中
+- **HC T 行共享权重读（Claude）**：逐位正确，但无收益（验证 T=2 5329→5481、T=3 6893→6796、T=4 8271→8296 µs）。
+  原因：额外行的 HC 权重读本来就命中 L2；合并后各行在同一 CTA 串行，反而失去并行度。HC 的多行增量来自延迟链和 wave 切分
+  （up_mix T=1 仅 64 个 1024 线程 CTA，T=3 变 192 个，超过一个 wave）。默认关（`Q4D_HC_ROWS=1` 打开），等 Codex 的 HC 版本对照。
+
 ## 下一步：P1
 HC 的 T 行共享权重读 + 单步 HC 融合读；GDN 批 pre / 快照指针切换 / 分层持久化；QSA T 行批处理。验收：T=1 ≤ 3.6 ms、V(2) ≤ 4.6 ms、V(3) ≤ 5.4 ms（GPU 循环内口径另记）。

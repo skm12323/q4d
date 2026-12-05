@@ -810,7 +810,7 @@ void hc_lo_ss(const float* P, int rows, const float* ss, float* lo, float* v, cu
 }
 void hc_up_mix(const WView& up, const float* P, int rows, const float* ss, const float* xw, float* mixed, float* v, cudaStream_t st,
                Q8_1Block* qm, HcRows ro) {
-    if (ro.n >= 2 && ro.n <= 4 && !std::getenv("Q4D_HC_ROWS_OFF")) {   // T 行共享权重读
+    if (ro.n >= 2 && ro.n <= 4 && std::getenv("Q4D_HC_ROWS")) {   // T 行共享权重读：实测无收益，默认关
         const dim3 g(N_EMBD / 32);
         switch (ro.n) {
         case 2: q4d_launch(k_hc_up_mix_rows<2>, g, 1024, 0, st, up.p, up.row_bytes, P, rows, ss, xw, mixed, v, qm, ro); return;
