@@ -1064,7 +1064,7 @@ void gdn_recur_rows(float* S, const float* c, const float* beta, const float* g,
 bool gdn_fused_enabled() {
     static const bool enabled = [] {
         const char* v = std::getenv("Q4D_GDN_FUSED");
-        return v && v[0] == '1' && v[1] == '\0';
+        return !(v && v[0] == '0');   // 默认开（M4 P1：T=1 与验证均更快，逐位相同）；Q4D_GDN_FUSED=0 关
     }();
     return enabled;
 }
