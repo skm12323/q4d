@@ -32,23 +32,19 @@ SpecLoop::SpecLoop(Decoder& dec, Mtp& mtp, const ModelW& w, int depth, int max_o
     const ggml_tensor* pt = w.ple_table;
     if (pt->type != GGML_TYPE_IQ4_NL) { std::fprintf(stderr, "q4d: PLE table type %d, expected IQ4_NL\n", (int) pt->type); std::abort(); }
     const size_t pt_bytes = ggml_nbytes(pt);
-    const size_t pg = (size_t) sysconf(_SC_PAGESIZE);
-    uint8_t* base = (uint8_t*) ((uintptr_t) pt->data & ~(pg - 1));
-    const size_t span = ((uintptr_t) pt->data + pt_bytes - (uintptr_t) base + pg - 1) & ~(pg - 1);
     const uint8_t* dev_tab = nullptr;
-    cudaError_t e = cudaHostRegister(base, span, cudaHostRegisterMapped | cudaHostRegisterReadOnly);
-    if (e == cudaSuccess) {
-        ple_reg_ = base; ple_registered_ = true;
-        void* dp; Q4D_CK(cudaHostGetDevicePointer(&dp, base, 0));
-        dev_tab = (const uint8_t*) dp + ((const uint8_t*) pt->data - base);
-        std::fprintf(stderr, "q4d: PLE table %.1f GB host-registered (mapped)\n", pt_bytes / 1e9);
-    } else {
-        cudaGetLastError();
-        std::fprintf(stderr, "q4d: cudaHostRegister failed (%s), copying PLE table to pinned memory\n", cudaGetErrorString(e));
+    int dev = 0, pageable = 0;
+    Q4D_CK(cudaGetDevice(&dev));
+    Q4D_CK(cudaDeviceGetAttribute(&pageable, cudaDevAttrPageableMemoryAccess, dev));
+    if (pageable && !std::getenv("Q4D_PLE_PINNED")) {   // HMM：GPU 可直接读可分页内存（llama 的 mmap）
+        dev_tab = (const uint8_t*) pt->data;
+        std::fprintf(stderr, "q4d: PLE table %.1f GB read in place (pageable memory access)\n", pt_bytes / 1e9);
+    } else {   // cudaHostRegister 逐页锁 mmap 太慢（实测 ~16 MB/s），改为拷进 pinned 内存
         Q4D_CK(cudaHostAlloc(&ple_copy_, pt_bytes, cudaHostAllocMapped));
         std::memcpy(ple_copy_, pt->data, pt_bytes);
         void* dp; Q4D_CK(cudaHostGetDevicePointer(&dp, ple_copy_, 0));
         dev_tab = (const uint8_t*) dp;
+        std::fprintf(stderr, "q4d: PLE table %.1f GB copied to pinned host memory\n", pt_bytes / 1e9);
     }
     PleParams p;
     p.table = dev_tab; p.row_bytes = pt->nb[1];
