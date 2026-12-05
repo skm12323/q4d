@@ -12,11 +12,6 @@ namespace q4d {
 
 namespace {
 template <class T> T* dalloc(size_t n) { T* p; Q4D_CK(cudaMalloc(&p, n * sizeof(T))); Q4D_CK(cudaMemset(p, 0, n * sizeof(T))); return p; }
-void** dptrs(const std::vector<void*>& v) {
-    void** p; Q4D_CK(cudaMalloc(&p, v.size() * sizeof(void*)));
-    Q4D_CK(cudaMemcpy(p, v.data(), v.size() * sizeof(void*), cudaMemcpyHostToDevice));
-    return p;
-}
 }  // namespace
 
 SpecLoop::SpecLoop(Decoder& dec, Mtp& mtp, const ModelW& w, int depth, int max_out, const std::vector<int32_t>& eog)
@@ -72,18 +67,6 @@ SpecLoop::SpecLoop(Decoder& dec, Mtp& mtp, const ModelW& w, int depth, int max_o
         d_stamps_ = dalloc<uint64_t>((size_t) LOG_CAP * NSTAMP); d_logp_ = dalloc<float>((size_t) LOG_CAP * (1 + D_));
         d_probs_ = dalloc<float>(Decoder::VMAX); d_lcyc_ = dalloc<int32_t>(1);
     } else log_path_ = nullptr;
-
-    std::vector<void*> dS, sS, dC, sC;
-    for (int il = 0; il < N_LAYER; ++il) {
-        if (is_qsa(il)) continue;
-        dS.push_back(dec.d_S_[il]); dC.push_back(dec.d_cs_[il]);
-        for (int r = 0; r < Decoder::VMAX; ++r) { sS.push_back(dec.S_slot_[il][r]); sC.push_back(dec.cs_slot_[il][r]); }
-    }
-    n_gdn_ = (int) dS.size();
-    d_dstS_ = dptrs(dS); d_srcS_ = dptrs(sS); d_dstC_ = dptrs(dC); d_srcC_ = dptrs(sC);
-    std::vector<void*> dP = {dec.d_ple_hist_}, sP;
-    for (int r = 0; r < Decoder::VMAX; ++r) sP.push_back(dec.ple_slot_[r]);
-    d_dstP_ = dptrs(dP); d_srcP_ = dptrs(sP);
 
     dec.tok_embd_dev_ = tok_embd_; dec.tok_row_bytes_ = te->nb[1]; dec.ple_dev_ = p; dec.d_hist_ = d_hist_;
     mtp.tok_embd_dev_ = tok_embd_; mtp.tok_row_bytes_ = te->nb[1];
@@ -145,9 +128,6 @@ void SpecLoop::capture() {
     aa.x = d_x_; aa.a_out = d_a_; aa.out = d_out_; aa.nout = d_nout_; aa.stop = d_stop_; aa.max_out = max_out_;
     aa.eog = d_eog_; aa.n_eog = n_eog_; aa.stats = d_stats_;
     spec_accept(aa, st);
-    select_copy(d_dstS_, d_srcS_, Decoder::VMAX, n_gdn_, (size_t) GDN_HV * GDN_S * GDN_S * 4, d_a_, st);
-    select_copy(d_dstC_, d_srcC_, Decoder::VMAX, n_gdn_, (size_t) GDN_QKV * 3 * 4, d_a_, st);
-    select_copy(d_dstP_, d_srcP_, Decoder::VMAX, 1, (size_t) HC * N_EMBD * 9 * 4, d_a_, st);
     if (log_path_) stamp(d_stamps_, d_lcyc_, 3, NSTAMP, LOG_CAP, st);
     // MTP 追赶 P+1..P+a：第 i 步包在 IF(a >= i) 条件节点里
     set_pos_from(mtp_.d_posn_, d_P_, 1, st);
@@ -188,8 +168,8 @@ void SpecLoop::capture() {
 
 std::vector<int32_t> SpecLoop::run(int /*batch*/) {
     cudaStream_t st = dec_.st_;
-    int32_t h_nout = 0, h_stop = 0, posn[2];
-    Q4D_CK(cudaMemcpy(posn, dec_.d_posn_, 8, cudaMemcpyDeviceToHost));
+    int32_t h_nout = 0, h_stop = 0, posn[3];
+    Q4D_CK(cudaMemcpy(posn, dec_.d_posn_, sizeof posn, cudaMemcpyDeviceToHost));
     if (posn[1] + D_ + 1 > dec_.max_tail_) { std::fprintf(stderr, "q4d: SpecLoop out of context\n"); return {}; }
     Q4D_CK(cudaMemsetAsync(d_ncyc_, 0, 4, st));
     Q4D_CK(cudaGraphLaunch(g_, st));   // 一次发射跑完整段生成
@@ -219,10 +199,12 @@ std::vector<int32_t> SpecLoop::run(int /*batch*/) {
         Q4D_CK(cudaMemset(d_lcyc_, 0, 4));
     }
     // 把主机侧镜像同步回 Decoder，便于之后继续用主机路径
-    Q4D_CK(cudaMemcpy(posn, dec_.d_posn_, 8, cudaMemcpyDeviceToHost));
+    Q4D_CK(cudaMemcpy(posn, dec_.d_posn_, sizeof posn, cudaMemcpyDeviceToHost));
     dec_.hist_.resize(posn[0]);
     Q4D_CK(cudaMemcpy(dec_.hist_.data(), d_hist_, posn[0] * 4, cudaMemcpyDeviceToHost));
     dec_.n_tail_ = posn[1];
+    dec_.recur_slot_ = posn[2];
+    dec_.vT_ = 0;
     return out;
 }
 

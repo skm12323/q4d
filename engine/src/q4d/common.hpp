@@ -27,8 +27,13 @@ struct WView {
 constexpr int N_EMBD = 2048, N_LAYER = 40, HC = 4, HC_LR = 256, N_VOCAB = 248320;
 constexpr int N_HEAD = 16, N_HEAD_KV = 2, HEAD_DIM = 256, ROPE_DIMS = 64;
 constexpr int GDN_HK = 16, GDN_HV = 32, GDN_S = 128, GDN_CONV = 4, GDN_QKV = 8192, GDN_INNER = 4096;
+constexpr size_t GDN_STATE_SIZE = GDN_HV * GDN_S * GDN_S, GDN_CONV_HISTORY_SIZE = GDN_QKV * (GDN_CONV - 1);
+constexpr size_t PLE_HISTORY_SIZE = HC * N_EMBD * 9;
+// One committed slot and up to four speculative rows, shared by GDN and PLE.
+constexpr int RECUR_SLOTS = 5;
 constexpr int N_EXPERT = 256, TOPK = 8, FF_EXP = 512;
 constexpr int IDX_HEADS = 4, IDX_DIM = 128, IDX_TOPK = 2048, KPOOL = 4;
+constexpr int IDX_CELL_STRIDE = IDX_TOPK + 8, IDX_COUNT_STRIDE = 8;
 constexpr float RMS_EPS = 1e-6f, ROPE_BASE = 1e7f;
 inline bool is_qsa(int il) { return il % 4 == 3; }
 

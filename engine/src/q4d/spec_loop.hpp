@@ -34,8 +34,6 @@ private:
     int cap_ = 1 << 30;   // 每次发射的轮数上限
     cudaStream_t st2_ = nullptr;
     float* d_hprev_ = nullptr;
-    void **d_dstS_ = nullptr, **d_srcS_ = nullptr, **d_dstC_ = nullptr, **d_srcC_ = nullptr, **d_dstP_ = nullptr, **d_srcP_ = nullptr;
-    int n_gdn_ = 0;
     int stats_[2] = {0, 0};
     // 测量（Q4D_SPEC_LOG=<文件>）：每轮 5 个时间戳（开始 / 草稿完 / 验证完 / 接受+提交完 / 追赶完）、接受数与草稿概率
     static constexpr int LOG_CAP = 8192, NSTAMP = 5;

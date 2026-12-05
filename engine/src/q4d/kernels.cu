@@ -11,12 +11,17 @@ namespace {
 __device__ __forceinline__ float sigm(float x) { return 1.f / (1.f + expf(-x)); }
 __device__ __forceinline__ float silu(float x) { return x / (1.f + expf(-x)); }
 
+__device__ __forceinline__ float warp_sum(float v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    return v;
+}
+
 // 整块求和（blockDim 为 32 的倍数，≤ 1024）；结果广播给所有线程
 __device__ float block_sum(float v) {
     __shared__ float sh[32];
     const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, nw = (blockDim.x + 31) >> 5;
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    v = warp_sum(v);
     __syncthreads();
     if (lane == 0) sh[w] = v;
     __syncthreads();
@@ -358,6 +363,62 @@ __global__ void k_gdn_pre(const float* qkv, const float* cs, const float* w, flo
     }
 }
 
+constexpr int GDN_QKVZ = GDN_QKV + GDN_INNER;
+constexpr int GDN_BA = 2 * GDN_HV;
+
+struct GdnConvHistory {
+    float s0, s1, s2;
+};
+
+__device__ __forceinline__ GdnConvHistory gdn_load_history(const float* cs, int ch) {
+    return {cs[3 * ch], cs[3 * ch + 1], cs[3 * ch + 2]};
+}
+
+__device__ __forceinline__ float gdn_conv_step(GdnConvHistory& hist, const float* w, float x) {
+    const float y = silu(hist.s0 * w[0] + hist.s1 * w[1] + hist.s2 * w[2] + x * w[3]);
+    hist = {hist.s1, hist.s2, x};
+    return y;
+}
+
+__device__ __forceinline__ void gdn_store_history(float* cs, int ch, GdnConvHistory hist) {
+    cs[3 * ch] = hist.s0;
+    cs[3 * ch + 1] = hist.s1;
+    cs[3 * ch + 2] = hist.s2;
+}
+
+__device__ __forceinline__ float gdn_decay(float x, float dt, float a) {
+    const float xx = x + dt;
+    const float sp = xx > 20.f ? xx : logf(1.f + expf(xx));
+    return sp * a;
+}
+
+template <bool MultiRow>
+__global__ void k_gdn_pre_rows(const float* qkvz, float* cs, const float* w, float* c, const float* ba,
+                               const float* dt, const float* a, float* beta, float* g,
+                               const int32_t* current, int rows) {
+    pdl_sync();
+    const int b = blockIdx.x, t = threadIdx.x, ch = b * GDN_S + t;
+    const int slot = *current;
+    auto hist = gdn_load_history(cs + slot * GDN_CONV_HISTORY_SIZE, ch);
+    const float* ww = w + ch * GDN_CONV;
+    const int count = MultiRow ? rows : 1;
+    for (int r = 0; r < count; ++r) {
+        const float o = gdn_conv_step(hist, ww, qkvz[r * GDN_QKVZ + ch]);
+        const int out = (slot + r + 1) % RECUR_SLOTS;
+        gdn_store_history(cs + out * GDN_CONV_HISTORY_SIZE, ch, hist);
+        if (b < 2 * GDN_HK) {
+            const float ssq = block_sum(o * o);
+            c[r * GDN_QKV + ch] = o / sqrtf(ssq + RMS_EPS);
+        } else {
+            c[r * GDN_QKV + ch] = o;
+        }
+        if (b == 0 && t < GDN_HV) {
+            beta[r * GDN_HV + t] = sigm(ba[r * GDN_BA + t]);
+            g[r * GDN_HV + t] = gdn_decay(ba[r * GDN_BA + GDN_HV + t], dt[t], a[t]);
+        }
+    }
+}
+
 // ---------------------------------------------------------------- GDN
 __global__ void k_gdn_conv(const float* qkv, float* cs, const float* w, float* c) {
     pdl_sync();
@@ -416,31 +477,36 @@ __global__ void __launch_bounds__(256) k_gdn_recur(const float* S, const float* 
     (void) part;
 }
 // 多行版（M3 verify）：状态片只读一次，按行顺序推进，每行都把状态写到自己的快照槽。每步运算与单行 kernel 相同 -> 逐位一致。
-__global__ void __launch_bounds__(256) k_gdn_recur_rows(const float* S, GdnRows gr) {
+template <bool MultiRow>
+__global__ void __launch_bounds__(256) k_gdn_recur_rows(float* S, const float* cc, const float* beta,
+                                                       const float* g, float* o, const int32_t* current, int rows) {
     pdl_sync();
     const int h = blockIdx.x, j0 = blockIdx.y * GDN_ROWS, kh = h % GDN_HK, t = threadIdx.x;
     __shared__ float q[GDN_S], k[GDN_S];
     __shared__ float M[GDN_ROWS][GDN_S + 1];
-    const float* base = S + (size_t) h * GDN_S * GDN_S + (size_t) j0 * GDN_S;
+    const int slot = *current;
+    float* tile = S + (h * GDN_S + j0) * GDN_S;
+    const float* base = tile + slot * GDN_STATE_SIZE;
     for (int i = t; i < GDN_ROWS * GDN_S; i += 256) M[i / GDN_S][i % GDN_S] = base[i];
     const int row = t / 8, pt = t % 8, j = j0 + row;
-    for (int r = 0; r < gr.n; ++r) {
-        const float* c = gr.c + r * gr.sc;
+    const int count = MultiRow ? rows : 1;
+    for (int r = 0; r < count; ++r) {
+        const float* c = cc + r * GDN_QKV;
         __syncthreads();
         if (t < GDN_S) { q[t] = c[kh * GDN_S + t]; k[t] = c[GDN_HK * GDN_S + kh * GDN_S + t]; }
-        const float e = expf(gr.g[r * gr.sb + h]);
+        const float e = expf(g[r * GDN_HV + h]);
         for (int i = t; i < GDN_ROWS * GDN_S; i += 256) M[i / GDN_S][i % GDN_S] *= e;
         __syncthreads();
         float dk = 0.f;
         for (int i = pt; i < GDN_S; i += 8) dk += M[row][i] * k[i];
         dk += __shfl_xor_sync(0xffffffffu, dk, 1); dk += __shfl_xor_sync(0xffffffffu, dk, 2); dk += __shfl_xor_sync(0xffffffffu, dk, 4);
-        const float d = (c[2 * GDN_HK * GDN_S + h * GDN_S + j] - dk) * gr.beta[r * gr.sb + h];
+        const float d = (c[2 * GDN_HK * GDN_S + h * GDN_S + j] - dk) * beta[r * GDN_HV + h];
         float acc = 0.f;
         for (int i = pt; i < GDN_S; i += 8) { const float m = M[row][i] + k[i] * d; M[row][i] = m; acc += m * q[i]; }
         acc += __shfl_xor_sync(0xffffffffu, acc, 1); acc += __shfl_xor_sync(0xffffffffu, acc, 2); acc += __shfl_xor_sync(0xffffffffu, acc, 4);
-        if (pt == 0) gr.o[r * gr.so + h * GDN_S + j] = acc * (1.f / sqrtf((float) GDN_S));
+        if (pt == 0) o[r * GDN_INNER + h * GDN_S + j] = acc * (1.f / sqrtf((float) GDN_S));
         __syncthreads();
-        float* obase = gr.So[r] + (size_t) h * GDN_S * GDN_S + (size_t) j0 * GDN_S;
+        float* obase = tile + ((slot + r + 1) % RECUR_SLOTS) * GDN_STATE_SIZE;
         for (int i = t; i < GDN_ROWS * GDN_S; i += 256) obase[i] = M[i / GDN_S][i % GDN_S];
     }
 }
@@ -454,6 +520,104 @@ template <bool MR> __global__ void k_gdn_out_norm(const float* o, const float* z
     const float r = x * sc * w[i] * sigm(z[h * GDN_S + i]);
     on[h * GDN_S + i] = r;
     if (q) quant_warp_q8_1(r, q + (h * GDN_S + i) / 32);
+}
+
+// One CTA owns the 128 output channels of a value head. S stays in registers
+// across rows. Heads h and h+GDN_HK recompute q/k locally; only h owns their conv snapshots.
+template <bool MultiRow>
+__global__ void __launch_bounds__(GDN_S * 8) k_gdn_fused(float* S, float* cs, const float* qkvz, const float* convw,
+                                                        const float* ba, const float* dt, const float* a, const float* norm,
+                                                        float* o, float* on, Q8_1Block* qo, const int32_t* current, int rows) {
+    pdl_sync();
+    constexpr int Warps = GDN_S / 32;
+    constexpr int Cols = GDN_S / 8;
+    const int h = blockIdx.x, kh = h % GDN_HK, t = threadIdx.x;
+    const int j = t / 8, pt = t % 8, lane = t % 32, warp = t / 32;
+    const int slot = *current;
+    const int count = MultiRow ? rows : 1;
+    const int qch = kh * GDN_S + t, kch = (GDN_HK + kh) * GDN_S + t;
+    const int vch = (2 * GDN_HK + h) * GDN_S + t;
+    const float* cinit = cs + slot * GDN_CONV_HISTORY_SIZE;
+    GdnConvHistory qhist{}, khist{}, vhist{};
+    if (t < GDN_S) {
+        qhist = gdn_load_history(cinit, qch);
+        khist = gdn_load_history(cinit, kch);
+        vhist = gdn_load_history(cinit, vch);
+    }
+    float* srow = S + (h * GDN_S + j) * GDN_S + pt;
+    float m[Cols];
+#pragma unroll
+    for (int i = 0; i < Cols; ++i) m[i] = srow[slot * GDN_STATE_SIZE + 8 * i];
+
+    __shared__ float q[GDN_S], k[GDN_S], v[GDN_S], out[GDN_S];
+    __shared__ float qsum[Warps], ksum[Warps], osum[Warps], beta, decay;
+    for (int r = 0; r < count; ++r) {
+        const int dst = (slot + r + 1) % RECUR_SLOTS;
+        const float* x = qkvz + r * GDN_QKVZ;
+        float* cnext = cs + dst * GDN_CONV_HISTORY_SIZE;
+        float qc = 0.f, kc = 0.f;
+        if (t < GDN_S) {
+            qc = gdn_conv_step(qhist, convw + qch * GDN_CONV, x[qch]);
+            kc = gdn_conv_step(khist, convw + kch * GDN_CONV, x[kch]);
+            v[t] = gdn_conv_step(vhist, convw + vch * GDN_CONV, x[vch]);
+            const float qs = warp_sum(qc * qc), ks = warp_sum(kc * kc);
+            if (lane == 0) { qsum[warp] = qs; ksum[warp] = ks; }
+            if (h < GDN_HK) {
+                gdn_store_history(cnext, qch, qhist);
+                gdn_store_history(cnext, kch, khist);
+            }
+            gdn_store_history(cnext, vch, vhist);
+        }
+        if (t == 0) {
+            beta = sigm(ba[r * GDN_BA + h]);
+            decay = expf(gdn_decay(ba[r * GDN_BA + GDN_HV + h], dt[h], a[h]));
+        }
+        __syncthreads();
+        if (t < GDN_S) {
+            float qs = 0.f, ks = 0.f;
+#pragma unroll
+            for (int w = 0; w < Warps; ++w) { qs += qsum[w]; ks += ksum[w]; }
+            q[t] = qc / sqrtf(qs + RMS_EPS);
+            k[t] = kc / sqrtf(ks + RMS_EPS);
+        }
+        __syncthreads();
+        float dk = 0.f;
+#pragma unroll
+        for (int i = 0; i < Cols; ++i) {
+            m[i] = __fmul_rn(m[i], decay);
+            dk = fmaf(m[i], k[pt + 8 * i], dk);
+        }
+        dk += __shfl_xor_sync(0xffffffffu, dk, 1); dk += __shfl_xor_sync(0xffffffffu, dk, 2); dk += __shfl_xor_sync(0xffffffffu, dk, 4);
+        const float d = (v[j] - dk) * beta;
+        float acc = 0.f;
+#pragma unroll
+        for (int i = 0; i < Cols; ++i) {
+            m[i] = fmaf(k[pt + 8 * i], d, m[i]);
+            acc = fmaf(m[i], q[pt + 8 * i], acc);
+            srow[dst * GDN_STATE_SIZE + 8 * i] = m[i];
+        }
+        acc += __shfl_xor_sync(0xffffffffu, acc, 1); acc += __shfl_xor_sync(0xffffffffu, acc, 2); acc += __shfl_xor_sync(0xffffffffu, acc, 4);
+        if (pt == 0) out[j] = acc * (1.f / sqrtf((float) GDN_S));
+        __syncthreads();
+        float ov = 0.f;
+        if (t < GDN_S) {
+            ov = out[t];
+            const float s = warp_sum(ov * ov);
+            if (lane == 0) osum[warp] = s;
+        }
+        __syncthreads();
+        if (t < GDN_S) {
+            float ss = 0.f;
+#pragma unroll
+            for (int w = 0; w < Warps; ++w) ss += osum[w];
+            const int ch = h * GDN_S + t, i = r * GDN_INNER + ch;
+            const float sc = 1.f / sqrtf(ss / GDN_S + RMS_EPS);
+            const float val = ov * sc * norm[t] * sigm(x[GDN_QKV + ch]);
+            if (o) o[i] = ov;
+            on[i] = val;
+            if (qo) quant_warp_q8_1(val, qo + i / 32);
+        }
+    }
 }
 
 // ---------------------------------------------------------------- QSA
@@ -473,10 +637,20 @@ __device__ void rope_head(float* x /*smem, 256*/, int pos) {
     if (t < ROPE_DIMS) x[t] = r;
     __syncthreads();
 }
+template <bool MultiRow>
 __global__ void k_qsa_prep(const float* qg, const float* kk, const float* vv, const float* qnw, const float* knw,
-                           const int32_t* pos_n, float* qn, float* gate, uint16_t* kt, uint16_t* vt, float* kf, int rr) {
+                           const int32_t* pos_n, float* qn, float* gate, uint16_t* kt, uint16_t* vt, float* kf) {
     pdl_sync();
     __shared__ float x[HEAD_DIM];
+    const int rr = MultiRow ? blockIdx.y : 0;
+    if constexpr (MultiRow) {
+        qg += rr * (2 * N_HEAD * HEAD_DIM);
+        kk += rr * (N_HEAD_KV * HEAD_DIM);
+        vv += rr * (N_HEAD_KV * HEAD_DIM);
+        qn += rr * (N_HEAD * HEAD_DIM);
+        gate += rr * (N_HEAD * HEAD_DIM);
+        if (kf) kf += rr * (N_HEAD_KV * HEAD_DIM);
+    }
     const int pos = pos_n[0] + rr;
     uint16_t* kd = kt + (size_t) (pos_n[1] + rr) * 512;
     uint16_t* vd = vt + (size_t) (pos_n[1] + rr) * 512;
@@ -500,11 +674,21 @@ __global__ void k_qsa_prep(const float* qg, const float* kk, const float* vv, co
     }
 }
 constexpr int QSA_MAXC = IDX_TOPK + KPOOL;   // 选中的 cell 最多 2048 + 3
+template <bool MultiRow>
 __global__ void __launch_bounds__(256) k_qsa_attn(const float* qn, const uint16_t* kb, const uint16_t* vb, int n_base,
                                                   const uint16_t* kt, const uint16_t* vt, const int32_t* cells,
                                                   const int32_t* n_cells, const float* gate, float* o, float* opre,
                                                   Q8_1Block* qo) {
     pdl_sync();
+    if constexpr (MultiRow) {
+        const int rr = blockIdx.y;
+        const int off = rr * (N_HEAD * HEAD_DIM);
+        qn += off; gate += off; o += off;
+        cells += rr * IDX_CELL_STRIDE;
+        n_cells += rr * IDX_COUNT_STRIDE;
+        if (opre) opre += off;
+        if (qo) qo += off / 32;
+    }
     __shared__ float q[HEAD_DIM];
     __shared__ float p[QSA_MAXC];
     const int h = blockIdx.x, kv = h / (N_HEAD / N_HEAD_KV), t = threadIdx.x, lane = t & 31, w = t >> 5;
@@ -705,9 +889,18 @@ __global__ void k_moe_combine(const float* ye, const float* ysh, const float* sh
 }
 
 // ---------------------------------------------------------------- PLE
+template <bool Snapshots>
 __global__ void k_ple(float* R, const float* key, const float* value, const float* nk, const float* nq, const float* nc,
-                      const uint16_t* convw, const float* hist, float* ss, const float* wn, float* xw, float* histo) {
+                      const uint16_t* convw, float* hist_base, float* ss, const float* wn, float* xw,
+                      const int32_t* current, int row) {
     pdl_sync();
+    const float* hist = hist_base;
+    float* histo = hist_base;
+    if constexpr (Snapshots) {
+        const int slot = (*current + row) % RECUR_SLOTS;
+        hist += slot * PLE_HISTORY_SIZE;
+        histo += ((slot + 1) % RECUR_SLOTS) * PLE_HISTORY_SIZE;
+    }
     const int r = blockIdx.x;   // stream
     float* Rr = R + r * N_EMBD;
     const float* kr = key + r * N_EMBD;
@@ -844,6 +1037,11 @@ void gdn_pre(const float* qkv, float* cs, const float* convw, float* c, const fl
              float* beta, float* g, cudaStream_t st, float* cs_out) {
     q4d_launch(k_gdn_pre, GDN_QKV / GDN_S, GDN_S, 0, st, qkv, (const float*) cs, convw, c, ba, dt, a, beta, g, cs_out ? cs_out : cs);
 }
+void gdn_pre_rows(const float* qkvz, float* cs, const float* convw, float* c, const float* ba, const float* dt,
+                  const float* a, float* beta, float* g, const int32_t* current, int rows, cudaStream_t st) {
+    q4d_launch(rows > 1 ? k_gdn_pre_rows<true> : k_gdn_pre_rows<false>, GDN_QKV / GDN_S, GDN_S, 0,
+               st, qkvz, cs, convw, c, ba, dt, a, beta, g, current, rows);
+}
 void gdn_conv(const float* qkv, float* cs, const float* w, float* c, cudaStream_t st) {
     q4d_launch(k_gdn_conv, GDN_QKV / 256, 256, 0, st, qkv, cs, w, c);
     q4d_launch(k_l2norm_heads, 2 * GDN_HK, GDN_S, 0, st, c);
@@ -858,21 +1056,43 @@ void gdn_out_norm(const float* o, const float* z, const float* w, float* on, cud
                   int rows, size_t so, size_t sz, size_t sq) {
     q4d_launch(rows > 1 ? k_gdn_out_norm<true> : k_gdn_out_norm<false>, dim3(GDN_HV, rows), GDN_S, 0, st, o, z, w, on, q, so, sz, sq);
 }
-void gdn_recur_rows(const float* S, const GdnRows& gr, cudaStream_t st) {
-    q4d_launch(k_gdn_recur_rows, dim3(GDN_HV, GDN_S / GDN_ROWS), 256, 0, st, S, gr);
+void gdn_recur_rows(float* S, const float* c, const float* beta, const float* g, float* o,
+                    const int32_t* current, int rows, cudaStream_t st) {
+    q4d_launch(rows > 1 ? k_gdn_recur_rows<true> : k_gdn_recur_rows<false>, dim3(GDN_HV, GDN_S / GDN_ROWS), 256, 0,
+               st, S, c, beta, g, o, current, rows);
+}
+bool gdn_fused_enabled() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("Q4D_GDN_FUSED");
+        return v && v[0] == '1' && v[1] == '\0';
+    }();
+    return enabled;
+}
+void gdn_fused(float* S, float* cs, const float* qkvz, const float* convw, const float* ba, const float* dt,
+               const float* a, const float* norm, float* o, float* on, Q8_1Block* q,
+               const int32_t* current, int rows, cudaStream_t st) {
+    q4d_launch(rows > 1 ? k_gdn_fused<true> : k_gdn_fused<false>, GDN_HV, GDN_S * 8, 0,
+               st, S, cs, qkvz, convw, ba, dt, a, norm, o, on, q, current, rows);
 }
 void qsa_prep(const float* qg, const float* k, const float* v, const float* qnw, const float* knw, const int32_t* pos_n,
-              float* qn, float* gate, uint16_t* kd, uint16_t* vd, cudaStream_t st, float* kf, int r) {
-    q4d_launch(k_qsa_prep, N_HEAD + N_HEAD_KV, HEAD_DIM, 0, st, qg, k, v, qnw, knw, pos_n, qn, gate, kd, vd, kf, r);
+              float* qn, float* gate, uint16_t* kd, uint16_t* vd, cudaStream_t st, float* kf, int rows) {
+    q4d_launch(rows > 1 ? k_qsa_prep<true> : k_qsa_prep<false>, dim3(N_HEAD + N_HEAD_KV, rows), HEAD_DIM, 0,
+               st, qg, k, v, qnw, knw, pos_n, qn, gate, kd, vd, kf);
 }
 void qsa_attn(const float* qn, const uint16_t* kb, const uint16_t* vb, int n_base, const uint16_t* kt, const uint16_t* vt,
               const int32_t* cells, const int32_t* n_cells, const float* gate, float* o, cudaStream_t st, float* opre,
-              Q8_1Block* qo) {
-    q4d_launch(k_qsa_attn, N_HEAD, 256, 0, st, qn, kb, vb, n_base, kt, vt, cells, n_cells, gate, o, opre, qo);
+              Q8_1Block* qo, int rows) {
+    q4d_launch(rows > 1 ? k_qsa_attn<true> : k_qsa_attn<false>, dim3(N_HEAD, rows), 256, 0,
+               st, qn, kb, vb, n_base, kt, vt, cells, n_cells, gate, o, opre, qo);
 }
-__global__ void k_advance(int32_t* p) {
-    pdl_sync(); p[0] += 1; p[1] += 1; }
-void advance_pos(int32_t* pos_n, cudaStream_t st) { q4d_launch(k_advance, 1, 1, 0, st, pos_n); }
+template <bool CommitState> __global__ void k_advance(int32_t* p) {
+    pdl_sync();
+    p[0] += 1; p[1] += 1;
+    if constexpr (CommitState) p[2] = (p[2] + 1) % RECUR_SLOTS;
+}
+void advance_pos(int32_t* pos_n, cudaStream_t st, bool commit_state) {
+    q4d_launch(commit_state ? k_advance<true> : k_advance<false>, 1, 1, 0, st, pos_n);
+}
 void router_top8(const float* logits, int32_t* ids, float* w, cudaStream_t st, int rows) {
     q4d_launch(k_router, rows, N_EXPERT, 0, st, logits, ids, w);
 }
@@ -893,8 +1113,10 @@ void moe_combine(const float* ye, const float* ysh, const float* shg, float* y, 
     q4d_launch(k_moe_combine, N_EMBD / 256, 256, 0, st, ye, ysh, shg, y);
 }
 void ple_apply(float* R, const float* key, const float* value, const float* nk, const float* nq, const float* nc,
-               const uint16_t* convw, float* hist, cudaStream_t st, float* ss, const float* wn, float* xw, float* hist_out) {
-    q4d_launch(k_ple, HC, 256, 0, st, R, key, value, nk, nq, nc, convw, (const float*) hist, ss, wn, xw, hist_out ? hist_out : hist);
+               const uint16_t* convw, float* hist, cudaStream_t st, float* ss, const float* wn, float* xw,
+               const int32_t* current, int row) {
+    q4d_launch(current ? k_ple<true> : k_ple<false>, HC, 256, 0, st, R, key, value, nk, nq, nc, convw,
+               hist, ss, wn, xw, current, row);
 }
 namespace {
 __global__ void k_gather_rows(const uint8_t* src, size_t row_bytes, const int32_t* ids, uint8_t* dst) {

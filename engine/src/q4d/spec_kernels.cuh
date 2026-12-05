@@ -27,7 +27,7 @@ struct AcceptArgs {
     const int32_t* draft = nullptr;   // [D]
     const int32_t* vtok = nullptr;    // [D+1]：x 与草稿（verify 输入）
     const int32_t* vout = nullptr;    // [D+1]：verify 每行 argmax
-    int32_t* pos_n = nullptr;         // 主模型 {pos, n_tail}，提交后 += a+1
+    int32_t* pos_n = nullptr;         // 主模型 {pos, n_tail, recurrent slot}，提交前进 a+1
     int32_t* hist = nullptr;          // 历史 token，按绝对位置
     int32_t* x = nullptr;             // 下一轮输入 token（= vout[a]）
     int32_t* a_out = nullptr;
@@ -37,8 +37,6 @@ struct AcceptArgs {
 };
 void spec_accept(const AcceptArgs& a, cudaStream_t st);
 
-// dst[k] = src[k][*a]，每项 bytes 字节（float4 拷贝，要求 16B 对齐）。src 为设备端指针表 [n][VMAX]
-void select_copy(void* const* dst, void* const* src, int vmax, int n, size_t bytes, const int32_t* a, cudaStream_t st);
 // dst = base + (*a) * stride（float）拷 n 个 float
 void select_rows(float* dst, const float* base, size_t stride, int n, const int32_t* a, cudaStream_t st);
 // mtp_pos = {pos_src[0] + off, pos_src[0] + off}

@@ -36,15 +36,15 @@ Decoder::Decoder(const ModelW& w, int max_tail) : w_(w), max_tail_(max_tail) {
     Q4D_CK(cudaStreamCreateWithFlags(&st_, cudaStreamNonBlocking));
     for (int il = 0; il < N_LAYER; ++il) {
         if (!is_qsa(il)) {
-            d_S_[il] = dalloc((size_t) GDN_HV * GDN_S * GDN_S);
-            d_cs_[il] = dalloc((size_t) GDN_QKV * 3);
+            d_S_[il] = dalloc(RECUR_SLOTS * GDN_STATE_SIZE);
+            d_cs_[il] = dalloc(RECUR_SLOTS * GDN_CONV_HISTORY_SIZE);
         } else {
             Q4D_CK(cudaMalloc(&tail_k_[il], (size_t) max_tail * 512 * 2));
             Q4D_CK(cudaMalloc(&tail_v_[il], (size_t) max_tail * 512 * 2));
             Q4D_CK(cudaMalloc(&idx_tail_[il], (size_t) max_tail * 256 * 2));
         }
     }
-    d_ple_hist_ = dalloc((size_t) HC * N_EMBD * 9);
+    d_ple_hist_ = dalloc(RECUR_SLOTS * PLE_HISTORY_SIZE);
     d_ss_ = dalloc(2 * N_LAYER * 32 + 32);
     d_P_ = dalloc(HC * 512);
     d_kraw_ = dalloc(IDX_DIM); d_qraw_ = dalloc(IDX_HEADS * IDX_DIM); d_qi_ = dalloc(IDX_HEADS * IDX_DIM);
@@ -63,7 +63,7 @@ Decoder::Decoder(const ModelW& w, int max_tail) : w_(w), max_tail_(max_tail) {
     d_x0_ = dalloc(N_EMBD); d_pemb_ = dalloc(N_EMBD); d_pkey_ = dalloc(HC * N_EMBD); d_pval_ = dalloc(N_EMBD);
     d_logits_ = dalloc(N_VOCAB); d_tv_ = dalloc(256);
     Q4D_CK(cudaMalloc(&d_ti_, 256 * 4)); Q4D_CK(cudaMalloc(&d_tok_, 4));
-    Q4D_CK(cudaMalloc(&d_posn_, 2 * 4));
+    Q4D_CK(cudaMalloc(&d_posn_, 3 * sizeof(int32_t)));
     d_hlast_ = dalloc(HC * N_EMBD);
     Q4D_CK(cudaMalloc(&qx_mixed_, (N_EMBD / 32) * sizeof(Q8_1Block)));
     Q4D_CK(cudaMalloc(&qx_on_, (GDN_INNER / 32) * sizeof(Q8_1Block)));
@@ -161,7 +161,18 @@ void Decoder::build_batches() {
     }
 }
 
-Decoder::~Decoder() { if (gexec_) cudaGraphExecDestroy(gexec_); cudaStreamDestroy(st_); }
+Decoder::~Decoder() {
+    for (auto g : gexec_) if (g) cudaGraphExecDestroy(g);
+    for (auto g : vgraph_) if (g) cudaGraphExecDestroy(g);
+    for (int il = 0; il < N_LAYER; ++il) {
+        if (is_qsa(il)) continue;
+        cudaFree(d_S_[il]);
+        cudaFree(d_cs_[il]);
+    }
+    cudaFree(d_ple_hist_);
+    cudaFree(d_posn_);
+    cudaStreamDestroy(st_);
+}
 
 void Decoder::attach(llama_context* ctx, int n_past, const std::vector<int32_t>& hist) {
     llama_synchronize(ctx);
@@ -169,11 +180,15 @@ void Decoder::attach(llama_context* ctx, int n_past, const std::vector<int32_t>&
     if (!hyb) { std::fprintf(stderr, "q4d: memory is not hybrid\n"); std::abort(); }
     llama_memory_recurrent* rec = hyb->get_mem_recr();
     llama_kv_cache* kv = hyb->get_mem_attn();
+    bool verify_cache_changed = n_base_ != n_past;
     for (int il = 0; il < N_LAYER; ++il) {
         if (!is_qsa(il)) {
-            Q4D_CK(cudaMemcpy(d_S_[il], rec->s_l[il]->data, (size_t) GDN_HV * GDN_S * GDN_S * 4, cudaMemcpyDeviceToDevice));
-            Q4D_CK(cudaMemcpy(d_cs_[il], rec->r_l[il]->data, (size_t) GDN_QKV * 3 * 4, cudaMemcpyDeviceToDevice));
+            Q4D_CK(cudaMemcpy(d_S_[il], rec->s_l[il]->data, GDN_STATE_SIZE * sizeof(float), cudaMemcpyDeviceToDevice));
+            Q4D_CK(cudaMemcpy(d_cs_[il], rec->r_l[il]->data, GDN_CONV_HISTORY_SIZE * sizeof(float), cudaMemcpyDeviceToDevice));
         } else {
+            const auto* old_k = kv_k_[il];
+            const auto* old_v = kv_v_[il];
+            const auto* old_idx = idx_base_[il];
             kv_k_[il] = kv_v_[il] = nullptr;
             for (auto& L : kv->layers)
                 if ((int) L.il == il) { kv_k_[il] = (const uint16_t*) L.k->data; kv_v_[il] = (const uint16_t*) L.v->data; }
@@ -190,14 +205,19 @@ void Decoder::attach(llama_context* ctx, int n_past, const std::vector<int32_t>&
                     idx_base_[il] = (const uint16_t*) L.k->data;
                 }
             if (!idx_base_[il]) { std::fprintf(stderr, "q4d: no indexer cache for layer %d\n", il); std::abort(); }
+            verify_cache_changed |= old_k != kv_k_[il] || old_v != kv_v_[il] || old_idx != idx_base_[il];
         }
     }
-    Q4D_CK(cudaMemcpy(d_ple_hist_, rec->p_l[1]->data, (size_t) HC * N_EMBD * 9 * 4, cudaMemcpyDeviceToDevice));
+    Q4D_CK(cudaMemcpy(d_ple_hist_, rec->p_l[1]->data, PLE_HISTORY_SIZE * sizeof(float), cudaMemcpyDeviceToDevice));
     n_base_ = n_past; n_tail_ = 0; hist_ = hist;
+    recur_slot_ = 0;
+    vT_ = 0;
     if ((n_base_ + max_tail_) / KPOOL > IDX_MAX_POOLS) { std::fprintf(stderr, "q4d: M1 indexer supports <= 16384 cells (n_past %d + tail %d)\n", n_base_, max_tail_); std::abort(); }
-    const int32_t pn[2] = {n_past, 0};
+    const int32_t pn[3] = {n_past, 0, recur_slot_};
     Q4D_CK(cudaMemcpy(d_posn_, pn, sizeof pn, cudaMemcpyHostToDevice));
-    if (gexec_) { cudaGraphExecDestroy(gexec_); gexec_ = nullptr; }   // 指针（KV 基址、n_base）变了，重新捕获
+    for (auto& g : gexec_) if (g) { cudaGraphExecDestroy(g); g = nullptr; }
+    if (verify_cache_changed)
+        for (auto& g : vgraph_) if (g) { cudaGraphExecDestroy(g); g = nullptr; }
 }
 
 void Decoder::emit(const std::string& name, const float* d, int n) {
@@ -247,6 +267,7 @@ void Decoder::hc_mix(const HcW& hw, bool head, int slot, int il) {
 void Decoder::layer(int il) {
     const LayerW& L = w_.L[il];
     const std::string sfx = "-" + std::to_string(il);
+    const bool fused = gdn_fused_enabled();
     if (on_inject && il > 0) {
         Q4D_CK(cudaStreamSynchronize(st_));
         if (on_inject("l_last-" + std::to_string(il - 1), d_R_, HC * N_EMBD)) hc_ss(d_R_, ss(2 * il), L.hc_attn.norm, d_xn_, st_);
@@ -254,16 +275,27 @@ void Decoder::layer(int il) {
     if (il == 1) {
         GemvArgs a; a.w = L.ple_key; a.x = d_pemb_; a.y = d_pkey_; gemv(a, st_);
         GemvArgs b; b.w = L.ple_value; b.x = d_pemb_; b.y = d_pval_; gemv(b, st_);
-        ple_apply(d_R_, d_pkey_, d_pval_, L.ple_norm_key, L.ple_norm_query, L.ple_norm_conv, L.ple_conv1d, d_ple_hist_, st_, ss(2 * il), L.hc_attn.norm, d_xn_);
+        float* hist = d_ple_hist_ + (fused ? 0 : recur_slot_ * PLE_HISTORY_SIZE);
+        ple_apply(d_R_, d_pkey_, d_pval_, L.ple_norm_key, L.ple_norm_query, L.ple_norm_conv,
+                  L.ple_conv1d, hist, st_, ss(2 * il), L.hc_attn.norm, d_xn_, fused ? recur_slot_dev() : nullptr);
     }
     hc_mix(L.hc_attn, false, 2 * il, il);
     if (!is_qsa(il)) {
         if (gemv_emulate_q8()) run(b_attn_[il]);
         else run2(b2_attn_[il]);
-        gdn_pre(d_qkvz_, d_cs_[il], L.ssm_conv1d, d_c_, d_ba_, L.ssm_dt, L.ssm_a, d_beta_, d_g_, st_);
-        gdn_recur(d_S_[il], d_c_, d_beta_, d_g_, d_o_, st_);
-        emit("attn_output" + sfx, d_o_, GDN_INNER);
-        gdn_out_norm(d_o_, d_qkvz_ + GDN_QKV, L.ssm_norm, d_on_, st_, gemv_emulate_q8() ? nullptr : qx_on_);
+        auto* qon = gemv_emulate_q8() ? nullptr : qx_on_;
+        if (fused) {
+            gdn_fused(d_S_[il], d_cs_[il], d_qkvz_, L.ssm_conv1d, d_ba_, L.ssm_dt, L.ssm_a, L.ssm_norm,
+                      on_tensor ? d_o_ : nullptr, d_on_, qon, recur_slot_dev(), 1, st_);
+            emit("attn_output" + sfx, d_o_, GDN_INNER);
+        } else {
+            float* cs = d_cs_[il] + recur_slot_ * GDN_CONV_HISTORY_SIZE;
+            float* S = d_S_[il] + recur_slot_ * GDN_STATE_SIZE;
+            gdn_pre(d_qkvz_, cs, L.ssm_conv1d, d_c_, d_ba_, L.ssm_dt, L.ssm_a, d_beta_, d_g_, st_);
+            gdn_recur(S, d_c_, d_beta_, d_g_, d_o_, st_);
+            emit("attn_output" + sfx, d_o_, GDN_INNER);
+            gdn_out_norm(d_o_, d_qkvz_ + GDN_QKV, L.ssm_norm, d_on_, st_, qon);
+        }
         if (gemv_emulate_q8()) { GemvArgs c; c.w = L.ssm_out; c.x = d_on_; c.y = d_y_; gemv(c, st_); }
         else gemv2(j2_out_[il], 1, st_);
         emit("linear_attn_out" + sfx, d_y_, N_EMBD);
@@ -335,7 +367,7 @@ void Decoder::forward() {
     emit("result_output", d_logits_, N_VOCAB);
     argmax(d_logits_, N_VOCAB, d_tok_, d_tv_, d_ti_, st_);
     Q4D_CK(cudaMemcpyAsync(h_tok_, d_tok_, 4, cudaMemcpyDeviceToHost, st_));
-    advance_pos(d_posn_, st_);
+    advance_pos(d_posn_, st_, gdn_fused_enabled());
 }
 
 int32_t Decoder::step(int32_t token) {
@@ -352,15 +384,16 @@ int32_t Decoder::step(int32_t token) {
     if (debug) {
         forward();
     } else {
-        if (!gexec_) {
+        auto& exec = gexec_[gdn_fused_enabled() ? 0 : recur_slot_];
+        if (!exec) {
             cudaGraph_t g;
             Q4D_CK(cudaStreamBeginCapture(st_, cudaStreamCaptureModeThreadLocal));
             forward();
             Q4D_CK(cudaStreamEndCapture(st_, &g));
-            Q4D_CK(cudaGraphInstantiate(&gexec_, g, 0));
+            Q4D_CK(cudaGraphInstantiate(&exec, g, 0));
             cudaGraphDestroy(g);
         }
-        Q4D_CK(cudaGraphLaunch(gexec_, st_));
+        Q4D_CK(cudaGraphLaunch(exec, st_));
     }
     Q4D_CK(cudaStreamSynchronize(st_));
     if (timing) {
@@ -371,6 +404,8 @@ int32_t Decoder::step(int32_t token) {
     }
     hist_.push_back(token);
     ++n_tail_;
+    if (gdn_fused_enabled()) recur_slot_ = (recur_slot_ + 1) % RECUR_SLOTS;
+    vT_ = 0;
     return *h_tok_;
 }
 
