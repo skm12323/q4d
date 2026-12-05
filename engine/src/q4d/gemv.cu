@@ -162,6 +162,7 @@ namespace {
 constexpr unsigned FULL_WARP = 0xffffffffu;
 
 __global__ void k_quantize_q8_1(const float* x, Q8_1Block* qx, int blocks) {
+    pdl_sync();
     const int b = blockIdx.x * GEMV_WARPS + threadIdx.x / 32;
     if (b >= blocks) return;
     const int lane = threadIdx.x % 32;
@@ -396,6 +397,21 @@ __global__ void __launch_bounds__(32 * GEMV_WARPS, Q4D_GEMV2_MINB) k_gemv2(const
     const Gemv2Args& j = jobs ? jobs[job] : single;
     if (jobs) block -= j.block0;
     const GemvArgs& a = j.a;
+    // PDL：job 表与稠密权重是静态的，等上游之前先把本块要读的权重行预取进 L2；mat_ids / qx / y / y_scale 都在 wait 之后读
+    if (!a.mat_ids) {
+        const int wpr0 = gemv2_wpr(a.w.type, a.w.in), rpw0 = gemv2_rpw(a.w.type, a.w.in);
+        const int rows_pb = GEMV_WARPS / wpr0 * rpw0;
+        const int nr0 = a.nrows < 0 ? a.w.out - a.r0 : a.nrows;
+        const int r0 = block * rows_pb;
+        if (r0 < nr0) {
+            const int n = min(rows_pb, nr0 - r0);
+            const char* p = (const char*) (a.w.p + (size_t) a.mat * a.w.mat_bytes + (size_t) (a.r0 + r0) * a.w.row_bytes);
+            const size_t bytes = (size_t) n * a.w.row_bytes;
+            for (size_t o = (size_t) threadIdx.x * 128; o < bytes; o += (size_t) blockDim.x * 128)
+                asm volatile("prefetch.global.L2 [%0];" :: "l"(p + o));
+        }
+    }
+    pdl_sync();
     if (j.skip_neg && a.mat_ids[a.mat_slot] < 0) return;   // 未用的专家槽（M3 并集表），整块退出
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     const int wpr = gemv2_wpr(a.w.type, a.w.in), rpb = GEMV_WARPS / wpr;
@@ -496,14 +512,14 @@ void launch_gemv2(const Gemv2Args& single, const Gemv2Args* jobs, int n_jobs, in
     if (blocks <= 0) return;
     const int threads = 32 * GEMV_WARPS;
     switch (tokens) {
-    case 1: k_gemv2<1><<<blocks, threads, 0, st>>>(single, jobs, n_jobs); break;
-    case 2: k_gemv2<2><<<blocks, threads, 0, st>>>(single, jobs, n_jobs); break;
-    case 3: k_gemv2<3><<<blocks, threads, 0, st>>>(single, jobs, n_jobs); break;
-    case 4: k_gemv2<4><<<blocks, threads, 0, st>>>(single, jobs, n_jobs); break;
-    case 5: k_gemv2<5><<<blocks, threads, 0, st>>>(single, jobs, n_jobs); break;
-    case 6: k_gemv2<6><<<blocks, threads, 0, st>>>(single, jobs, n_jobs); break;
-    case 7: k_gemv2<7><<<blocks, threads, 0, st>>>(single, jobs, n_jobs); break;
-    case 8: k_gemv2<8><<<blocks, threads, 0, st>>>(single, jobs, n_jobs); break;
+    case 1: q4d_launch(k_gemv2<1>, blocks, threads, 0, st, single, jobs, n_jobs); break;
+    case 2: q4d_launch(k_gemv2<2>, blocks, threads, 0, st, single, jobs, n_jobs); break;
+    case 3: q4d_launch(k_gemv2<3>, blocks, threads, 0, st, single, jobs, n_jobs); break;
+    case 4: q4d_launch(k_gemv2<4>, blocks, threads, 0, st, single, jobs, n_jobs); break;
+    case 5: q4d_launch(k_gemv2<5>, blocks, threads, 0, st, single, jobs, n_jobs); break;
+    case 6: q4d_launch(k_gemv2<6>, blocks, threads, 0, st, single, jobs, n_jobs); break;
+    case 7: q4d_launch(k_gemv2<7>, blocks, threads, 0, st, single, jobs, n_jobs); break;
+    case 8: q4d_launch(k_gemv2<8>, blocks, threads, 0, st, single, jobs, n_jobs); break;
     }
 }
 
@@ -513,7 +529,7 @@ void gemv2_quantize(const float* x, Q8_1Block* qx, int in, int tokens, cudaStrea
     if (in <= 0 || in % 32 || tokens <= 0 || tokens > 8) return;
     const int blocks = in / 32;
     const dim3 grid((blocks + GEMV_WARPS - 1) / GEMV_WARPS, tokens);
-    k_quantize_q8_1<<<grid, 32 * GEMV_WARPS, 0, st>>>(x, qx, blocks);
+    q4d_launch(k_quantize_q8_1, grid, 32 * GEMV_WARPS, 0, st, x, qx, blocks);
 }
 
 int gemv2_blocks(const Gemv2Args& j) {
