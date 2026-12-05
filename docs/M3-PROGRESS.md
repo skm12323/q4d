@@ -58,9 +58,24 @@ verify(T=2) 6.6 ms、T=3 7.9 ms，而 T=1 一步 4.7 ms —— verify 是瓶颈�
 
 - 现在 d1 在三类提示上都最好；d2/d3 只对代码划算（散文/中文接受率低）。
 
+## GPU 常驻投机循环（2026-12-05 夜，`engine/src/q4d/spec_loop.cpp`、`spec_kernels.cu`）
+- token 全程在设备上：token 嵌入表（IQ4_NL 286 MB）整张进显存；PLE n-gram 表（11.5 GB）放 **CUDA pinned 主机内存**，GPU 经 PCIe 原地读
+  （加载时 `per_layer_token_embd` 用 `ggml_backend_cuda_host_buffer_type()`，`load_mode = NONE`、`lazy_mode = OFF`）。设备端嵌入与 CPU 逐位一致。
+- 接受判定、写历史 / 输出、按设备端 a 选快照提交（S / conv / PLE 历史）、选下一轮 h，全是 kernel；
+  **整段生成是一个 CUDA graph WHILE 条件节点**（一次发射跑到 EOS），MTP 追赶第 i 步包在 IF(a ≥ i) 条件节点里。
+- 踩坑：`cudaHostRegister` 锁 llama 的 mmap（PLE 默认按需 mmap 读）极慢；另拷一份 pinned 在 64 GB 上限下触发 cgroup OOM，连 ssh 会话一起被杀。
+  现在测试都放在 `systemd-run --user --scope -p MemoryMax=56G` 里跑。
+- 实测（sub96kz，n_gen 256，全部 GPU == GREEDY 且 SPEC == GREEDY）：
+
+| tok/s | d1 散文 | d1 代码 | d1 中文 | d2 散文 | d2 代码 | d2 中文 | d3 代码 |
+|---|---|---|---|---|---|---|---|
+| 不投机 | 229.6 | 223.1 | 226.3 | | | | |
+| 主机循环 | 258.8 | 274.5 | 244.5 | 223.5 | 272.4 | 218.5 | 245.4 |
+| **GPU 循环** | **281.1** | **297.3** | **263.2** | 239.5 | 291.5 | 230.3 | 258.4 |
+
 ## 下一步（按收益排序）
 1. ~~专家 GEMV 效率~~（部分完成：27→22.8 µs/层；离带宽上限仍有 ~2×，序言延迟是主因，可试持久化 kernel / PDL）。原计划：gemv2 对 in=512 的 Q5_K down 与小 out 的专家 gu 每 warp 多行、提高在途字节；T=1 也会受益（down 15 µs → ~6 µs）。较难，按规则 Claude + Codex sol 双实现。
 2. ~~MTP 提速~~（已完成：gemv2 + 96K 子词表头，0.55 → 0.30 ms/步）。余下：草稿 D 步在 GPU 上链式执行（需 GPU 端子词表嵌入），省每步主机同步。
-3. **去掉主机往返**：commit 改指针轮换、草稿/验证/接受全在 GPU 上（graph 条件节点或设备端循环），省 commit 0.4 ms 与每轮同步。
+3. ~~去掉主机往返~~（已完成：GPU 常驻循环）。原计划：commit 改指针轮换、草稿/验证/接受全在 GPU 上（graph 条件节点或设备端循环），省 commit 0.4 ms 与每轮同步。
 4. gemv2 加 PDL + L2 预取（现为普通发射）。
 5. 散文接受率低（d2 只 2.0 tok/轮）是 MTP 头本身的上限 → 训练草稿头（见 `docs/draft-train/P0-REPORT.md`）。
