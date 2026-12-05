@@ -73,6 +73,15 @@ verify(T=2) 6.6 ms、T=3 7.9 ms，而 T=1 一步 4.7 ms —— verify 是瓶颈�
 | 主机循环 | 258.8 | 274.5 | 244.5 | 223.5 | 272.4 | 218.5 | 245.4 |
 | **GPU 循环** | **281.1** | **297.3** | **263.2** | 239.5 | 291.5 | 230.3 | 258.4 |
 
+## gemv2 PDL（2026-12-05 夜）
+- gemv2 与 q8_1 量化改用 PDL 发射：等上游之前先读静态 job 表、把稠密权重预取进 L2；mat_ids / 激活 / y 在 wait 之后读。输出逐字节不变。
+- T=1 decode 226.6 → **234.2 tok/s**；GPU 循环 d1 代码 297.3 → **302.0**（GPU == GREEDY）。
+- 剖析（T=1，670 个 kernel/步）：跨度 4.05 ms，GPU 空闲仅 11 µs；带宽下限约 1.95 ms，差距来自依赖链本身（每个 kernel 交接约 3 µs）。
+  下一步的杠杆是**减少串行 kernel 数**：
+  - 路由融进 gate/up GEMV（每块在 smem 重算 top-8，省 router kernel，每层约 5 µs）；
+  - swiglu + q8_1 量化融进 down GEMV（每块自己算本专家 512 维输入，省 swiglu kernel，每层约 4–8 µs）；
+  - GDN pre/recur/out_norm 合并；HC combine 与下一次 HC split 合并（需跨块同步，较难）。
+
 ## 下一步（按收益排序）
 1. ~~专家 GEMV 效率~~（部分完成：27→22.8 µs/层；离带宽上限仍有 ~2×，序言延迟是主因，可试持久化 kernel / PDL）。原计划：gemv2 对 in=512 的 Q5_K down 与小 out 的专家 gu 每 warp 多行、提高在途字节；T=1 也会受益（down 15 µs → ~6 µs）。较难，按规则 Claude + Codex sol 双实现。
 2. ~~MTP 提速~~（已完成：gemv2 + 96K 子词表头，0.55 → 0.30 ms/步）。余下：草稿 D 步在 GPU 上链式执行（需 GPU 端子词表嵌入），省每步主机同步。
