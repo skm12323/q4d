@@ -348,8 +348,10 @@ void Decoder::layer(int il) {
         run(b_ffn_down_[il]);
     } else {
         run2(b2_gu_[il]);
+        if (std::getenv("Q4D_DBG_EXPERT_TWICE")) run2(b2_gu_[il]);   // 调试：L2 命中上限
         if (!b2_down_[il].plan.fuse_swiglu) swiglu(d_ge_, d_ue_, d_he_, (TOPK + 1) * FF_EXP, st_, qx_he_);   // 融合时在 down kernel 里做
         run2(b2_down_[il]);
+        if (std::getenv("Q4D_DBG_EXPERT_TWICE")) run2(b2_down_[il]);
     }
     if (on_tensor) moe_combine(d_ye_, d_ye_ + TOPK * N_EMBD, d_shg_, d_y_, st_);   // 仅调试时物化 ffn_out
     emit("ffn_out" + sfx, d_y_, N_EMBD);

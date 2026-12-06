@@ -152,8 +152,10 @@ void Decoder::verify_forward(int T) {
             router_union(v_rl_, v_ids_, v_rw_, T, VMAX, UMAX, u_ids_, u_map_, u_w_, st_);   // 路由 + 并集一个 kernel
         }
         run2(bvt_gu_[T][il], T);
+        if (std::getenv("Q4D_DBG_EXPERT_TWICE")) run2(bvt_gu_[T][il], T);   // 调试：第二遍权重已在 L2，测 L2 命中时的上限（结果幂等）
         if (!bvt_down_[T][il].plan.fuse_swiglu) swiglu(u_ge_, u_ue_, u_he_, (UMAX + 1) * VMAX * FF_EXP, st_, u_qhe_);
         run2(bvt_down_[T][il], T);
+        if (std::getenv("Q4D_DBG_EXPERT_TWICE")) run2(bvt_down_[T][il], T);
         {   // MoE 汇总直接按 umap 读并集输出（省掉 moe_gather）
             HcRows rm = rc; rm.umap = u_map_; rm.yd = u_yd_; rm.vmax = VMAX;
             hc_combine_ss(v_R_, nullptr, v_ye_, v_shg_, v_v_, SS(0, 2 * il + 2),
