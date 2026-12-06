@@ -41,9 +41,26 @@ def main():
     ap.add_argument("--runs", type=int, default=5)
     ap.add_argument("--n", type=int, default=256)
     ap.add_argument("--tag", required=True)
+    ap.add_argument("--set", default="std", choices=["std", "adapt"],
+                    help="std = 3 条固定提示；adapt = bench/prompts/adapt_{code,prose,zh}.txt 的 24 条（每类按总 token / 总时间汇总）")
     a = ap.parse_args()
     one(a.url, "Say hi.", 8)  # warm-up
     res = {}
+    if a.set == "adapt":
+        for cls in ("code", "prose", "zh"):
+            ps = [l.strip() for l in open(pathlib.Path(__file__).parent / "prompts" / f"adapt_{cls}.txt", encoding="utf-8") if l.strip()]
+            per = []
+            for p in ps:
+                xs = [one(a.url, p, a.n) for _ in range(a.runs)]
+                per.append((statistics.median(x[0] for x in xs), statistics.median(x[1] for x in xs)))
+            agg = sum(n for _, n in per) / sum(n / t for t, n in per if t)
+            res[cls] = {"agg_tps": agg, "per_prompt": per}
+            print(f"{cls:6s} agg {agg:7.1f} tok/s  " + " ".join(f"{t:.1f}" for t, _ in per))
+        out = pathlib.Path(__file__).parent / "results" / f"{datetime.date.today()}-{a.tag}-adapt24.json"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps({"tag": a.tag, "url": a.url, "n": a.n, "set": "adapt24", "results": res}, indent=1))
+        print("saved", out)
+        return
     for name, p in PROMPTS.items():
         xs = []
         for _ in range(a.runs):

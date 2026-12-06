@@ -2,7 +2,7 @@
 # Strata 最新主线单路基准，参数取自 Strata #8058（单张 5090 最佳配置）：--spec 5 --spec-min-p 0.5 --pcie-frac 0，
 # 另测 "draftvocab" 档：STRATA_HC_Q8=1 STRATA_SPEC_COST=1 --mtp-draft-vocab terminal/data/draft_vocab_en.bin。
 # 每档整段持 GPU 锁、放在 56G 内存上限 scope 里（与 P1 训练共用 GPU / 64G 内存上限）。
-# 用法: bench/strata_main_bench.sh [UD-Q4_K_XL] [~/src/Strata-main] [arms...]   arms 默认: base draftvocab
+# 用法: [ADAPT24=1] bench/strata_main_bench.sh [UD-Q4_K_XL] [~/src/Strata-main] [arms...]   arms 默认: base draftvocab；ADAPT24=1 另测 24 条提示
 set -uo pipefail
 Q="${1:-UD-Q4_K_XL}"; TREE="${2:-$HOME/src/Strata-main}"; shift 2 2>/dev/null || true
 ARMS=("${@:-base draftvocab}"); [ $# -eq 0 ] && ARMS=(base draftvocab)
@@ -43,6 +43,7 @@ run() {  # arm
     for _ in \$(seq 240); do curl -sf localhost:18080/health 2>/dev/null | grep -q '\"ready\": *true\|\"status\": *\"ok\"' && break; sleep 2; done
     sleep 3
     '$PY' '$HERE/server_decode.py' --url http://127.0.0.1:18080 --runs 5 --n 256 --tag '$TAG-$arm'
+    [ -n \"${ADAPT24:-}\" ] && '$PY' '$HERE/server_decode.py' --url http://127.0.0.1:18080 --runs 1 --n 256 --set adapt --tag '$TAG-$arm'
     kill \$pid; wait \$pid 2>/dev/null; sleep 3
     pkill -f '[S]trata-main/build-q4lite/strata' ; sleep 2   # 引擎子进程兜底
     nvidia-smi --query-compute-apps=pid --format=csv,noheader | grep -q . && echo 'WARN: GPU procs left'
