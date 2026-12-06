@@ -1031,7 +1031,9 @@ ExpertGemvPlan make_expert_gemv_plan(const Gemv2Args* jobs, int n_jobs) {
     const int cap = p.down ? 16 : 32;
     // 验证（并集表 ≥ 16 槽）按上限估算，保持按 T 裁剪任务表之前的条带数（实测更多更小的条带在 T=2 时慢约 60 µs）
     const int units = (p.routed >= 16 ? cap : (p.routed < cap ? p.routed : cap)) + 2 * p.shared;
-    static const float smul = [] { const char* e = std::getenv("Q4D_EXPERT_SMUL"); return e ? (float) std::atof(e) : 1.f; }();   // 调试：条带数倍率
+    // 验证（并集表 ≥ 16 槽）条带数加倍：每个 SM 更多块、更多在途读取。实测验证 T=2/3/4 分别 −83/−150/−240 µs；T=1 解码无变化，保持 1 倍。
+    static const float smul_env = [] { const char* e = std::getenv("Q4D_EXPERT_SMUL"); return e ? (float) std::atof(e) : 0.f; }();
+    const float smul = smul_env > 0.f ? smul_env : (p.routed >= 16 ? 2.f : 1.f);
     const int stripes = (int) (smul * ((2 * sms + units / 2) / units));
     const int tiles = p.down ? 128 : 64;
     p.stripes = stripes < 1 ? 1 : (stripes > tiles ? tiles : stripes);
