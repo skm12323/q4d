@@ -92,7 +92,9 @@ __global__ void k_hc_lo_ss(const float* P, int rows, const float* ss, float* lo,
         if (i < HC_LR) lo[i] = silu(x * (1.f / HC));
     }
 }
-template <bool MR> __global__ void __launch_bounds__(1024) k_hc_up_mix(const uint8_t* W, size_t row_bytes, const float* P, int rows,
+// DPW = 每个 warp 负责的 d 数（块内仍是 32 个 d，块大小 1024/DPW）。T≥3 时用 DPW=2：192 个 512 线程块能在一个 wave 内驻留
+// （1024 线程块每 SM 只能驻留 1 个，192 > 170 个 SM 会出现第二个 wave）。每个 d 的算术与量化分组不变 -> 逐位相同。
+template <bool MR, int DPW = 1> __global__ void __launch_bounds__(1024 / DPW) k_hc_up_mix(const uint8_t* W, size_t row_bytes, const float* P, int rows,
                                                     const float* ss, const float* xw, float* mixed, float* v, Q8_1Block* qm,
                                                     HcRows ro) {
     if constexpr (MR) {   // 多行（M3 verify）：blockIdx.y = 行；T=1 实例不含这段
@@ -129,7 +131,9 @@ template <bool MR> __global__ void __launch_bounds__(1024) k_hc_up_mix(const uin
     }
     __syncthreads();
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
-    const int d = d0 + warp;
+#pragma unroll
+    for (int jd = 0; jd < DPW; ++jd) {
+    const int dl = warp + jd * (32 / DPW), d = d0 + dl;
     float m = 0.f;
 #pragma unroll
     for (int s = 0; s < HC; ++s) {
@@ -145,7 +149,8 @@ template <bool MR> __global__ void __launch_bounds__(1024) k_hc_up_mix(const uin
         const int i = s * N_EMBD + d;
         m += xw[i] * sc[s] * sigm(g);
     }
-    if (lane == 0) { mixed[d] = m * (1.f / HC); mo[warp] = m * (1.f / HC); }
+    if (lane == 0) { mixed[d] = m * (1.f / HC); mo[dl] = m * (1.f / HC); }
+    }
     if (qm) {
         __syncthreads();
         if (warp == 0) quant_warp_q8_1(mo[lane], qm + blockIdx.x);
@@ -1114,7 +1119,11 @@ void hc_up_mix(const WView& up, const float* P, int rows, const float* ss, const
         case 4: q4d_launch(k_hc_up_mix_rows<4>, g, 1024, 0, st, up.p, up.row_bytes, P, rows, ss, xw, mixed, v, qm, ro); return;
         }
     }
-    q4d_launch(ro.n > 1 ? k_hc_up_mix<true> : k_hc_up_mix<false>, dim3(N_EMBD / 32, ro.n), 1024, 0, st, up.p, up.row_bytes, P, rows, ss, xw, mixed, v, qm, ro);
+    static const int dpw_min_rows = [] { const char* e = std::getenv("Q4D_UPMIX_DPW2"); return e ? std::atoi(e) : 3; }();
+    if (ro.n >= dpw_min_rows && ro.n > 1)   // 一个 wave 驻留（见 kernel 注释）
+        q4d_launch(k_hc_up_mix<true, 2>, dim3(N_EMBD / 32, ro.n), 512, 0, st, up.p, up.row_bytes, P, rows, ss, xw, mixed, v, qm, ro);
+    else
+        q4d_launch(ro.n > 1 ? k_hc_up_mix<true> : k_hc_up_mix<false>, dim3(N_EMBD / 32, ro.n), 1024, 0, st, up.p, up.row_bytes, P, rows, ss, xw, mixed, v, qm, ro);
 }
 void hc_mix_out(const float* xn, const float* gate, float* mixed, cudaStream_t st) {
     q4d_launch(k_hc_mix_out, N_EMBD / 256, 256, 0, st, xn, gate, mixed);
@@ -1208,11 +1217,12 @@ void router_union(const float* logits, int32_t* ids, float* w, int T, int vmax, 
 }
 void gate_router(const WView& w, const float* x, size_t xs, float* logits, int32_t* ids, float* rw, int T, int vmax, int umax,
                  int32_t* uids, int32_t* umap, float* uw, cudaStream_t st) {
-    static const int rpb = [] { const char* v = std::getenv("Q4D_GATE_RPB"); return v ? std::atoi(v) : 2; }();
+    static const int rpb = [] { const char* v = std::getenv("Q4D_GATE_RPB"); return v ? std::atoi(v) : 4; }();
 #define Q4D_GR(R)     if (T == 1) q4d_launch(k_gate_router<false, R>, dim3(N_EXPERT / R, 1), R * 64, 0, st, w.p, w.row_bytes, x, xs, logits, ids, rw,                            1, vmax, umax, uids, umap, uw);     else q4d_launch(k_gate_router<true, R>, dim3(N_EXPERT / R, T), R * 64, 0, st, w.p, w.row_bytes, x, xs, logits, ids, rw,                     T, vmax, umax, uids, umap, uw);
     switch (rpb) {
     case 1: Q4D_GR(1) break;
-    default: Q4D_GR(2) break;
+    case 2: Q4D_GR(2) break;
+    default: Q4D_GR(4) break;   // 实测最快（T=3 331 µs/40 层，对比 gemv + router_union 404）
     }
 #undef Q4D_GR
 }

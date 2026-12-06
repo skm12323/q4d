@@ -325,9 +325,9 @@ void Decoder::layer(int il) {
     }
     hc_mix(L.hc_ffn, false, 2 * il + 1, il);
     // MoE
-    // 融合时路由在 gate/up 专家 kernel 里做（调试 / 仿真路径仍单独跑）；否则门控 GEMV + 路由一个 kernel
+    // 融合时路由在 gate/up 专家 kernel 里做（调试 / 仿真路径仍单独跑）。T=1 门控 + 路由合一反而慢（尾部串行），保持两个 kernel
     if (!b2_gu_[il].plan.rl || on_tensor || gemv_emulate_q8()) {
-        if (L.gate_inp.type == WType::F32 && L.gate_inp.in == N_EMBD && L.gate_inp.out == N_EXPERT && !std::getenv("Q4D_NO_GATE_ROUTER"))
+        if (std::getenv("Q4D_GATE_ROUTER_T1"))
             gate_router(L.gate_inp, d_mixed_, 0, d_rl_, d_ids_, d_rw_, 1, 1, TOPK, nullptr, nullptr, nullptr, st_);
         else {
             { GemvArgs a; a.w = L.gate_inp; a.x = d_mixed_; a.y = d_rl_; gemv(a, st_); }
