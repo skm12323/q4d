@@ -47,6 +47,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("prefix"); ap.add_argument("index"); ap.add_argument("meta")
     ap.add_argument("--ids", default=None)
+    ap.add_argument("--sweep", action="store_true", help="also sweep the adaptive thresholds (P_DRAFT, P_VERIFY) at D=5")
     a = ap.parse_args()
     drafts = json.load(open(a.prefix + ".anchors.json")); probs = json.load(open(a.prefix + ".probs.json"))
     cat = {json.loads(l)["id"]: json.loads(l)["cat"] for l in open(a.meta, encoding="utf-8")}
@@ -67,6 +68,21 @@ def main():
             for k in (g,):
                 x = agg[k]; x[0] += t; x[1] += ms; x[2] += c; x[3] += v
         out[pol] = {g: {"tok_s": round(1000 * x[0] / x[1], 1), "E": round(x[0] / x[2], 3), "mean_T": round(x[3] / x[2], 2)} for g, x in agg.items()}
+    if a.sweep:
+        global P_DRAFT, P_VERIFY
+        for pd in (0.5, 0.6, 0.7, 0.8, 0.9):
+            for pv in (0.3, 0.4, 0.5, 0.6):
+                P_DRAFT, P_VERIFY = pd, pv
+                agg = collections.defaultdict(lambda: [0, 0.0, 0, 0])
+                for it in items:
+                    pid = it["id"]
+                    if pid not in drafts or (keep and pid not in keep):
+                        continue
+                    n = len(drafts[pid]) + it["np"]
+                    t, ms, c, v = run("adapt", 5, drafts[pid], probs[pid], it["toks"], it["np"], min(n, len(it["toks"])))
+                    x = agg[cat.get(pid, "?")]; x[0] += t; x[1] += ms; x[2] += c; x[3] += v
+                out[f"adapt:5 pd={pd} pv={pv}"] = {g: {"tok_s": round(1000 * x[0] / x[1], 1), "E": round(x[0] / x[2], 3), "mean_T": round(x[3] / x[2], 2)} for g, x in agg.items()}
+        P_DRAFT, P_VERIFY = 0.8, 0.6
     print(json.dumps(out, indent=1))
     json.dump(out, open(a.prefix + ".sim.json", "w"), indent=1)
 
