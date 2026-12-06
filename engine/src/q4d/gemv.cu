@@ -90,8 +90,8 @@ __global__ void __launch_bounds__(32 * GEMV_WARPS) gemv_batch_kernel(const GemvA
     }
 }
 
-// HC 降维按路拆 K：块 (row 组, 路 s) 只算该路 2048 维的部分和（不乘缩放），写 P[s*out + r]
-template <bool MR> __global__ void __launch_bounds__(32 * GEMV_WARPS) gemv_hc_split_kernel(GemvArgs a, float* P, size_t xs, size_t ps) {
+// 原版标量访存，供非对齐权重回退及微基准对照。
+template <bool MR> __global__ void __launch_bounds__(32 * GEMV_WARPS) gemv_hc_split_legacy_kernel(GemvArgs a, float* P, size_t xs, size_t ps) {
     if constexpr (MR) { a.x += blockIdx.z * xs; P += blockIdx.z * ps; }   // 多行：blockIdx.z = 行
     prefetch_rows(a);
     pdl_sync();
@@ -111,52 +111,97 @@ template <bool MR> __global__ void __launch_bounds__(32 * GEMV_WARPS) gemv_hc_sp
     if (lane == 0) P[s * a.w.out + r] = acc + red[warp + 1];
 }
 
-// M4 P1：T 行共享权重读的 HC 降维。每个块的权重只读一次，服务 T 行；每行的 lane 分工、块内累加
-// （s += d*q*x，与 row_dot 的 Q8_0 分支同一表达式）和两个 warp 的合并顺序与单行 kernel 相同 -> 逐位一致。
-template <int T>
-__global__ void __launch_bounds__(32 * GEMV_WARPS) gemv_hc_split_rows_kernel(GemvArgs a, float* P, size_t xs, size_t ps) {
-    prefetch_rows(a);
-    pdl_sync();
-    const int s = blockIdx.y;
+void gemv_hc_split_legacy(const GemvArgs& a, float* P, cudaStream_t st, int rows, size_t x_stride, size_t p_stride) {
+    q4d_launch(rows > 1 ? gemv_hc_split_legacy_kernel<true> : gemv_hc_split_legacy_kernel<false>,
+               dim3((a.w.out + 3) / 4, HC, rows), 32 * GEMV_WARPS, 0, st, a, P, x_stride, p_stride);
+}
+
+constexpr int HC_Q8_BLOCK_BYTES = 34;
+constexpr int HC_ROUTE_BLOCKS = N_EMBD / 32;
+constexpr int HC_ROUTE_BYTES = HC_ROUTE_BLOCKS * HC_Q8_BLOCK_BYTES;
+static_assert(HC_ROUTE_BLOCKS % 2 == 0 && HC_ROUTE_BYTES % 16 == 0);
+
+template <int T> constexpr int hc_split_rpb = T == 1 ? 4 : 2;
+
+// 每个 warp 搬一路的 64 个 Q8_0 块，保留 GGUF 布局（包括交错的偶数、奇数块）。
+__device__ __forceinline__ void hc_split_load(uint8_t* dst, const uint8_t* src, int lane) {
+    constexpr int COPY_BYTES = 16;
+    constexpr int WARP_BYTES = 32 * COPY_BYTES;
+    const unsigned sm = (unsigned) __cvta_generic_to_shared(dst + lane * COPY_BYTES);
+    src += lane * COPY_BYTES;
+#pragma unroll
+    for (int i = 0; i < HC_ROUTE_BYTES / WARP_BYTES; ++i) {
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
+                     :: "r"(sm + i * WARP_BYTES), "l"(src + i * WARP_BYTES) : "memory");
+    }
+    constexpr int TAIL = HC_ROUTE_BYTES / WARP_BYTES * WARP_BYTES;
+    if (lane < (HC_ROUTE_BYTES - TAIL) / COPY_BYTES) {
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
+                     :: "r"(sm + TAIL), "l"(src + TAIL) : "memory");
+    }
+}
+
+template <int T, bool ROW_PER_BLOCK_Z>
+__global__ void __launch_bounds__(32 * hc_split_rpb<T> * T)
+gemv_hc_split_kernel(WView w, const float* x, float* P, size_t xs, size_t ps) {
+    constexpr int RPB = hc_split_rpb<T>;
+    const int route = blockIdx.y;
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
-    constexpr int WPR = 2, RPB = GEMV_WARPS / WPR;
-    const int r = blockIdx.x * RPB + warp / WPR, part = warp % WPR;
-    __shared__ float red[T][GEMV_WARPS];
-    float acc[T];
-#pragma unroll
-    for (int t = 0; t < T; ++t) acc[t] = 0.f;
-    if (r < a.w.out) {
-        const uint8_t* row = a.w.p + (size_t) r * a.w.row_bytes + (size_t) s * (N_EMBD / 32) * 34;
-        const float* x = a.x + s * N_EMBD;
-        for (int b = part; b < N_EMBD / 32; b += WPR) {
-            const uint8_t* blk = row + b * 34;
-            const float wv = h2f(*(const uint16_t*) blk) * (float) ((const int8_t*) (blk + 2))[lane];
-#pragma unroll
-            for (int t = 0; t < T; ++t) acc[t] += wv * x[t * xs + b * 32 + lane];
-        }
-#pragma unroll
-        for (int t = 0; t < T; ++t) acc[t] = warp_sum(acc[t]);
+    const int row = warp % RPB;
+    const int r = blockIdx.x * RPB + row;
+    __shared__ __align__(16) uint8_t tile[RPB][HC_ROUTE_BYTES];
+    // 先搬不可变权重。各 warp 等自己的异步拷贝完成后，才能跨 warp 读 tile。
+    if ((T == 1 || warp < RPB) && r < w.out) {
+        const uint8_t* src = w.p + (size_t) r * w.row_bytes + route * HC_ROUTE_BYTES;
+        hc_split_load(tile[row], src, lane);
     }
-    if (lane == 0) {
-#pragma unroll
-        for (int t = 0; t < T; ++t) red[t][warp] = acc[t];
+    asm volatile("cp.async.commit_group;" ::: "memory");
+    pdl_sync();
+    asm volatile("cp.async.wait_group 0;" ::: "memory");
+    if constexpr (T == 1) __syncwarp();
+    else __syncthreads();
+    if (r >= w.out) return;
+
+    // 各 token 行用独立的 warp 读同一个权重 tile。T=1 时没有行距计算。
+    if constexpr (T > 1 || ROW_PER_BLOCK_Z) {
+        const size_t t = ROW_PER_BLOCK_Z ? blockIdx.z : warp / RPB;
+        x += t * xs;
+        P += t * ps;
     }
-    __syncthreads();
-    if (part != 0 || r >= a.w.out || lane != 0) return;
-#pragma unroll
-    for (int t = 0; t < T; ++t) P[t * ps + s * a.w.out + r] = acc[t] + red[t][warp + 1];
+    x += route * N_EMBD + lane;
+    const uint8_t* weights = tile[row];
+    // 同一个 lane 保留原来两个 warp 的独立累加链，最后仍按 part0 + part1 合并。
+    float acc0 = 0.f, acc1 = 0.f;
+#pragma unroll 8
+    for (int b = 0; b < HC_ROUTE_BLOCKS; b += 2) {
+        const uint8_t* even = weights + b * HC_Q8_BLOCK_BYTES;
+        const uint8_t* odd = even + HC_Q8_BLOCK_BYTES;
+        acc0 += h2f(*(const uint16_t*) even) * (float) ((const int8_t*) (even + 2))[lane] * x[b * 32];
+        acc1 += h2f(*(const uint16_t*) odd) * (float) ((const int8_t*) (odd + 2))[lane] * x[(b + 1) * 32];
+    }
+    acc0 = warp_sum(acc0);
+    acc1 = warp_sum(acc1);
+    if (lane == 0) P[route * w.out + r] = acc0 + acc1;
+}
+
+template <int T, bool ROW_PER_BLOCK_Z = false>
+static void launch_hc_split(const GemvArgs& a, float* P, cudaStream_t st, size_t xs, size_t ps, int z = 1) {
+    constexpr int RPB = hc_split_rpb<T>;
+    q4d_launch(gemv_hc_split_kernel<T, ROW_PER_BLOCK_Z>, dim3((a.w.out + RPB - 1) / RPB, HC, z),
+               32 * RPB * T, 0, st, a.w, a.x, P, xs, ps);
 }
 
 void gemv_hc_split(const GemvArgs& a, float* P, cudaStream_t st, int rows, size_t x_stride, size_t p_stride) {
-    if (rows >= 2 && rows <= 4 && std::getenv("Q4D_HC_ROWS")) {   // 实测无收益（额外行的权重读本来就命中 L2；合并后各行串行），默认关
-        const dim3 g((a.w.out + 3) / 4, HC);
-        switch (rows) {
-        case 2: q4d_launch(gemv_hc_split_rows_kernel<2>, g, 32 * GEMV_WARPS, 0, st, a, P, x_stride, p_stride); return;
-        case 3: q4d_launch(gemv_hc_split_rows_kernel<3>, g, 32 * GEMV_WARPS, 0, st, a, P, x_stride, p_stride); return;
-        case 4: q4d_launch(gemv_hc_split_rows_kernel<4>, g, 32 * GEMV_WARPS, 0, st, a, P, x_stride, p_stride); return;
-        }
+    if ((reinterpret_cast<uintptr_t>(a.w.p) | a.w.row_bytes) & 15) {
+        return gemv_hc_split_legacy(a, P, st, rows, x_stride, p_stride);
     }
-    q4d_launch(rows > 1 ? gemv_hc_split_kernel<true> : gemv_hc_split_kernel<false>, dim3((a.w.out + 3) / 4, HC, rows), 32 * GEMV_WARPS, 0, st, a, P, x_stride, p_stride);
+    switch (rows) {
+    case 1: return launch_hc_split<1>(a, P, st, x_stride, p_stride);
+    case 2: return launch_hc_split<2>(a, P, st, x_stride, p_stride);
+    case 3: return launch_hc_split<3>(a, P, st, x_stride, p_stride);
+    case 4: return launch_hc_split<4>(a, P, st, x_stride, p_stride);
+    default: return launch_hc_split<1, true>(a, P, st, x_stride, p_stride, rows);
+    }
 }
 
 void gemv_batch(const GemvArgs* d_jobs, int n_jobs, int max_blocks, cudaStream_t st, int smem_floats) {
