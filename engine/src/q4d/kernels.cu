@@ -1416,8 +1416,7 @@ void moe_union(const int32_t* ids, const float* rw, int T, int vmax, int umax, i
 }
 void router_union(const float* logits, int32_t* ids, float* w, int T, int vmax, int umax, int32_t* uids, int32_t* umap, float* uw,
                   cudaStream_t st) {
-    if (T > 4) { std::fprintf(stderr, "q4d: router_union supports T <= 4 (use gate_router)
-"); std::abort(); }
+    if (T > 4) { std::fprintf(stderr, "q4d: router_union supports T <= 4 (use gate_router)\n"); std::abort(); }
     q4d_launch(k_router_union, 1, N_EXPERT * T, 0, st, logits, ids, w, T, vmax, umax, uids, umap, uw);
 }
 void gate_router(const WView& w, const float* x, size_t xs, float* logits, int32_t* ids, float* rw, int T, int vmax, int umax,
