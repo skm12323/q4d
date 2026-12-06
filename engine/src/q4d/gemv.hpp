@@ -79,7 +79,7 @@ struct ExpertGemvPlan {
     bool down = false;
     int kt = 0;                        // 路由专家格式：4/5/6 = Q4_K/Q5_K/Q6_K
     bool fuse_swiglu = false;          // down：全部 job 都给了 sg/su
-    bool rows2 = false;                // down：两行版（M4，Claude）
+    bool v3 = false;                   // T=2..4，建计划时由 Q4D_EXPERT_V3 选择
     // 融合路由（gate/up，T=1）：每个路由 CTA 从 rl[256] 自算 top-8（与 k_router 相同），块 0 写回 ids/rw
     const float* rl = nullptr; int32_t* ids_out = nullptr; float* rw_out = nullptr;
 };
@@ -87,7 +87,7 @@ void expert_plan_set_router(ExpertGemvPlan& p, const float* rl, int32_t* ids, fl
 // MoE 融合（路由进 gate/up、swiglu 进 down）。实测（Claude 与 Codex 两版）在 PDL 下无收益，默认关；Q4D_FUSE=1 打开
 bool moe_fuse_enabled();
 ExpertGemvPlan make_expert_gemv_plan(const Gemv2Args* jobs, int n_jobs);
-// 空 plan 或 T > 4 自动走 gemv2_batch；plan 必须与 d_jobs 对应。
+// 空 plan 或 T 超出 1..6 自动走 gemv2_batch；plan 必须与 d_jobs 对应。
 void gemv2_expert_batch(ExpertGemvPlan plan, const Gemv2Args* d_jobs, int n_jobs,
                         int total_blocks, int tokens, cudaStream_t st);
 

@@ -844,92 +844,136 @@ __device__ void fu_router(const float* l, int* sid, float* sw) {
 __host__ __device__ constexpr int expert_rb(bool down, int kt) {
     return down ? (kt == 6 ? 420 : 352) : (kt == 5 ? 1408 : 1152);
 }
-// M4（Claude）：降维两行版。warp 同时算行 r0、r1（瓦片 16 行时原来分两轮各算一行），每个超块的激活只从共享内存读一次进寄存器，
-// 两行共用；每行的整数点积与浮点运算序列与 dp_q45_K<PAIRED> / dp_q6_K 完全相同 -> 逐位一致。
-template <int T, int KT>
-__device__ __forceinline__ void dp_down_rows2(const uint8_t* row0, const uint8_t* row1, const Q8_1Block* x, int nx, int lane,
-                                              float (&s0r)[T], float (&s1r)[T]) {
-    if constexpr (KT == 6) {
-        const int word = lane & 7, half = lane / 16, pair = (lane / 8) & 1;
-        const int group = 4 * half + pair;
-        const int scale = 8 * half + 2 * pair + word / 4;
-        constexpr uint32_t LO4 = 0x0f0f0f0fu, HI2 = 0x30303030u;
-#pragma unroll
-        for (int b = 0; b < nx / 8; ++b) {
-            int xq0[T], xq2[T]; float xd0[T], xd2[T];
-#pragma unroll
-            for (int t = 0; t < T; ++t) {
-                const Q8_1Block* a = x + t * nx + b * 8 + group;
-                xq0[t] = a[0].qs[word]; xq2[t] = a[2].qs[word]; xd0[t] = a[0].d; xd2[t] = a[2].d;
-            }
-#pragma unroll
-            for (int rr = 0; rr < 2; ++rr) {
-                const uint8_t* blk = (rr ? row1 : row0) + b * 210;
-                const uint32_t ql = load_word_u16(blk + 4 * lane);
-                const uint32_t qh = load_word_u16(blk + 128 + half * 32 + 4 * word) >> (2 * pair);
-                const int w0 = (int) __vsub4((ql & LO4) | ((qh << 4) & HI2), 0x20202020u);
-                const int w1 = (int) __vsub4(((ql >> 4) & LO4) | (qh & HI2), 0x20202020u);
-                const int8_t* sc = (const int8_t*) (blk + 192);
-                const int c0 = sc[scale], c1 = sc[scale + 4];
-                const float d = h2f(*(const uint16_t*) (blk + 208));
-#pragma unroll
-                for (int t = 0; t < T; ++t) {
-                    const int i0 = c0 * __dp4a(w0, xq0[t], 0);
-                    const int i1 = c1 * __dp4a(w1, xq2[t], 0);
-                    const float dot = __fmaf_rn(xd2[t], (float) i1, xd0[t] * i0);
-                    float& acc = rr ? s1r[t] : s0r[t];
-                    acc = __fmaf_rn(d, dot, acc);
-                }
-            }
+
+struct alignas(16) ExpertUpX {
+    int2 q[32];   // one pair of DP4A inputs per lane
+    float4 ds[4]; // d0, d1, s0, s1, broadcast to each group of eight lanes
+};
+static_assert(sizeof(ExpertUpX) == 8 * sizeof(Q8_1Block));
+
+template <int T>
+__device__ __forceinline__ void expert_pack_up(const Q8_1Block* src, ExpertUpX* dst, int warp, int lane) {
+    const int group = lane / 8, word = lane & 7;
+#pragma unroll 1
+    for (int t = 0; t < T; ++t) {
+        const Q8_1Block* x = src + t * 64 + warp * 8;
+        ExpertUpX& a = dst[t * 8 + warp];
+        a.q[lane] = make_int2(x[2 * group].qs[word], x[2 * group + 1].qs[word]);
+        if (lane < 4) {
+            const Q8_1Block* pair = x + 2 * lane;
+            a.ds[lane] = make_float4(pair[0].d, pair[1].d, pair[0].s, pair[1].s);
         }
-    } else {   // Q5_K（与 dp_q45_K<T, true, true> 相同）
-        const int group = 2 * (lane / 8), word = lane & 7;
-        constexpr uint32_t LO4 = 0x0f0f0f0fu, HI1 = 0x10101010u;
+    }
+}
+
+struct ExpertLaneX {
+    int2 q;
+    float4 ds;
+};
+
+template <int T, int KT>
+__device__ __forceinline__ void expert_cache_down(const Q8_1Block* x, int lane, ExpertLaneX (&cache)[2][T]) {
+    constexpr int NEXT = KT == 6 ? 2 : 1;
+    const int group = KT == 6 ? 4 * (lane / 16) + ((lane / 8) & 1) : 2 * (lane / 8);
+    const int word = lane & 7;
 #pragma unroll
-        for (int b = 0; b < nx / 8; ++b) {
-            int xq0[T], xq1[T]; float xd0[T], xd1[T], xs0[T], xs1[T];
+    for (int b = 0; b < 2; ++b) {
 #pragma unroll
-            for (int t = 0; t < T; ++t) {
-                const Q8_1Block* a = x + t * nx + b * 8 + group;
-                xq0[t] = a[0].qs[word]; xq1[t] = a[1].qs[word];
-                xd0[t] = a[0].d; xd1[t] = a[1].d; xs0[t] = a[0].s; xs1[t] = a[1].s;
-            }
-#pragma unroll
-            for (int rr = 0; rr < 2; ++rr) {
-                const uint8_t* blk = (rr ? row1 : row0) + b * 176;
-                const float d = h2f(*(const uint16_t*) blk);
-                const float dm = h2f(*(const uint16_t*) (blk + 2)) * 0.125f;
-                int c0, m0, c1, m1;
-                expert_scale_pair(group, blk + 4, c0, m0, c1, m1);
-                const uint32_t q = ((const uint32_t*) (blk + 48))[lane];
-                uint32_t w0 = q & LO4, w1 = (q >> 4) & LO4;
-                const uint32_t h = ((const uint32_t*) (blk + 16))[word];
-                const uint32_t hi = (h >> group) << 4;
-                w0 |= hi & HI1;
-                w1 |= (hi >> 1) & HI1;
-#pragma unroll
-                for (int t = 0; t < T; ++t) {
-                    const int i0 = c0 * __dp4a((int) w0, xq0[t], 0);
-                    const int i1 = c1 * __dp4a((int) w1, xq1[t], 0);
-                    const float dot = __fmaf_rn(xd1[t], (float) i1, xd0[t] * i0);
-                    const float mins = __fmaf_rn(xs1[t], (float) m1, xs0[t] * m0);
-                    float& acc = rr ? s1r[t] : s0r[t];
-                    acc += __fmaf_rn(-dm, mins, d * dot);
-                }
+        for (int t = 0; t < T; ++t) {
+            const Q8_1Block* a = x + t * 16 + b * 8 + group;
+            cache[b][t].q = make_int2(a[0].qs[word], a[NEXT].qs[word]);
+            if constexpr (KT == 6) {
+                cache[b][t].ds = make_float4(a[0].d, a[NEXT].d, 0.f, 0.f);
+            } else {
+                cache[b][t].ds = make_float4(a[0].d, a[NEXT].d, a[0].s, a[NEXT].s);
             }
         }
     }
 }
 
-template <int T, bool DOWN, bool SHARED, int KT>
+template <int T, bool DOWN, int KT>
+__device__ __forceinline__ void dp_expert_v3(const uint8_t* row, const ExpertUpX* packed, int lane,
+                                             const ExpertLaneX (&cache)[2][T], float (&sum)[T]) {
+    constexpr int BLOCK_BYTES = KT == 6 ? 210 : (KT == 5 ? 176 : 144);
+    constexpr uint32_t LO4 = 0x0f0f0f0fu;
+    const int word = lane & 7, group = lane / 8;
+    // Select two scale bytes and two min bytes from the 16-byte weight header.
+    const unsigned pair_sel = 0x5410 + 0x2222 * (group & 1);
+#pragma unroll 2
+    for (int b = 0; b < (DOWN ? 2 : 8); ++b) {
+        const uint8_t* blk = row + b * BLOCK_BYTES;
+        int w0, w1, s0, s1, m0, m1;
+        float d, dm;
+        if constexpr (KT == 6) {
+            const int half = lane / 16, pair = group & 1;
+            const int scale = 8 * half + 2 * pair + word / 4;
+            const uint8_t* lo = blk + 4 * lane;
+            const uint8_t* hi = blk + 128 + half * 32 + 4 * word;
+            // The first superblock of a down row is 4-byte aligned; the second is 2-byte aligned.
+            const uint32_t ql = b == 0 ? *reinterpret_cast<const uint32_t*>(lo) : load_word_u16(lo);
+            const uint32_t qh = (b == 0 ? *reinterpret_cast<const uint32_t*>(hi) : load_word_u16(hi)) >> (2 * pair);
+            const uint32_t q0 = (ql & LO4) | ((qh << 4) & 0x30303030u);
+            const uint32_t q1 = ((ql >> 4) & LO4) | (qh & 0x30303030u);
+            // The guard bit prevents byte-to-byte borrows when subtracting 32.
+            w0 = (int) (((q0 | 0x80808080u) - 0x20202020u) ^ 0x80808080u);
+            w1 = (int) (((q1 | 0x80808080u) - 0x20202020u) ^ 0x80808080u);
+            const int8_t* sc = reinterpret_cast<const int8_t*>(blk + 192);
+            s0 = sc[scale]; s1 = sc[scale + 4];
+            d = h2f(*reinterpret_cast<const uint16_t*>(blk + 208));
+        } else {
+            const uint4 hdr = *reinterpret_cast<const uint4*>(blk);
+            const uint32_t low = __byte_perm(hdr.y, hdr.z, pair_sel);
+            // Reuse the selector for hdr.w, including the copy in the high halfword.
+            const uint32_t high = __byte_perm(hdr.w, hdr.w, pair_sel);
+            const uint32_t upper = ((low >> 2) & 0x30303030u)
+                                 | (high & 0x00000f0fu) | ((high >> 4) & 0x0f0f0000u);
+            const uint32_t sm = group < 2 ? low & 0x3f3f3f3fu : upper;
+            s0 = sm & 255; s1 = (sm >> 8) & 255;
+            m0 = (sm >> 16) & 255; m1 = sm >> 24;
+            d = h2f((uint16_t) hdr.x);
+            dm = h2f((uint16_t) (hdr.x >> 16)) * 0.125f;
+            const uint32_t q = reinterpret_cast<const uint32_t*>(blk + (KT == 5 ? 48 : 16))[lane];
+            uint32_t q0 = q & LO4, q1 = (q >> 4) & LO4;
+            if constexpr (KT == 5) {
+                const uint32_t h = reinterpret_cast<const uint32_t*>(blk + 16)[word];
+                const uint32_t hi = (h >> (2 * group)) << 4;
+                q0 |= hi & 0x10101010u;
+                q1 |= (hi >> 1) & 0x10101010u;
+            }
+            w0 = (int) q0; w1 = (int) q1;
+        }
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            ExpertLaneX a;
+            if constexpr (DOWN) a = cache[b][t];
+            else {
+                const ExpertUpX& x = packed[t * 8 + b];
+                a.q = x.q[lane];   // LDS.64
+                a.ds = x.ds[group]; // LDS.128, broadcast within each group
+            }
+            const int i0 = s0 * __dp4a(w0, a.q.x, 0);
+            const int i1 = s1 * __dp4a(w1, a.q.y, 0);
+            const float dot = __fmaf_rn(a.ds.y, (float) i1, a.ds.x * i0);
+            if constexpr (KT == 6) sum[t] = __fmaf_rn(d, dot, sum[t]);
+            else {
+                const float mins = __fmaf_rn(a.ds.w, (float) m1, a.ds.z * m0);
+                sum[t] += __fmaf_rn(-dm, mins, d * dot);
+            }
+        }
+    }
+}
+
+template <int T, bool DOWN, bool SHARED, int KT, bool V3 = false>
 __device__ __forceinline__ void expert_stripe(const Gemv2Args& j, int stripe, int stripes,
-                                            uint8_t* buf, uint64_t* bar, float red[][8], int mat_override = -2, bool rows2 = false) {
+                                            uint8_t* buf, uint64_t* bar, float red[][8], int mat_override = -2) {
     constexpr int NX = DOWN ? 16 : 64;
     constexpr int ROWS = DOWN ? 2048 : 512;
     constexpr int WPR = SHARED && !DOWN ? 2 : 1;
     constexpr int RB = SHARED ? NX * 34 : expert_rb(DOWN, KT);
     constexpr int TILE = SHARED ? 8 / WPR : (DOWN ? 16 : 8);
     constexpr int BYTES = TILE * RB;
+    constexpr bool PACK_UP = V3 && !SHARED && !DOWN;
+    constexpr bool CACHE_DOWN = V3 && !SHARED && DOWN;
     const GemvArgs& a = j.a;
     const int mat = mat_override != -2 ? mat_override : (a.mat_ids ? a.mat_ids[a.mat_slot] : a.mat);
     if (j.skip_neg && mat < 0) return;
@@ -937,6 +981,8 @@ __device__ __forceinline__ void expert_stripe(const Gemv2Args& j, int stripe, in
     const int count = (stripe + 1) * (ROWS / TILE) / stripes - first;
     const uint8_t* src = a.w.p + (size_t) mat * a.w.mat_bytes + first * BYTES;
     auto* x = reinterpret_cast<Q8_1Block*>(buf + 2 * BYTES);
+    auto* packed = reinterpret_cast<ExpertUpX*>(buf + 2 * BYTES);
+    ExpertLaneX cache[2][T];
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     // 融合 swiglu：在 smem 里直接生成 q8_1 输入（与 k_swiglu + quant_warp_q8_1 逐位相同），不再从全局搬 qx
     const bool fused = DOWN && j.sg;
@@ -953,11 +999,17 @@ __device__ __forceinline__ void expert_stripe(const Gemv2Args& j, int stripe, in
     for (int i = 0; i <= count; ++i) {
         const int s = i & 1;
         if (i < count && threadIdx.x == 0) {
-            const int xb = (i == 0 && !fused) ? T * NX * sizeof(Q8_1Block) : 0;
+            const int xb = (!PACK_UP && i == 0 && !fused) ? T * NX * sizeof(Q8_1Block) : 0;
             asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
                          :: "r"(sm_addr(bar + s)), "r"(BYTES + xb) : "memory");
             expert_copy(buf + s * BYTES, src + i * BYTES, BYTES, bar + s);
             if (xb) expert_copy(x, j.qx, xb, bar + s);
+        }
+        if constexpr (PACK_UP) { // Pack activations while the first weight tile is in flight.
+            if (i == 0) {
+                expert_pack_up<T>(j.qx, packed, warp, lane);
+                __syncthreads();
+            }
         }
         // i=1 时开始消费 tile 0，使下一笔搬运和当前计算重叠。
         const int tile = i - 1;
@@ -965,30 +1017,8 @@ __device__ __forceinline__ void expert_stripe(const Gemv2Args& j, int stripe, in
         const int slot = tile & 1;
         asm volatile("{ .reg .pred p; Lwait: mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1;"
                      " @!p bra Lwait; }" :: "r"(sm_addr(bar + slot)), "r"((tile / 2) & 1) : "memory");
-        static_assert(!DOWN || SHARED || TILE == 16, "down tiles are 16 rows");
-        if constexpr (DOWN && !SHARED) {
-            if (rows2) {   // 两行版：行 warp 与 warp+8 一次算完
-                const int r0 = warp, r1 = warp + 8;
-                const uint8_t* b0 = buf + slot * BYTES;
-                float s0r[T] = {}, s1r[T] = {};
-                dp_down_rows2<T, KT>(b0 + r0 * RB, b0 + r1 * RB, x, NX, lane, s0r, s1r);
-#pragma unroll
-                for (int t = 0; t < T; ++t) { s0r[t] = warp_sum(s0r[t]); s1r[t] = warp_sum(s1r[t]); }
-                if (lane == 0) {
-#pragma unroll
-                    for (int t = 0; t < T; ++t) {
-                        float v0 = s0r[t], v1 = s1r[t];
-                        if (a.y_scale) { const float ys = a.y_scale[t * j.y_scale_stride + a.y_scale_idx]; v0 = __fmul_rn(v0, ys); v1 = __fmul_rn(v1, ys); }
-                        float* yb = a.y + t * (j.y_stride ? j.y_stride : ROWS) + (first + tile) * TILE;
-                        yb[r0] = v0; yb[r1] = v1;
-                    }
-                }
-                if (tile + 1 < count) {
-                    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
-                    __syncthreads();
-                }
-                continue;
-            }
+        if constexpr (CACHE_DOWN) {
+            if (tile == 0) expert_cache_down<T, KT>(x, lane, cache);
         }
 #pragma unroll 1
         for (int base = 0; base < TILE; base += 8 / WPR) {
@@ -996,6 +1026,7 @@ __device__ __forceinline__ void expert_stripe(const Gemv2Args& j, int stripe, in
             const uint8_t* row = buf + slot * BYTES + r * RB;
             float sum[T] = {};
             if constexpr (SHARED) dp_q8_0<T, false>(row, x, NX, lane, warp % WPR, WPR, nullptr, sum);
+            else if constexpr (V3) dp_expert_v3<T, DOWN, KT>(row, packed, lane, cache, sum);
             else if constexpr (KT == 6) dp_q6_K<T>(row, x, NX, lane, 0, 1, sum);
             else dp_q45_K<T, KT == 5, true>(row, x, NX, lane, 0, 1, sum);
 #pragma unroll
@@ -1023,8 +1054,10 @@ __device__ __forceinline__ void expert_stripe(const Gemv2Args& j, int stripe, in
     }
 }
 
-template <int T, bool DOWN, int KT>
-__global__ void __launch_bounds__(256, 4) k_expert_gemv(ExpertGemvPlan p, const Gemv2Args* jobs) {
+// Q5_K down keeps 12 activation registers per token live across tile iterations.
+template <int T, bool DOWN, int KT, bool V3 = false>
+__global__ void __launch_bounds__(256, (V3 && DOWN && KT == 5 && T == 4) ? 3 : 4)
+k_expert_gemv(ExpertGemvPlan p, const Gemv2Args* jobs) {
     extern __shared__ __align__(128) uint8_t buf[];
     __shared__ uint64_t bar[2];
     __shared__ float red[T][8];
@@ -1044,12 +1077,12 @@ __global__ void __launch_bounds__(256, 4) k_expert_gemv(ExpertGemvPlan p, const 
             __shared__ int sid[8]; __shared__ float sw[8];
             fu_router(p.rl, sid, sw);
             if (block == 0 && threadIdx.x < TOPK) { p.ids_out[threadIdx.x] = sid[threadIdx.x]; p.rw_out[threadIdx.x] = sw[threadIdx.x]; }
-            expert_stripe<T, DOWN, false, KT>(j, block % p.stripes, p.stripes, buf, bar, red, sid[j.a.mat_slot], p.rows2);
+            expert_stripe<T, DOWN, false, KT>(j, block % p.stripes, p.stripes, buf, bar, red, sid[j.a.mat_slot]);
             return;
         }
     }
     if (routed) {
-        expert_stripe<T, DOWN, false, KT>(j, block % p.stripes, p.stripes, buf, bar, red, -2, p.rows2);
+        expert_stripe<T, DOWN, false, KT, V3>(j, block % p.stripes, p.stripes, buf, bar, red);
     } else if (job < p.routed + p.shared) {
         expert_stripe<T, DOWN, true, KT>(j, (block - kblocks) % dense_stripes, dense_stripes, buf, bar, red);
     } else {
@@ -1122,6 +1155,8 @@ ExpertGemvPlan make_expert_gemv_plan(const Gemv2Args* jobs, int n_jobs) {
         }
     }
     if (!p.routed) return {};
+    static const bool v3 = [] { const char* e = std::getenv("Q4D_EXPERT_V3"); return !e || e[0] != '0'; }();
+    p.v3 = v3;
     if (p.down) {
         p.fuse_swiglu = moe_fuse_enabled();
         for (int i = 0; i < n_jobs; ++i) if (!jobs[i].sg || !jobs[i].su) p.fuse_swiglu = false;
@@ -1139,8 +1174,6 @@ ExpertGemvPlan make_expert_gemv_plan(const Gemv2Args* jobs, int n_jobs) {
     const int stripes = (int) (smul * ((2 * sms + units / 2) / units));
     const int tiles = p.down ? 128 : 64;
     p.stripes = stripes < 1 ? 1 : (stripes > tiles ? tiles : stripes);
-    static const bool rows2 = [] { const char* e = std::getenv("Q4D_DOWN_ROWS2"); return !(e && e[0] == '0'); }();
-    p.rows2 = p.down && rows2;   // 降维两行版（激活读一次、两行共用），Q4D_DOWN_ROWS2=0 关
     return p;
 }
 
@@ -1157,6 +1190,12 @@ static void launch_expert(ExpertGemvPlan p, const Gemv2Args* jobs, cudaStream_t 
     const int bytes = 2 * (p.down ? 16 : 8) * expert_rb(p.down, p.kt) + T * (p.down ? 16 : 64) * sizeof(Q8_1Block);
     auto k = p.down ? (p.kt == 6 ? k_expert_gemv<T, true, 6> : k_expert_gemv<T, true, 5>)
                     : (p.kt == 5 ? k_expert_gemv<T, false, 5> : k_expert_gemv<T, false, 4>);
+    if constexpr (T >= 2 && T <= 4) {
+        if (p.v3) {
+            k = p.down ? (p.kt == 6 ? k_expert_gemv<T, true, 6, true> : k_expert_gemv<T, true, 5, true>)
+                       : (p.kt == 5 ? k_expert_gemv<T, false, 5, true> : k_expert_gemv<T, false, 4, true>);
+        }
+    }
     q4d_launch(k, blocks, 256, bytes, st, p, jobs);
 }
 
