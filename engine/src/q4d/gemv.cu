@@ -192,6 +192,50 @@ static void launch_hc_split(const GemvArgs& a, float* P, cudaStream_t st, size_t
                32 * RPB * T, 0, st, a.w, a.x, P, xs, ps);
 }
 
+// Codex astra 版（attempt/hcsplit-astra）的共享权重多行 kernel：每块 2 个输出行，每个 token 一对 warp 共用 cp.async 搬入的权重。
+// 在 5090 的 GPU 循环里 T=4 时比 sol 版快（验证 T=4 6996 对 7108 µs），T≤3 时 sol 版更快 -> 只用于 T=4。逐位与旧 kernel 相同。
+namespace hca {
+constexpr int TILE_ROWS = 2;
+constexpr int ROUTE_BYTES = (N_EMBD / 32) * 34;
+template <int T>
+__global__ void __launch_bounds__(TILE_ROWS * 64 * T) split_kernel(GemvArgs a, float* P, size_t xs, size_t ps) {
+    constexpr int THREADS_PER_ROW = T * 64;
+    __shared__ __align__(16) uint8_t tile[TILE_ROWS][ROUTE_BYTES];
+    __shared__ float odd[TILE_ROWS][T];
+    const int local_row = threadIdx.x / THREADS_PER_ROW;
+    const int u = threadIdx.x % THREADS_PER_ROW;
+    const int row = blockIdx.x * TILE_ROWS + local_row;
+    const int route = blockIdx.y;
+    if (row < a.w.out) {
+        const uint8_t* src = a.w.p + size_t(row) * a.w.row_bytes + route * ROUTE_BYTES;
+        for (int i = u; i < ROUTE_BYTES / 16; i += THREADS_PER_ROW) {
+            const unsigned dst = static_cast<unsigned>(__cvta_generic_to_shared(&tile[local_row][16 * i]));
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(dst), "l"(src + 16 * i) : "memory");
+        }
+    }
+    asm volatile("cp.async.commit_group;" ::: "memory");
+    pdl_sync();
+    asm volatile("cp.async.wait_group 0;" ::: "memory");
+    __syncthreads();
+    const int lane = u % 32, part = (u / 32) & 1, token = u / 64;
+    const float* x = a.x + route * N_EMBD + token * xs;
+    P += token * ps;
+    float acc = 0.f;
+    if (row < a.w.out) {
+#pragma unroll 8
+        for (int k = 0; k < N_EMBD / 64; ++k) {
+            const int b = 2 * k + part;
+            const uint8_t* blk = tile[local_row] + b * 34;
+            acc += h2f(*reinterpret_cast<const uint16_t*>(blk)) * float(reinterpret_cast<const int8_t*>(blk + 2)[lane]) * x[b * 32 + lane];
+        }
+        acc = warp_sum(acc);
+        if (part == 1 && lane == 0) odd[local_row][token] = acc;
+    }
+    __syncthreads();
+    if (row < a.w.out && part == 0 && lane == 0) P[route * a.w.out + row] = acc + odd[local_row][token];
+}
+}  // namespace hca
+
 void gemv_hc_split(const GemvArgs& a, float* P, cudaStream_t st, int rows, size_t x_stride, size_t p_stride) {
     if ((reinterpret_cast<uintptr_t>(a.w.p) | a.w.row_bytes) & 15) {
         return gemv_hc_split_legacy(a, P, st, rows, x_stride, p_stride);
@@ -200,8 +244,13 @@ void gemv_hc_split(const GemvArgs& a, float* P, cudaStream_t st, int rows, size_
     case 1: return launch_hc_split<1>(a, P, st, x_stride, p_stride);
     case 2: return launch_hc_split<2>(a, P, st, x_stride, p_stride);
     case 3: return launch_hc_split<3>(a, P, st, x_stride, p_stride);
-    case 4: {   // T=4 的共享权重版在 5090 上反而慢（7.3 对 6.7 µs），默认另选；Q4D_HCS4=1 共享版、2 逐行 T=1 版、其余旧 kernel
-        static const int m = [] { const char* e = std::getenv("Q4D_HCS4"); return e ? std::atoi(e) : 2; }();
+    case 4: {   // T=4 的共享权重版在 5090 上反而慢（7.3 对 6.7 µs），默认另选；Q4D_HCS4=3 astra 共享版（默认）、1 sol 共享版、2 逐行 T=1 版、0 旧 kernel
+        static const int m = [] { const char* e = std::getenv("Q4D_HCS4"); return e ? std::atoi(e) : 3; }();
+        if (m == 3) {   // astra 版（默认）
+            q4d_launch(hca::split_kernel<4>, dim3((a.w.out + hca::TILE_ROWS - 1) / hca::TILE_ROWS, HC), hca::TILE_ROWS * 4 * 64, 0, st,
+                       a, P, x_stride, p_stride);
+            return;
+        }
         if (m == 1) return launch_hc_split<4>(a, P, st, x_stride, p_stride);
         if (m == 2) return launch_hc_split<1, true>(a, P, st, x_stride, p_stride, rows);
         return gemv_hc_split_legacy(a, P, st, rows, x_stride, p_stride);
