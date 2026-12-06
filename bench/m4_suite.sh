@@ -18,8 +18,8 @@ for d in $DEPTHS; do for name in code prose zh; do
   v=$(python3 -c "
 import statistics as S,sys; rows=[l.split() for l in open(sys.argv[1])]; rows=rows[len(rows)//2:]
 f=lambda k:int(S.median(float(r[r.index(k)+1]) for r in rows))
-print(f('verify_us'), f('commit_us'))" "$LOG" 2>/dev/null)
-  echo "d$d $name | gpu $(echo "$r" | grep -o '^gpu loop.*tok/s' | grep -o '[0-9.]* tok/s') | verify/commit_us $v |" \
+print(f('verify_us'), f('commit_us'), f('draft_us'), f('catchup_us'))" "$LOG" 2>/dev/null)
+  echo "d$d $name | gpu $(echo "$r" | grep -o '^gpu loop.*tok/s' | grep -o '[0-9.]* tok/s') | tok/cyc $(echo "$r" | grep -o 'tokens/cycle [0-9.]*' | head -1 | grep -o '[0-9.]*$') | verify/commit/draft/catchup_us $v |" \
        "$(echo "$r" | grep -o '(GPU == GREEDY)\|gpu identical.*MISMATCH)') $(echo "$r" | grep -o '(SPEC == GREEDY)\|(MISMATCH)' | head -1)"
 done; done
 rm -f "$LOG"
