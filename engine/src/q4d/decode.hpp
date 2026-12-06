@@ -78,7 +78,8 @@ private:
     Batch2 b2_attn_[N_LAYER], b2_gu_[N_LAYER], b2_down_[N_LAYER];
     Gemv2Args j2_out_[N_LAYER], j2_head_;
     // M3 verify 批量表：稠密投影/输出投影/LM head 按 T 列；专家按行
-    Batch2 bv_attn_[N_LAYER], bv_gu_[N_LAYER], bv_down_[N_LAYER];
+    Batch2 bv_attn_[N_LAYER];
+    Batch2 bvt_gu_[VMAX + 1][N_LAYER], bvt_down_[VMAX + 1][N_LAYER];   // MoE 并集表，按 T 各一份（只含槽 0..8T-1 + 共享）
     // MoE 并集：槽 u（0..UMAX-1 路由专家，UMAX = 共享专家），每槽 VMAX 列
     static constexpr int UMAX = VMAX * TOPK;
     float *u_ge_ = nullptr, *u_ue_ = nullptr, *u_he_ = nullptr, *u_yd_ = nullptr, *u_w_ = nullptr;

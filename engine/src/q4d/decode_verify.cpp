@@ -57,10 +57,14 @@ void Decoder::alloc_verify() {
                                        J2(L.attn_v, v_mixed_, v_qmixed_, v_vv_, SK), J2(L.idx_k, v_mixed_, v_qmixed_, v_kraw_, SKR),
                                        J2(L.idx_q, v_mixed_, v_qmixed_, v_qraw_, SQR)});
         jv_out_[il] = is_qsa(il) ? J2(L.attn_out, v_o_, v_qo_, v_y_, SY) : J2(L.ssm_out, v_on_, v_qon_, v_y_, SY);
-        {   // MoE 并集表：每个并集槽一个 job，算全部列（gemv2 列间批不变，所以每行结果与 T=1 逐位相同）
+        // MoE 并集表：每个并集槽一个 job，算全部列（gemv2 列间批不变，所以每行结果与 T=1 逐位相同）。
+        // T 行时并集最多 8T 个专家（槽按首次出现顺序从 0 填），所以每个 T 一份只含槽 0..8T-1 与共享专家槽的表，省掉空槽块。
+        for (int t = 1; t <= V; ++t) {
             constexpr int FQ = FF_EXP / 32;
+            const int ut = t * TOPK;
             std::vector<Gemv2Args> gu, dn;
             for (int u = 0; u <= UMAX; ++u) {
+                if (u >= ut && u < UMAX) continue;
                 float* ge = u_ge_ + (size_t) u * V * FF_EXP; float* ue = u_ue_ + (size_t) u * V * FF_EXP;
                 Gemv2Args g = J2(u < UMAX ? L.gate_exps : L.gate_sh, v_mixed_, v_qmixed_, ge, FF_EXP);
                 Gemv2Args up = J2(u < UMAX ? L.up_exps : L.up_sh, v_mixed_, v_qmixed_, ue, FF_EXP);
@@ -77,8 +81,8 @@ void Decoder::alloc_verify() {
                 gu.push_back(g); gu.push_back(up); dn.push_back(d);
             }
             gu.push_back(J2(L.gate_inp_sh, v_mixed_, v_qmixed_, v_shg_, 8));
-            make_batch2(bv_gu_[il], gu);
-            make_batch2(bv_down_[il], dn);
+            make_batch2(bvt_gu_[t][il], gu);
+            make_batch2(bvt_down_[t][il], dn);
         }
     }
     jv_head_ = J2(w_.output, v_mixed_, v_qmixed_, v_logits_, N_VOCAB);
@@ -146,9 +150,9 @@ void Decoder::verify_forward(int T) {
             { GemvArgs a; a.w = L.gate_inp; a.x = v_mixed_; a.y = v_rl_; gemv_rows(a, T, SM, SRL, st_); }
             router_union(v_rl_, v_ids_, v_rw_, T, VMAX, UMAX, u_ids_, u_map_, u_w_, st_);   // 路由 + 并集一个 kernel
         }
-        run2(bv_gu_[il], T);
-        if (!bv_down_[il].plan.fuse_swiglu) swiglu(u_ge_, u_ue_, u_he_, (UMAX + 1) * VMAX * FF_EXP, st_, u_qhe_);
-        run2(bv_down_[il], T);
+        run2(bvt_gu_[T][il], T);
+        if (!bvt_down_[T][il].plan.fuse_swiglu) swiglu(u_ge_, u_ue_, u_he_, (UMAX + 1) * VMAX * FF_EXP, st_, u_qhe_);
+        run2(bvt_down_[T][il], T);
         {   // MoE 汇总直接按 umap 读并集输出（省掉 moe_gather）
             HcRows rm = rc; rm.umap = u_map_; rm.yd = u_yd_; rm.vmax = VMAX;
             hc_combine_ss(v_R_, nullptr, v_ye_, v_shg_, v_v_, SS(0, 2 * il + 2),

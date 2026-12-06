@@ -1320,7 +1320,7 @@ void hc_up_mix(const WView& up, const float* P, int rows, const float* ss, const
     }
     static const int dpw_min_rows = [] { const char* e = std::getenv("Q4D_UPMIX_DPW2"); return e ? std::atoi(e) : 3; }();
     static const int dpw = [] { const char* e = std::getenv("Q4D_UPMIX_DPW"); return e ? std::atoi(e) : 2; }();
-    static const bool st_on = [] { const char* e = std::getenv("Q4D_UPMIX_ST"); return !(e && e[0] == '0'); }();
+    static const bool st_on = [] { const char* e = std::getenv("Q4D_UPMIX_ST"); return e && e[0] == '1'; }();   // 实测更慢（T=1 448 对 406 µs），默认关
     if (st_on && !(((uintptr_t) up.p | up.row_bytes) & 15) && up.row_bytes == (HC_LR / 32) * 34) {   // 共享内存暂存版（默认）
         if (ro.n >= dpw_min_rows && ro.n > 1)
             q4d_launch(k_hc_up_mix<true, 2, true>, dim3(N_EMBD / 32, ro.n), 512, 0, st, up.p, up.row_bytes, P, rows, ss, xw, mixed, v, qm, ro);
