@@ -91,6 +91,9 @@ void ple_apply(float* R, const float* key, const float* value, const float* nk, 
 
 // ---- 杂项
 void argmax(const float* x, int n, int32_t* out, float* tmp_val, int32_t* tmp_idx, cudaStream_t st);
+// MTP 草稿：argmax（同 argmax 的比较规则）+ 可选子词表映射 subids + 写 tok（及可选 tok2）+ 可选 top-1 概率；ts 需 256 个
+void argmax_prob(const float* x, int n, float* tv, int32_t* ti, float* ts, const int32_t* subids, int32_t* tok, int32_t* tok2,
+                 float* prob, cudaStream_t st);
 // 多行：x 行距 xs，out[r]；tmp 需 rows*256 个
 void argmax_rows(const float* x, int n, size_t xs, int rows, int32_t* out, float* tmp_val, int32_t* tmp_idx, cudaStream_t st);
 // dst[i] = src 的第 ids[i] 行（字节拷贝；用于打包草稿子词表的 LM head 行）

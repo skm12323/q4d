@@ -1198,6 +1198,60 @@ __global__ void k_argmax2(const float* tv, const int32_t* ti, int nb, int32_t* o
     }
     if (threadIdx.x == 0) out[blockIdx.x] = bi;
 }
+// MTP 草稿用（M4 P2b）：argmax + top-1 概率（在线 softmax 分母）+ 子词表映射 + 写出 token，合并成两个 kernel。
+// argmax 的比较规则与 k_argmax1/2 相同 -> token 不变；概率只用于自适应深度的阈值判断。
+__device__ __forceinline__ void osm_merge(float& m, float& s, float m2, float s2) {
+    if (m2 > m) { s = s * expf(m - m2) + s2; m = m2; } else if (m2 != -INFINITY) s += s2 * expf(m2 - m);
+}
+__global__ void k_argmax1p(const float* x, int n, float* tv, int32_t* ti, float* ts) {
+    pdl_sync();
+    float best = -INFINITY; int bi = 0x7fffffff; float sm = 0.f;   // best 同时是在线 softmax 的运行最大值
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+        const float v = x[i];
+        if (v > best) { sm = sm * expf(best - v) + 1.f; best = v; bi = i; } else sm += expf(v - best);
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, best, off); const int oi = __shfl_xor_sync(0xffffffffu, bi, off);
+        const float os = __shfl_xor_sync(0xffffffffu, sm, off);
+        float m = best, s = sm; osm_merge(m, s, ov, os); sm = s;
+        if (ov > best || (ov == best && oi < bi)) { best = ov; bi = oi; }
+    }
+    __shared__ float sv[32], ss[32]; __shared__ int si[32];
+    if ((threadIdx.x & 31) == 0) { sv[threadIdx.x >> 5] = best; si[threadIdx.x >> 5] = bi; ss[threadIdx.x >> 5] = sm; }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        best = sv[0]; bi = si[0]; float m = sv[0], s = ss[0];
+        for (int i = 1; i < (int) (blockDim.x >> 5); ++i) {
+            osm_merge(m, s, sv[i], ss[i]);
+            if (sv[i] > best || (sv[i] == best && si[i] < bi)) { best = sv[i]; bi = si[i]; }
+        }
+        tv[blockIdx.x] = best; ti[blockIdx.x] = bi; ts[blockIdx.x] = s;
+    }
+}
+__global__ void k_argmax2p(const float* tv, const int32_t* ti, const float* ts, int nb, const int32_t* subids, int32_t* tok,
+                           int32_t* tok2, float* prob) {
+    pdl_sync();
+    float best = -INFINITY; int bi = 0x7fffffff; float m = -INFINITY, s = 0.f;
+    for (int i = threadIdx.x; i < nb; i += 32) {
+        const float v = tv[i]; const int id = ti[i];
+        osm_merge(m, s, v, ts[i]);
+        if (v > best || (v == best && id < bi)) { best = v; bi = id; }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, best, off); const int oi = __shfl_xor_sync(0xffffffffu, bi, off);
+        const float om = __shfl_xor_sync(0xffffffffu, m, off), os = __shfl_xor_sync(0xffffffffu, s, off);
+        osm_merge(m, s, om, os);
+        if (ov > best || (ov == best && oi < bi)) { best = ov; bi = oi; }
+    }
+    if (threadIdx.x == 0) {
+        const int t = subids ? subids[bi] : bi;
+        *tok = t;
+        if (tok2) *tok2 = t;
+        if (prob) *prob = 1.f / s;   // top-1 概率 = exp(best - M) / S，best == M
+    }
+}
 __global__ void k_q8_qdq(const float* x, float* y, int n) {
     pdl_sync();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;   // blockDim 32 的倍数，每 warp 一块
@@ -1389,6 +1443,11 @@ void remap_index(int32_t* v, const int32_t* table, cudaStream_t st) { q4d_launch
 void argmax(const float* x, int n, int32_t* out, float* tv, int32_t* ti, cudaStream_t st) {
     q4d_launch(k_argmax1, 256, 256, 0, st, x, n, tv, ti, (size_t) 0);
     q4d_launch(k_argmax2, 1, 32, 0, st, tv, ti, 256, out);
+}
+void argmax_prob(const float* x, int n, float* tv, int32_t* ti, float* ts, const int32_t* subids, int32_t* tok, int32_t* tok2,
+                 float* prob, cudaStream_t st) {
+    q4d_launch(k_argmax1p, 256, 256, 0, st, x, n, tv, ti, ts);
+    q4d_launch(k_argmax2p, 1, 32, 0, st, tv, ti, ts, 256, subids, tok, tok2, prob);
 }
 void argmax_rows(const float* x, int n, size_t xs, int rows, int32_t* out, float* tv, int32_t* ti, cudaStream_t st) {
     q4d_launch(k_argmax1, dim3(256, rows), 256, 0, st, x, n, tv, ti, xs);

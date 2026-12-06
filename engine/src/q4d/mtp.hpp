@@ -45,7 +45,7 @@ private:
     float *h_e_ = nullptr; int32_t* h_tok_ = nullptr;           // pinned
     float *d_e_, *d_h_, *d_X_, *d_R_, *d_xw_, *d_xn_, *d_ss_, *d_v_, *d_lo_, *d_gate_, *d_mixed_, *d_y_;
     float *d_qg_, *d_k_, *d_vv_, *d_kraw_, *d_qraw_, *d_qi_, *d_score_, *d_qn_, *d_agate_, *d_o_;
-    float *d_rl_, *d_rw_, *d_ge_, *d_ue_, *d_he_, *d_ye_, *d_shg_, *d_logits_, *d_tv_;
+    float *d_rl_, *d_rw_, *d_ge_, *d_ue_, *d_he_, *d_ye_, *d_shg_, *d_logits_, *d_tv_, *d_ts_ = nullptr;
     int32_t *d_ids_, *d_cells_, *d_ncells_, *d_ti_, *d_tok_;
     // gemv2
     struct B2 { Gemv2Args* d = nullptr; int n = 0; int total = 0; ExpertGemvPlan plan; };

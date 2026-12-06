@@ -1,4 +1,5 @@
 #include "mtp.hpp"
+#include <cstdlib>
 #include "gemv.hpp"
 #include "kernels.cuh"
 #include "qsa_idx.cuh"
@@ -26,7 +27,7 @@ Mtp::Mtp(const ModelW& w, int max_ctx) : w_(w), m_(w.mtp), max_ctx_(max_ctx) {
     d_qi_ = dz(IDX_HEADS * IDX_DIM); d_score_ = dz(IDX_MAX_POOLS); d_qn_ = dz(N_HEAD * HEAD_DIM); d_agate_ = dz(N_HEAD * HEAD_DIM);
     d_o_ = dz(N_HEAD * HEAD_DIM);
     d_rl_ = dz(N_EXPERT); d_rw_ = dz(TOPK); d_ge_ = dz((TOPK + 1) * FF_EXP); d_ue_ = dz((TOPK + 1) * FF_EXP);
-    d_he_ = dz((TOPK + 1) * FF_EXP); d_ye_ = dz((TOPK + 1) * N_EMBD); d_shg_ = dz(1); d_logits_ = dz(N_VOCAB); d_tv_ = dz(256);
+    d_he_ = dz((TOPK + 1) * FF_EXP); d_ye_ = dz((TOPK + 1) * N_EMBD); d_shg_ = dz(1); d_logits_ = dz(N_VOCAB); d_tv_ = dz(256); d_ts_ = dz(256);
     Q4D_CK(cudaMalloc(&d_ids_, TOPK * 4)); Q4D_CK(cudaMalloc(&d_cells_, (IDX_TOPK + KPOOL) * 4)); Q4D_CK(cudaMalloc(&d_ncells_, 4));
     Q4D_CK(cudaMalloc(&d_ti_, 256 * 4)); Q4D_CK(cudaMalloc(&d_tok_, 4));
     Q4D_CK(cudaMalloc(&q_X_, HC * 2 * N_EMBD / 32 * sizeof(Q8_1Block)));
@@ -152,11 +153,15 @@ void Mtp::forward(bool with_head) {
         hc_mix(hh, true, 2);
         gemv2_quantize(d_mixed_, q_mix_, N_EMBD, 1, st_);
         run_b2(b_head_, 1);
-        argmax(d_logits_, n_head_, d_tok_, d_tv_, d_ti_, st_);
-        if (d_subids_) remap_index(d_tok_, d_subids_, st_);
-        if (dev_mode_ && dev_prob_out_) top1_prob(d_logits_, n_head_, dev_prob_out_, st_);
-        if (dev_mode_) copy_i32(dev_tok_out_, d_tok_, st_);
-        else Q4D_CK(cudaMemcpyAsync(h_tok_, d_tok_, 4, cudaMemcpyDeviceToHost, st_));
+        if (dev_mode_ && !std::getenv("Q4D_MTP_OLD_ARGMAX")) {   // argmax + 映射 + 写出 + 概率合成两个 kernel
+            argmax_prob(d_logits_, n_head_, d_tv_, d_ti_, d_ts_, d_subids_, d_tok_, dev_tok_out_, dev_prob_out_, st_);
+        } else {
+            argmax(d_logits_, n_head_, d_tok_, d_tv_, d_ti_, st_);
+            if (d_subids_) remap_index(d_tok_, d_subids_, st_);
+            if (dev_mode_ && dev_prob_out_) top1_prob(d_logits_, n_head_, dev_prob_out_, st_);
+            if (dev_mode_) copy_i32(dev_tok_out_, d_tok_, st_);
+            else Q4D_CK(cudaMemcpyAsync(h_tok_, d_tok_, 4, cudaMemcpyDeviceToHost, st_));
+        }
     }
     advance_pos(d_posn_, st_);
 }
