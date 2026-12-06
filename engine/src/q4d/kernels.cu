@@ -4,6 +4,7 @@
 #include <cooperative_groups.h>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 
 namespace q4d {
 
@@ -157,6 +158,126 @@ template <bool MR, int DPW = 1> __global__ void __launch_bounds__(1024 / DPW) k_
         if (warp == 0) quant_warp_q8_1(mo[lane], qm + blockIdx.x);
     }
 }
+constexpr int UPMIX_GROUP = 32;
+constexpr int UPMIX_BLOCK_BYTES = 34;
+constexpr int UPMIX_ROW_BYTES = HC_LR / 32 * UPMIX_BLOCK_BYTES;
+constexpr int UPMIX_ROUTE_BYTES = UPMIX_GROUP * UPMIX_ROW_BYTES;
+static_assert(UPMIX_ROW_BYTES % 16 == 0 && N_EMBD % UPMIX_GROUP == 0);
+
+// Each warp computes one route for several d, keeping the original 32 lanes per gate.
+// Token rows have independent warps and can share the same 32-d weight tile.
+template <int TOKENS, int THREADS, bool MR>
+__global__ void __launch_bounds__(THREADS, THREADS == 512 ? 2 : 1)
+k_hc_up_mix_async(const uint8_t* W, const float* P, int rows, const float* ss,
+                  const float* xw, float* mixed, float* v, Q8_1Block* qm, HcRows ro) {
+    constexpr int WARPS_PER_TOKEN = THREADS / (TOKENS * 32);
+    constexpr int WARPS_PER_ROUTE = WARPS_PER_TOKEN / HC;
+    constexpr int DPW = UPMIX_GROUP / WARPS_PER_ROUTE;
+    constexpr int COPY_BYTES = 16;
+    constexpr int CHUNKS_PER_ROUTE = UPMIX_ROUTE_BYTES / COPY_BYTES;
+    constexpr int CHUNKS = HC * CHUNKS_PER_ROUTE;
+    __shared__ __align__(16) uint8_t tile[HC * UPMIX_ROUTE_BYTES];
+    __shared__ float sc[TOKENS][HC], lo[TOKENS][HC_LR];
+    __shared__ float gate[TOKENS][HC][UPMIX_GROUP];
+
+    const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
+    const int d0 = blockIdx.x * UPMIX_GROUP;
+    const uint8_t* src = W + d0 * UPMIX_ROW_BYTES;
+    const unsigned dst = static_cast<unsigned>(__cvta_generic_to_shared(tile));
+    // Each warp copies consecutive 16 B chunks within one immutable route.
+#pragma unroll
+    for (int base = 0; base < CHUNKS; base += THREADS) {
+        const int chunk = base + tid;
+        if (base + THREADS <= CHUNKS || chunk < CHUNKS) {
+            const int route = chunk / CHUNKS_PER_ROUTE;
+            const int offset = (chunk % CHUNKS_PER_ROUTE) * COPY_BYTES;
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
+                         :: "r"(dst + chunk * COPY_BYTES),
+                            "l"(src + route * N_EMBD * UPMIX_ROW_BYTES + offset) : "memory");
+        }
+    }
+    asm volatile("cp.async.commit_group;" ::: "memory");
+    pdl_sync();
+
+    const int token = warp / WARPS_PER_TOKEN;
+    const int local_warp = warp % WARPS_PER_TOKEN;
+    const int local_tid = local_warp * 32 + lane;
+    bool active = true;
+    if constexpr (MR) {
+        const int t = static_cast<int>(blockIdx.y) * TOKENS + token;
+        if constexpr (TOKENS > 1) active = t < ro.n;
+        if (active) {
+            P += t * ro.P; ss += t * ro.ss; xw += t * ro.xw;
+            mixed += t * ro.mixed; v += t * ro.v;
+            if (qm) qm += t * ro.qm;
+        }
+    }
+    if (active && local_tid < HC) {
+        float sum = 0.f;
+        for (int p = 0; p < 8; ++p) sum += ss[local_tid * 8 + p];
+        sc[token][local_tid] = 1.f / sqrtf(sum / N_EMBD + RMS_EPS);
+    }
+    __syncthreads();
+    if (active && local_tid < HC_LR) {
+        const int i = local_tid;
+        float x = 0.f;
+#pragma unroll
+        for (int s = 0; s < HC; ++s) x += sc[token][s] * P[s * rows + i];
+        lo[token][i] = silu(x * (1.f / HC));
+        if (blockIdx.x == 0) {
+            v[i] = x;
+            if (i < rows - HC_LR) {
+                float y = 0.f;
+                for (int s = 0; s < HC; ++s) y += sc[token][s] * P[s * rows + HC_LR + i];
+                v[HC_LR + i] = y;
+            }
+        }
+    }
+    // The independent lo calculation can run while the tile is in flight.
+    asm volatile("cp.async.wait_group 0;" ::: "memory");
+    __syncthreads();
+
+    if (active) {
+        const int s = local_warp / WARPS_PER_ROUTE;
+        const int dl = local_warp % WARPS_PER_ROUTE;
+        const uint8_t* weight = tile + s * UPMIX_ROUTE_BYTES + dl * UPMIX_ROW_BYTES;
+        float g[DPW] = {};
+#pragma unroll
+        for (int b = 0; b < HC_LR / 32; ++b) {
+            const float x = lo[token][b * 32 + lane];
+#pragma unroll
+            for (int j = 0; j < DPW; ++j) {
+                const uint8_t* blk = weight + j * WARPS_PER_ROUTE * UPMIX_ROW_BYTES + b * UPMIX_BLOCK_BYTES;
+                g[j] += __half2float(__ushort_as_half(*(const uint16_t*) blk)) *
+                        (float) ((const int8_t*) (blk + 2))[lane] * x;
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < DPW; ++j) {
+            const float sum = warp_sum(g[j]);
+            if (lane == 0) gate[token][s][dl + j * WARPS_PER_ROUTE] = sum;
+        }
+    }
+    __syncthreads();
+
+    if (active && local_warp == 0) {
+        const int d = d0 + lane;
+        float m = 0.f;
+#pragma unroll
+        for (int s = 0; s < HC; ++s) m += xw[s * N_EMBD + d] * sc[token][s] * sigm(gate[token][s][lane]);
+        const float value = m * (1.f / HC);
+        mixed[d] = value;
+        if (qm) quant_warp_q8_1(value, qm + blockIdx.x);
+    }
+}
+
+template <int TOKENS, int THREADS, bool MR>
+void launch_up_mix_async(const WView& up, const float* P, int rows, const float* ss, const float* xw,
+                         float* mixed, float* v, cudaStream_t st, Q8_1Block* qm, HcRows ro) {
+    const dim3 grid(N_EMBD / UPMIX_GROUP, MR ? (ro.n + TOKENS - 1) / TOKENS : 1);
+    q4d_launch(k_hc_up_mix_async<TOKENS, THREADS, MR>, grid, THREADS, 0, st, up.p, P, rows, ss, xw, mixed, v, qm, ro);
+}
+
 // M4 P1：T 行共享权重读的 HC 升维 + 混合。每行各自的 sc / lo / 门控 / 量化次序与 k_hc_up_mix 相同，
 // up 权重每个 (s, d) 行只读一次、对 T 个 lo 做点积（g += d*q*lo 同一表达式）-> 每行逐位一致。
 template <int T>
@@ -1277,8 +1398,8 @@ void hc_lo(const float* v, int n_lo, float* lo, float* inj, cudaStream_t st) { q
 void hc_lo_ss(const float* P, int rows, const float* ss, float* lo, float* v, cudaStream_t st) {
     q4d_launch(k_hc_lo_ss, 1, 288, 0, st, P, rows, ss, lo, v);
 }
-void hc_up_mix(const WView& up, const float* P, int rows, const float* ss, const float* xw, float* mixed, float* v, cudaStream_t st,
-               Q8_1Block* qm, HcRows ro) {
+void hc_up_mix_legacy(const WView& up, const float* P, int rows, const float* ss, const float* xw,
+                      float* mixed, float* v, cudaStream_t st, Q8_1Block* qm, HcRows ro) {
     if (ro.n >= 2 && ro.n <= 4 && std::getenv("Q4D_HC_ROWS")) {   // T 行共享权重读：实测无收益，默认关
         const dim3 g(N_EMBD / 32);
         switch (ro.n) {
@@ -1295,6 +1416,30 @@ void hc_up_mix(const WView& up, const float* P, int rows, const float* ss, const
     }
     else
         q4d_launch(ro.n > 1 ? k_hc_up_mix<true> : k_hc_up_mix<false>, dim3(N_EMBD / 32, ro.n), 1024, 0, st, up.p, up.row_bytes, P, rows, ss, xw, mixed, v, qm, ro);
+}
+void hc_up_mix(const WView& up, const float* P, int rows, const float* ss, const float* xw, float* mixed, float* v, cudaStream_t st,
+               Q8_1Block* qm, HcRows ro) {
+    static const bool old = [] {
+        const char* e = std::getenv("Q4D_UPMIX_OLD");
+        return e && std::strcmp(e, "1") == 0;
+    }();
+    if (old || up.row_bytes != UPMIX_ROW_BYTES || (reinterpret_cast<uintptr_t>(up.p) & 15)) {
+        return hc_up_mix_legacy(up, P, rows, ss, xw, mixed, v, st, qm, ro);
+    }
+    if (ro.n == 1) return launch_up_mix_async<1, 1024, false>(up, P, rows, ss, xw, mixed, v, st, qm, ro);
+
+    // Prefer a separate CTA for each of two token rows and share weights for deeper verification.
+    static const int tokens_per_cta = [] {
+        const char* e = std::getenv("Q4D_UPMIX_MODE");
+        if (e && std::strcmp(e, "single") == 0) return 1;
+        if (e && std::strcmp(e, "pair") == 0) return 2;
+        return 0;
+    }();
+    if (tokens_per_cta == 2 || (tokens_per_cta == 0 && ro.n >= 3)) {
+        return launch_up_mix_async<2, 1024, true>(up, P, rows, ss, xw, mixed, v, st, qm, ro);
+    }
+    if (ro.n == 2) return launch_up_mix_async<1, 1024, true>(up, P, rows, ss, xw, mixed, v, st, qm, ro);
+    launch_up_mix_async<1, 512, true>(up, P, rows, ss, xw, mixed, v, st, qm, ro);
 }
 void hc_mix_out(const float* xn, const float* gate, float* mixed, cudaStream_t st) {
     q4d_launch(k_hc_mix_out, N_EMBD / 256, 256, 0, st, xn, gate, mixed);
