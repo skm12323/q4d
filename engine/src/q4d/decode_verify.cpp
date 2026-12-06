@@ -1,6 +1,7 @@
 // T 行验证前向。GDN / PLE 状态沿行推进，QSA 按行限制池化块和 cell 的可见范围。
 // 行 r 写 (当前槽 + r + 1) % RECUR_SLOTS，commit(a) 切换到行 a 的槽。
 #include "decode.hpp"
+#include <cstdlib>
 #include "gemv.hpp"
 #include "kernels.cuh"
 #include "qsa_idx.cuh"
@@ -137,8 +138,12 @@ void Decoder::verify_forward(int T) {
         HcRows rc; rc.n = T; rc.R = SR; rc.y = SY; rc.ye = SYE; rc.shg = 8; rc.v = SV; rc.ss = SSS; rc.xw = SR;
         hc_combine_ss(v_R_, v_y_, nullptr, nullptr, v_v_, SS(0, 2 * il + 1), L.hc_ffn.norm, v_xw_, st_, rc);
         hc_mix_v(L.hc_ffn, false, 2 * il + 1, T);
-        { GemvArgs a; a.w = L.gate_inp; a.x = v_mixed_; a.y = v_rl_; gemv_rows(a, T, SM, SRL, st_); }
-        router_union(v_rl_, v_ids_, v_rw_, T, VMAX, UMAX, u_ids_, u_map_, u_w_, st_);   // 路由 + 并集一个 kernel
+        if (T > 1 && L.gate_inp.type == WType::F32 && SRL == N_EXPERT && !std::getenv("Q4D_NO_GATE_ROUTER"))
+            gate_router(L.gate_inp, v_mixed_, SM, v_rl_, v_ids_, v_rw_, T, VMAX, UMAX, u_ids_, u_map_, u_w_, st_);   // 门控 + 路由 + 并集一个 kernel
+        else {
+            { GemvArgs a; a.w = L.gate_inp; a.x = v_mixed_; a.y = v_rl_; gemv_rows(a, T, SM, SRL, st_); }
+            router_union(v_rl_, v_ids_, v_rw_, T, VMAX, UMAX, u_ids_, u_map_, u_w_, st_);   // 路由 + 并集一个 kernel
+        }
         run2(bv_gu_[il], T);
         if (!bv_down_[il].plan.fuse_swiglu) swiglu(u_ge_, u_ue_, u_he_, (UMAX + 1) * VMAX * FF_EXP, st_, u_qhe_);
         run2(bv_down_[il], T);

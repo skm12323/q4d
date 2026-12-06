@@ -77,6 +77,9 @@ void moe_union(const int32_t* ids, const float* rw, int T, int vmax, int umax, i
 // 路由 + 并集合一（T ≤ 4）：等价于 router_top8(T 行) + moe_union，结果逐位相同
 void router_union(const float* logits, int32_t* ids, float* w, int T, int vmax, int umax, int32_t* uids, int32_t* umap, float* uw,
                   cudaStream_t st);
+// 门控 GEMV（F32 256×2048）+ 路由 + 并集合一（T ≤ 4；T=1 时不求并集）；与 gemv + router_top8 / router_union 逐位相同
+void gate_router(const WView& w, const float* x, size_t xs, float* logits, int32_t* ids, float* rw, int T, int vmax, int umax,
+                 int32_t* uids, int32_t* umap, float* uw, cudaStream_t st);
 void moe_gather(const float* yd, const int32_t* umap, int T, int vmax, float* ye, size_t ye_stride, cudaStream_t st);
 void swiglu(const float* g, const float* u, float* h, int n, cudaStream_t st, Q8_1Block* q = nullptr);   // silu(g)*u
 void moe_combine(const float* ye, const float* ysh, const float* sh_gate, float* y, cudaStream_t st);

@@ -848,6 +848,90 @@ __global__ void __launch_bounds__(1024) k_router_union(const float* l, int32_t* 
         umap[r * 8 + k] = sm[threadIdx.x]; uw[sm[threadIdx.x] * vmax + r] = sw[r][k];
     }
 }
+// 门控 GEMV + 路由（+ T 行并集）合一（M4 P2a）。块 (x, 行)：每块 4 个专家 logit，与 gemv_kernel（F32、in=2048、wpr=2）
+// 同样的 lane 分工与累加 -> logit 逐位相同。每行最后完成的块（计数器）做该行 softmax/top-8（与 k_router 同序列）；
+// 多行时最后完成的行再求并集（与 k_router_union 同顺序）。计数器由最后一个块清零，可被 graph 反复重放。
+__device__ int g_gate_cnt[5];
+template <bool MR>
+__global__ void __launch_bounds__(256) k_gate_router(const uint8_t* W, size_t row_bytes, const float* x, size_t xs, float* l,
+                                                     int32_t* ids, float* wout, int T, int vmax, int umax,
+                                                     int32_t* uids, int32_t* umap, float* uw) {
+    const int row = MR ? blockIdx.y : 0;
+    x += row * xs; float* lr = l + (size_t) row * N_EXPERT;
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int r = blockIdx.x * 4 + warp / 2, part = warp % 2;
+    const float* wr = (const float*) (W + (size_t) r * row_bytes);
+    asm volatile("prefetch.global.L2 [%0];" :: "l"(W + (size_t) blockIdx.x * 4 * row_bytes + threadIdx.x * 128));   // 本块 4 行 = 32 KB
+    pdl_sync();
+    float s = 0.f;
+    for (int i = 4 * (lane + 32 * part); i < N_EMBD; i += 128 * 2) {
+        const float4 a = *(const float4*) (wr + i), b = *(const float4*) (x + i);
+        s += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+    }
+    s = warp_sum(s);
+    __shared__ float red[8];
+    __shared__ int last;
+    if (lane == 0) red[warp] = s;
+    __syncthreads();
+    if (part == 0 && lane == 0) lr[r] = s + red[warp + 1];
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        __threadfence();
+        last = atomicAdd(&g_gate_cnt[row], 1) == (int) gridDim.x - 1;
+    }
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    __shared__ __align__(16) float p[N_EXPERT];
+    __shared__ int sid[TOPK]; __shared__ float sw[TOPK];
+    const int e = threadIdx.x;
+    const float le = __ldcg(lr + e);
+    const float mx = block_max(le);
+    const float ex = expf(le - mx);
+    const float sum = block_sum(ex);
+    p[e] = ex / sum;
+    __syncthreads();
+    top8_rank(p, e, sid, sw);
+    __syncthreads();
+    if (e == 0) {
+        g_gate_cnt[row] = 0;
+        float ws = 0.f;
+        for (int k = 0; k < TOPK; ++k) ws += sw[k];
+        const float sc = fmaxf(ws, 6.103515625e-05f);
+        for (int k = 0; k < TOPK; ++k) { ids[row * 8 + k] = sid[k]; wout[row * 8 + k] = sw[k] / sc; }
+    }
+    if constexpr (!MR) return;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        __threadfence();
+        last = atomicAdd(&g_gate_cnt[4], 1) == T - 1;
+    }
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    __shared__ int su[32], sm[32], sn, sin_[32]; __shared__ float swr[32];
+    if (threadIdx.x < 32) {
+        const int i = threadIdx.x, n_in = T * TOPK;
+        const int my = i < n_in ? __ldcg(ids + i) : -1 - i;
+        if (i < n_in) swr[i] = __ldcg(wout + i);
+        sin_[i] = my;
+        __syncwarp();
+        int first = i;
+        for (int j = 0; j < i; ++j) if (sin_[j] == my) { first = j; break; }
+        const unsigned fm = __ballot_sync(0xffffffffu, i < n_in && first == i);
+        const int slot = __popc(fm & ((1u << first) - 1u));
+        if (i < n_in) { sm[i] = slot; if (first == i) su[slot] = my; }
+        if (i == 0) { sn = __popc(fm); g_gate_cnt[4] = 0; }
+    }
+    __syncthreads();
+    for (int u = threadIdx.x; u < umax; u += blockDim.x) uids[u] = u < sn ? su[u] : -1;
+    for (int i = threadIdx.x; i < umax * vmax; i += blockDim.x) uw[i] = 0.f;
+    __syncthreads();
+    if (threadIdx.x < T * TOPK) {
+        const int rr = threadIdx.x / TOPK;
+        umap[threadIdx.x] = sm[threadIdx.x]; uw[sm[threadIdx.x] * vmax + rr] = swr[threadIdx.x];
+    }
+}
 // ye[r][k] = yd[umap[r][k]][r]（逐位拷贝），块 (r, k)
 __global__ void k_moe_gather(const float* yd, const int32_t* umap, int vmax, float* ye, size_t ye_stride) {
     pdl_sync();
@@ -1088,6 +1172,13 @@ void moe_union(const int32_t* ids, const float* rw, int T, int vmax, int umax, i
 void router_union(const float* logits, int32_t* ids, float* w, int T, int vmax, int umax, int32_t* uids, int32_t* umap, float* uw,
                   cudaStream_t st) {
     q4d_launch(k_router_union, 1, N_EXPERT * T, 0, st, logits, ids, w, T, vmax, umax, uids, umap, uw);
+}
+void gate_router(const WView& w, const float* x, size_t xs, float* logits, int32_t* ids, float* rw, int T, int vmax, int umax,
+                 int32_t* uids, int32_t* umap, float* uw, cudaStream_t st) {
+    if (T == 1) q4d_launch(k_gate_router<false>, dim3(N_EXPERT / 4, 1), 256, 0, st, w.p, w.row_bytes, x, xs, logits, ids, rw,
+                           1, vmax, umax, uids, umap, uw);
+    else q4d_launch(k_gate_router<true>, dim3(N_EXPERT / 4, T), 256, 0, st, w.p, w.row_bytes, x, xs, logits, ids, rw,
+                    T, vmax, umax, uids, umap, uw);
 }
 void moe_gather(const float* yd, const int32_t* umap, int T, int vmax, float* ye, size_t ye_stride, cudaStream_t st) {
     q4d_launch(k_moe_gather, dim3(TOPK, T), 256, 0, st, yd, umap, vmax, ye, ye_stride);
