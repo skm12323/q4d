@@ -61,7 +61,8 @@ void Decoder::alloc_verify() {
         // T 行时并集最多 8T 个专家（槽按首次出现顺序从 0 填），所以每个 T 一份只含槽 0..8T-1 与共享专家槽的表，省掉空槽块。
         for (int t = 1; t <= V; ++t) {
             constexpr int FQ = FF_EXP / 32;
-            const int ut = t * TOPK;
+            // 实测（GPU 循环内，开 PDL）：T=3 裁到 24 槽快约 80 µs；T=2 裁到 16 槽反而慢约 80 µs（kernel 本身不慢，差在 PDL 重叠），故 T=2 仍用 32 槽
+            const int ut = t == 2 ? 4 * TOPK : t * TOPK;
             std::vector<Gemv2Args> gu, dn;
             for (int u = 0; u <= UMAX; ++u) {
                 if (u >= ut && u < UMAX) continue;
