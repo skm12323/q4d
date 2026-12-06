@@ -1300,7 +1300,7 @@ bool gdn_fused_enabled() {
 void gdn_fused(float* S, float* cs, const float* qkvz, const float* convw, const float* ba, const float* dt,
                const float* a, const float* norm, float* o, float* on, Q8_1Block* q,
                const int32_t* current, int rows, cudaStream_t st) {
-    static const int ns = [] { const char* e = std::getenv("Q4D_GDN_CL"); return e ? std::atoi(e) : 4; }();
+    static const int ns = [] { const char* e = std::getenv("Q4D_GDN_CL"); return e ? std::atoi(e) : 8; }();   // 8 与 Codex 的 4 CTA 版在循环内打平，取 8
     if (ns == 2 || ns == 4 || ns == 8) {   // cluster 拆分版（Q4D_GDN_CL=0 回原版）
         cudaLaunchConfig_t cfg = {};
         cfg.gridDim = dim3(GDN_HV * ns); cfg.blockDim = dim3(GDN_S / ns * 8); cfg.dynamicSmemBytes = 0; cfg.stream = st;
