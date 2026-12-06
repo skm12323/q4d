@@ -67,6 +67,16 @@ SpecLoop::SpecLoop(Decoder& dec, Mtp& mtp, const ModelW& w, int depth, int max_o
         d_stamps_ = dalloc<uint64_t>((size_t) LOG_CAP * NSTAMP); d_logp_ = dalloc<float>((size_t) LOG_CAP * (1 + D_));
         d_probs_ = dalloc<float>(Decoder::VMAX); d_lcyc_ = dalloc<int32_t>(1);
     } else log_path_ = nullptr;
+    if (const char* e = std::getenv("Q4D_ADAPT"); e && *e && D_ >= 2) {
+        adapt_ = true;
+        float t2 = 0.9f, t3 = 0.9f;
+        std::sscanf(e, "%f,%f", &t2, &t3);
+        tau_[1] = t2; tau_[2] = t3; tau_[3] = t3;
+        d_deff_ = dalloc<int32_t>(1);
+        if (!d_probs_) d_probs_ = dalloc<float>(Decoder::VMAX);
+        std::fprintf(stderr, "q4d: adaptive depth <= %d, tau %.2f %.2f
+", D_, t2, t3);
+    }
 
     dec.tok_embd_dev_ = tok_embd_; dec.tok_row_bytes_ = te->nb[1]; dec.ple_dev_ = p; dec.d_hist_ = d_hist_;
     mtp.tok_embd_dev_ = tok_embd_; mtp.tok_row_bytes_ = te->nb[1];
@@ -84,6 +94,21 @@ void SpecLoop::start(const std::vector<int32_t>& hist, int32_t x, const float* h
     Q4D_CK(cudaMemset(d_nout_, 0, 4)); Q4D_CK(cudaMemset(d_stop_, 0, 4)); Q4D_CK(cudaMemset(d_stats_, 0, 8));
     stats_[0] = stats_[1] = 0;
     if (!g_) capture();
+}
+
+template <class F> void SpecLoop::add_if(cudaStream_t st, cudaGraphConditionalHandle h, F&& body) {
+    cudaStreamCaptureStatus cs; cudaGraph_t cg; const cudaGraphNode_t* deps; const cudaGraphEdgeData* ed; size_t nd;
+    Q4D_CK(cudaStreamGetCaptureInfo(st, &cs, nullptr, &cg, &deps, &ed, &nd));
+    cudaGraphNodeParams ip{};
+    ip.type = cudaGraphNodeTypeConditional;
+    ip.conditional.handle = h; ip.conditional.type = cudaGraphCondTypeIf; ip.conditional.size = 1;
+    cudaGraphNode_t in;
+    Q4D_CK(cudaGraphAddNode(&in, cg, deps, ed, nd, &ip));
+    Q4D_CK(cudaStreamUpdateCaptureDependencies(st, &in, nullptr, 1, cudaStreamSetCaptureDependencies));
+    Q4D_CK(cudaStreamBeginCaptureToGraph(st2_, ip.conditional.phGraph_out[0], nullptr, nullptr, 0, cudaStreamCaptureModeThreadLocal));
+    body();
+    cudaGraph_t tmp;
+    Q4D_CK(cudaStreamEndCapture(st2_, &tmp));
 }
 
 void SpecLoop::capture() {
@@ -110,18 +135,44 @@ void SpecLoop::capture() {
     if (log_path_) stamp(d_stamps_, d_lcyc_, 0, NSTAMP, LOG_CAP, st);
     // 草稿：MTP 在 P 处理 (x, h_{P-1})，再链式
     set_pos_from(mtp_.d_posn_, d_P_, 0, st);
-    for (int k = 0; k < D_; ++k) {
-        mtp_.dev_tok_in_ = k == 0 ? d_x_ : d_draft_ + (k - 1);
-        mtp_.dev_h_in_ = k == 0 ? d_hprev_ : mtp_.d_R_;
-        mtp_.dev_tok_out_ = d_draft_ + k;
-        mtp_.dev_prob_out_ = log_path_ ? d_probs_ + k : nullptr;
-        mtp_.forward(true);
+    if (adapt_) {
+        adapt_reset(d_draft_, d_probs_, D_, d_deff_, st);
+        for (int k = 0; k < D_; ++k) {
+            auto step = [&, k] {
+                mtp_.dev_tok_in_ = k == 0 ? d_x_ : d_draft_ + (k - 1);
+                mtp_.dev_h_in_ = k == 0 ? d_hprev_ : mtp_.d_R_;
+                mtp_.dev_tok_out_ = d_draft_ + k;
+                mtp_.dev_prob_out_ = d_probs_ + k;
+                mtp_.forward(true);
+            };
+            if (k == 0) { step(); continue; }
+            cudaGraphConditionalHandle h;
+            Q4D_CK(cudaGraphConditionalHandleCreate(&h, B, 0, 0));
+            set_draft_cond(h, d_probs_ + (k - 1), tau_[k], k, d_deff_, st);
+            add_if(st, h, [&] { mtp_.st_ = st2_; step(); mtp_.st_ = st; });
+        }
+    } else {
+        for (int k = 0; k < D_; ++k) {
+            mtp_.dev_tok_in_ = k == 0 ? d_x_ : d_draft_ + (k - 1);
+            mtp_.dev_h_in_ = k == 0 ? d_hprev_ : mtp_.d_R_;
+            mtp_.dev_tok_out_ = d_draft_ + k;
+            mtp_.dev_prob_out_ = log_path_ ? d_probs_ + k : nullptr;
+            mtp_.forward(true);
+        }
     }
     mtp_.dev_prob_out_ = nullptr;
     if (log_path_) stamp(d_stamps_, d_lcyc_, 1, NSTAMP, LOG_CAP, st);
     build_vtok(d_vtok_, d_x_, d_draft_, D_, st);
     dec_.d_vtok_in_ = d_vtok_;
-    dec_.verify_forward(T);
+    if (adapt_) {   // 每个 T = 2..D+1 一份验证子图，按有效深度选一个
+        std::vector<cudaGraphConditionalHandle> hv(D_);
+        for (int i = 0; i < D_; ++i) Q4D_CK(cudaGraphConditionalHandleCreate(&hv[i], B, 0, 0));
+        set_verify_conds(hv.data(), D_, d_deff_, st);
+        for (int i = 0; i < D_; ++i)
+            add_if(st, hv[i], [&, i] { dec_.st_ = st2_; dec_.verify_forward(i + 2); dec_.st_ = st; });
+    } else {
+        dec_.verify_forward(T);
+    }
     if (log_path_) stamp(d_stamps_, d_lcyc_, 2, NSTAMP, LOG_CAP, st);
     AcceptArgs aa;
     aa.D = D_; aa.draft = d_draft_; aa.vtok = d_vtok_; aa.vout = dec_.v_tok_; aa.pos_n = dec_.d_posn_; aa.hist = d_hist_;

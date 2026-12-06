@@ -172,6 +172,38 @@ void build_vtok(int32_t* dst, const int32_t* x, const int32_t* draft, int D, cud
     q4d_launch(k_build_vtok, 1, 32, 0, st, dst, x, draft, D);
 }
 void copy_i32(int32_t* dst, const int32_t* src, cudaStream_t st) { q4d_launch(k_copy_i32, 1, 32, 0, st, dst, src); }
+// ---- M4 P2b 自适应深度
+// 每轮开头：草稿槽 1..D-1 置 -1（未起草的步不会与验证结果相等 -> 接受自然截断），概率置 -1，有效深度 = 1、继续标志 = 1
+__global__ void k_adapt_reset(int32_t* draft, float* probs, int D, int32_t* deff) {
+    pdl_sync();
+    const int t = threadIdx.x;
+    if (t >= 1 && t < D) draft[t] = -1;
+    if (t < D) probs[t] = -1.f;
+    if (t == 0) *deff = 1;
+}
+// 第 k 步（k ≥ 1）是否起草：前一步已起草（deff == k）且其 top-1 概率 ≥ tau；起草则 deff = k+1
+__global__ void k_set_draft_cond(cudaGraphConditionalHandle h, const float* p_prev, float tau, int k, int32_t* deff) {
+    pdl_sync();
+    if (threadIdx.x != 0) return;
+    const bool go = *deff == k && *p_prev >= tau;
+    if (go) *deff = k + 1;
+    cudaGraphSetConditional(h, go ? 1u : 0u);
+}
+// 验证子图选择：第 i 个 IF 对应 T = i + 2（有效深度 = i + 1）
+__global__ void k_set_verify_conds(Conds c, int n, const int32_t* deff) {
+    pdl_sync();
+    if (threadIdx.x == 0) for (int i = 0; i < n; ++i) cudaGraphSetConditional(c.h[i], *deff == i + 1 ? 1u : 0u);
+}
+void adapt_reset(int32_t* draft, float* probs, int D, int32_t* deff, cudaStream_t st) {
+    q4d_launch(k_adapt_reset, 1, 32, 0, st, draft, probs, D, deff);
+}
+void set_draft_cond(cudaGraphConditionalHandle h, const float* p_prev, float tau, int k, int32_t* deff, cudaStream_t st) {
+    k_set_draft_cond<<<1, 32, 0, st>>>(h, p_prev, tau, k, deff);
+}
+void set_verify_conds(const cudaGraphConditionalHandle* h, int n, const int32_t* deff, cudaStream_t st) {
+    Conds c{}; for (int i = 0; i < n && i < 4; ++i) c.h[i] = h[i];
+    k_set_verify_conds<<<1, 32, 0, st>>>(c, n, deff);
+}
 void set_catchup_conds(const cudaGraphConditionalHandle* h, int n, const int32_t* a, cudaStream_t st) {
     Conds c{}; for (int i = 0; i < n && i < 4; ++i) c.h[i] = h[i];
     k_set_catchup<<<1, 32, 0, st>>>(c, n, a);

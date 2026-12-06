@@ -39,6 +39,13 @@ private:
     static constexpr int LOG_CAP = 8192, NSTAMP = 5;
     const char* log_path_ = nullptr;
     uint64_t* d_stamps_ = nullptr; float* d_logp_ = nullptr; float* d_probs_ = nullptr; int32_t* d_lcyc_ = nullptr;
+    // M4 P2b 自适应深度（Q4D_ADAPT="t2,t3"）：第 k 步起草条件 = 第 k-1 步的 MTP top-1 概率 ≥ tau_[k]；D_ 为最大深度。
+    // 后续草稿步与各 T 的验证子图都包在 IF 节点里，由设备端有效深度 d_deff_ 选择。
+    bool adapt_ = false;
+    float tau_[4] = {0.f, 0.9f, 0.9f, 0.9f};
+    int32_t* d_deff_ = nullptr;
+    // 在当前捕获流 st 上加一个 IF 节点，并把 body() 捕获进它的子图（在 st2_ 上）
+    template <class F> void add_if(cudaStream_t st, cudaGraphConditionalHandle h, F&& body);
 };
 
 }  // namespace q4d
