@@ -47,8 +47,9 @@ void copy_i32(int32_t* dst, const int32_t* src, cudaStream_t st);
 // 条件节点控制（CUDA graph IF/WHILE）：h[i] = (*a >= i+1)，i < n
 // M4 P2b 自适应深度
 void adapt_reset(int32_t* draft, float* probs, int D, int32_t* deff, cudaStream_t st);
-void set_draft_cond(cudaGraphConditionalHandle h, const float* p_prev, float tau, int k, int32_t* deff, cudaStream_t st);
-void set_verify_conds(const cudaGraphConditionalHandle* h, int n, const int32_t* deff, cudaStream_t st);
+void set_draft_cond(cudaGraphConditionalHandle h, const float* probs, float td, int k, int32_t* deff, cudaStream_t st);
+void set_verify_conds(const cudaGraphConditionalHandle* h, int n, int32_t* deff, const float* probs, float tv, int32_t* draft,
+                      cudaStream_t st);
 void set_catchup_conds(const cudaGraphConditionalHandle* h, int n, const int32_t* a, cudaStream_t st);
 // WHILE 继续条件：!stop && ++ncyc < cap && pos_n[1] + step <= tail_cap && pos_n[0] + step <= ctx_cap
 void set_loop_cond(cudaGraphConditionalHandle h, const int32_t* stop, int32_t* ncyc, int cap, const int32_t* pos_n, int step,

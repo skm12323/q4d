@@ -181,28 +181,38 @@ __global__ void k_adapt_reset(int32_t* draft, float* probs, int D, int32_t* deff
     if (t < D) probs[t] = -1.f;
     if (t == 0) *deff = 1;
 }
-// 第 k 步（k ≥ 1）是否起草：前一步已起草（deff == k）且其 top-1 概率 ≥ tau；起草则 deff = k+1
-__global__ void k_set_draft_cond(cudaGraphConditionalHandle h, const float* p_prev, float tau, int k, int32_t* deff) {
+// 第 k 步（k ≥ 1）是否起草：前 k 步都已起草（deff == k）且累乘概率 Π_{i<k} p_i ≥ td；起草则 deff = k+1
+__global__ void k_set_draft_cond(cudaGraphConditionalHandle h, const float* probs, float td, int k, int32_t* deff) {
     pdl_sync();
     if (threadIdx.x != 0) return;
-    const bool go = *deff == k && *p_prev >= tau;
+    float cp = 1.f;
+    for (int i = 0; i < k; ++i) cp *= probs[i];
+    const bool go = *deff == k && cp >= td;
     if (go) *deff = k + 1;
     cudaGraphSetConditional(h, go ? 1u : 0u);
 }
-// 验证子图选择：第 i 个 IF 对应 T = i + 2（有效深度 = i + 1）
-__global__ void k_set_verify_conds(Conds c, int n, const int32_t* deff) {
+// 验证深度：起草后只验证累乘概率 Π_{i≤j} p_i ≥ tv 的前缀（至少 1 行草稿）；之后的草稿作废（置 -1，接受自然截断）。
+// 第 i 个 IF 对应 T = i + 2（验证深度 = i + 1）
+__global__ void k_set_verify_conds(Conds c, int n, int32_t* deff, const float* probs, float tv, int32_t* draft) {
     pdl_sync();
-    if (threadIdx.x == 0) for (int i = 0; i < n; ++i) cudaGraphSetConditional(c.h[i], *deff == i + 1 ? 1u : 0u);
+    if (threadIdx.x != 0) return;
+    const int dd = *deff;
+    int dv = 1; float cp = probs[0];
+    while (dv < dd) { cp *= probs[dv]; if (cp < tv) break; ++dv; }
+    for (int k = dv; k < n; ++k) draft[k] = -1;
+    *deff = dv;
+    for (int i = 0; i < n; ++i) cudaGraphSetConditional(c.h[i], dv == i + 1 ? 1u : 0u);
 }
 void adapt_reset(int32_t* draft, float* probs, int D, int32_t* deff, cudaStream_t st) {
     q4d_launch(k_adapt_reset, 1, 32, 0, st, draft, probs, D, deff);
 }
-void set_draft_cond(cudaGraphConditionalHandle h, const float* p_prev, float tau, int k, int32_t* deff, cudaStream_t st) {
-    k_set_draft_cond<<<1, 32, 0, st>>>(h, p_prev, tau, k, deff);
+void set_draft_cond(cudaGraphConditionalHandle h, const float* probs, float td, int k, int32_t* deff, cudaStream_t st) {
+    k_set_draft_cond<<<1, 32, 0, st>>>(h, probs, td, k, deff);
 }
-void set_verify_conds(const cudaGraphConditionalHandle* h, int n, const int32_t* deff, cudaStream_t st) {
+void set_verify_conds(const cudaGraphConditionalHandle* h, int n, int32_t* deff, const float* probs, float tv, int32_t* draft,
+                      cudaStream_t st) {
     Conds c{}; for (int i = 0; i < n && i < 4; ++i) c.h[i] = h[i];
-    k_set_verify_conds<<<1, 32, 0, st>>>(c, n, deff);
+    k_set_verify_conds<<<1, 32, 0, st>>>(c, n, deff, probs, tv, draft);
 }
 void set_catchup_conds(const cudaGraphConditionalHandle* h, int n, const int32_t* a, cudaStream_t st) {
     Conds c{}; for (int i = 0; i < n && i < 4; ++i) c.h[i] = h[i];

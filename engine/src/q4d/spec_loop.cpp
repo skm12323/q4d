@@ -69,9 +69,9 @@ SpecLoop::SpecLoop(Decoder& dec, Mtp& mtp, const ModelW& w, int depth, int max_o
     } else log_path_ = nullptr;
     if (const char* e = std::getenv("Q4D_ADAPT"); e && *e && D_ >= 2) {
         adapt_ = true;
-        float t2 = 0.9f, t3 = 0.9f;
+        float t2 = 0.8f, t3 = 0.6f;   // 起草阈值 td、验证阈值 tv（均按累乘概率）
         std::sscanf(e, "%f,%f", &t2, &t3);
-        tau_[1] = t2; tau_[2] = t3; tau_[3] = t3;
+        tau_[1] = t2; tau_[2] = t3;
         d_deff_ = dalloc<int32_t>(1);
         if (!d_probs_) d_probs_ = dalloc<float>(Decoder::VMAX);
         std::fprintf(stderr, "q4d: adaptive depth <= %d, tau %.2f %.2f\n", D_, t2, t3);
@@ -156,7 +156,7 @@ void SpecLoop::capture() {
             if (k == 0) { step(); continue; }
             cudaGraphConditionalHandle h;
             Q4D_CK(cudaGraphConditionalHandleCreate(&h, B, 0, 0));
-            set_draft_cond(h, d_probs_ + (k - 1), tau_[k], k, d_deff_, st);
+            set_draft_cond(h, d_probs_, tau_[1], k, d_deff_, st);
             add_if(st, h, [&] { mtp_.st_ = st2_; step(); mtp_.st_ = st; });
         }
     } else {
@@ -175,7 +175,7 @@ void SpecLoop::capture() {
     if (adapt_) {   // 每个 T = 2..D+1 一份验证子图，按有效深度选一个
         std::vector<cudaGraphConditionalHandle> hv(D_);
         for (int i = 0; i < D_; ++i) Q4D_CK(cudaGraphConditionalHandleCreate(&hv[i], B, 0, 0));
-        set_verify_conds(hv.data(), D_, d_deff_, st);
+        set_verify_conds(hv.data(), D_, d_deff_, d_probs_, tau_[2], d_draft_, st);
         for (int i = 0; i < D_; ++i)
             add_if(st, hv[i], [&, i] { dec_.st_ = st2_; dec_.verify_forward(i + 2); dec_.st_ = st; });
     } else if (std::getenv("Q4D_IFWRAP")) {   // 调试：固定深度的验证也包进一个恒真的 IF 子图，测嵌套子图本身的开销

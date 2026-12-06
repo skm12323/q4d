@@ -69,6 +69,28 @@ def main():
         for d in (1, 2, 3):
             ts, tc = sim(0, 0, fixed=d)
             print(f"   固定 d{d}: {ts:6.1f} tok/s  ({tc:.2f} token/轮)")
+        # 策略 B：按累乘概率决定。起草第 k+1 步当 Π_{i≤k} p_i ≥ td；起草后只验证 Π_{i≤j} p_i ≥ tv 的前缀 j（至少 1 行草稿）
+        def simB(td, tv, ovh=extra):
+            tok = tim = 0.0
+            for r in allr:
+                p = r["p"]; cp = [p[0], p[0] * p[1], p[0] * p[1] * p[2]]
+                dd = 1 + (cp[0] >= td) + ((cp[0] >= td) and (cp[1] >= td))
+                dv = 1
+                while dv < dd and cp[dv] >= tv: dv += 1
+                a = min(r["a"], dv)
+                tok += a + 1
+                tim += dd * (step + ovh) + V[dv + 1] + catch[a] + commit
+            return tok / tim * 1e6, tok / len(allr)
+        bb = []
+        gB = [0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.01]
+        for td in gB:
+            for tv in gB:
+                ts, tc = simB(td, tv); bb.append((ts, td, tv, tc))
+        bb.sort(reverse=True)
+        for ts, td, tv, tc in bb[:4]:
+            print(f"   累乘 td={td:.2f} tv={tv:.2f}: {ts:6.1f} tok/s  ({tc:.2f} token/轮)")
+        for td, tv in ((0.5, 0.5), (0.6, 0.5), (0.5, 0.4), (0.4, 0.4)):
+            ts, tc = simB(td, tv); print(f"   累乘(共用) td={td:.2f} tv={tv:.2f}: {ts:6.1f}")
         best = []
         grid = [0.0, 0.3, 0.5, 0.6, 0.7, 0.8, 0.85, 0.9, 0.95, 0.98, 1.01]
         for t2 in grid:

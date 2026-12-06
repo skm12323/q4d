@@ -39,7 +39,7 @@ private:
     static constexpr int LOG_CAP = 8192, NSTAMP = 5;
     const char* log_path_ = nullptr;
     uint64_t* d_stamps_ = nullptr; float* d_logp_ = nullptr; float* d_probs_ = nullptr; int32_t* d_lcyc_ = nullptr;
-    // M4 P2b 自适应深度（Q4D_ADAPT="t2,t3"）：第 k 步起草条件 = 第 k-1 步的 MTP top-1 概率 ≥ tau_[k]；D_ 为最大深度。
+    // M4 P2b 自适应深度（Q4D_ADAPT="td,tv"）：前 k 步 MTP top-1 概率累乘 ≥ td 才起草第 k+1 步；起草后只验证累乘 ≥ tv 的前缀。D_ 为最大深度。
     // 后续草稿步与各 T 的验证子图都包在 IF 节点里，由设备端有效深度 d_deff_ 选择。
     bool adapt_ = false;
     float tau_[4] = {0.f, 0.9f, 0.9f, 0.9f};
