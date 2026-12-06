@@ -1029,7 +1029,8 @@ ExpertGemvPlan make_expert_gemv_plan(const Gemv2Args* jobs, int n_jobs) {
     Q4D_CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device));
     // 并集常有空槽，按至多 16 个活跃专家估算网格；每槽至少留一条流水。
     const int cap = p.down ? 16 : 32;
-    const int units = (p.routed < cap ? p.routed : cap) + 2 * p.shared;
+    // 验证（并集表 ≥ 16 槽）按上限估算，保持按 T 裁剪任务表之前的条带数（实测更多更小的条带在 T=2 时慢约 60 µs）
+    const int units = (p.routed >= 16 ? cap : (p.routed < cap ? p.routed : cap)) + 2 * p.shared;
     const int stripes = (2 * sms + units / 2) / units;
     const int tiles = p.down ? 128 : 64;
     p.stripes = stripes < 1 ? 1 : (stripes > tiles ? tiles : stripes);
