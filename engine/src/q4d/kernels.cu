@@ -1190,34 +1190,50 @@ __global__ void __launch_bounds__(RPB * 64) k_gate_router(const uint8_t* W, size
     __syncthreads();
     if (!last) return;
     __threadfence();
-    // 并集（首次出现顺序，同 k_moe_union）：T*8 ≤ 64 项，每项一个线程；首次出现位置与槽号都按顺序扫描求（≤ 64 次）
+    // 并集（首次出现顺序，同 k_moe_union）。T*8 ≤ 32 项时一个 warp 用 ballot 求（最快）；更多项（T ≤ 6）时每项一个线程顺序扫描
     __shared__ int su[64], sm[64], sn, sin_[64], sfirst[64]; __shared__ float swr[64];
     const int n_in = T * TOPK;
-    if (threadIdx.x < 64) {
-        const int i = threadIdx.x;
-        sin_[i] = i < n_in ? __ldcg(ids + i) : -1 - i;
-        if (i < n_in) swr[i] = __ldcg(wout + i);
-    }
-    __syncthreads();
-    if (threadIdx.x < n_in) {
-        const int i = threadIdx.x, my = sin_[i];
-        int first = i;
-        for (int j = 0; j < i; ++j) if (sin_[j] == my) { first = j; break; }
-        sfirst[i] = first;
-    }
-    __syncthreads();
-    if (threadIdx.x < n_in) {
-        const int i = threadIdx.x, first = sfirst[i];
-        int slot = 0;
-        for (int j = 0; j < first; ++j) slot += sfirst[j] == j;
-        sm[i] = slot;
-        if (first == i) su[slot] = sin_[i];
-    }
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        int n = 0;
-        for (int j = 0; j < n_in; ++j) n += sfirst[j] == j;
-        sn = n; g_gate_cnt[7] = 0;
+    if (n_in <= 32) {
+        if (threadIdx.x < 32) {
+            const int i = threadIdx.x;
+            const int my = i < n_in ? __ldcg(ids + i) : -1 - i;
+            if (i < n_in) swr[i] = __ldcg(wout + i);
+            sin_[i] = my;
+            __syncwarp();
+            int first = i;
+            for (int j = 0; j < i; ++j) if (sin_[j] == my) { first = j; break; }
+            const unsigned fm = __ballot_sync(0xffffffffu, i < n_in && first == i);
+            const int slot = __popc(fm & ((1u << first) - 1u));
+            if (i < n_in) { sm[i] = slot; if (first == i) su[slot] = my; }
+            if (i == 0) { sn = __popc(fm); g_gate_cnt[7] = 0; }
+        }
+    } else {
+        if (threadIdx.x < 64) {
+            const int i = threadIdx.x;
+            sin_[i] = i < n_in ? __ldcg(ids + i) : -1 - i;
+            if (i < n_in) swr[i] = __ldcg(wout + i);
+        }
+        __syncthreads();
+        if (threadIdx.x < n_in) {
+            const int i = threadIdx.x, my = sin_[i];
+            int first = i;
+            for (int j = 0; j < i; ++j) if (sin_[j] == my) { first = j; break; }
+            sfirst[i] = first;
+        }
+        __syncthreads();
+        if (threadIdx.x < n_in) {
+            const int i = threadIdx.x, first = sfirst[i];
+            int slot = 0;
+            for (int j = 0; j < first; ++j) slot += sfirst[j] == j;
+            sm[i] = slot;
+            if (first == i) su[slot] = sin_[i];
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            int n = 0;
+            for (int j = 0; j < n_in; ++j) n += sfirst[j] == j;
+            sn = n; g_gate_cnt[7] = 0;
+        }
     }
     __syncthreads();
     for (int u = threadIdx.x; u < umax; u += blockDim.x) uids[u] = u < sn ? su[u] : -1;
