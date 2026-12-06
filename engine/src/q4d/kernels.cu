@@ -1,6 +1,7 @@
 #include "launch.cuh"
 #include "kernels.cuh"
 #include <cuda_fp16.h>
+#include <cooperative_groups.h>
 #include <cmath>
 #include <cstdlib>
 
@@ -625,6 +626,108 @@ __global__ void __launch_bounds__(GDN_S * 8) k_gdn_fused(float* S, float* cs, co
     }
 }
 
+// M4 P2a（Claude）：k_gdn_fused 的 cluster 拆分版。每个头 NS 个 CTA 组成一个 cluster，CTA c 负责输出通道
+// j ∈ [c*J, (c+1)*J)（J = 128/NS），对应的状态行留在寄存器。q/k 的卷积与 L2 范数各 CTA 自算（与原版同一算术、同样的
+// 4 个 warp 归约）；v 只算本段。输出 RMSNorm 的 4 个 warp 分片 osum[w] 正好按 CTA 划分（每 CTA J/32 个 warp），
+// 经 DSMEM 汇总、按 w=0..3 依次相加 -> 与原版逐位相同。q/k 卷积历史只由 c==0 且 h<GDN_HK 写，v 历史由本段线程写。
+template <bool MultiRow, int NS>
+__global__ void __launch_bounds__(GDN_S / NS * 8) k_gdn_fused_cl(float* S, float* cs, const float* qkvz, const float* convw,
+                                                                const float* ba, const float* dt, const float* a, const float* norm,
+                                                                float* o, float* on, Q8_1Block* qo, const int32_t* current, int rows) {
+    constexpr int J = GDN_S / NS, NT = J * 8, OW = J / 32;   // OW：本 CTA 拥有的输出 warp 数
+    static_assert(J % 32 == 0 && NT >= GDN_S, "NS must be 2 or 4");
+    namespace cg = cooperative_groups;
+    cg::cluster_group cluster = cg::this_cluster();
+    pdl_sync();
+    constexpr int Cols = GDN_S / 8;
+    const int c = (int) cluster.block_rank(), h = blockIdx.x / NS, kh = h % GDN_HK, t = threadIdx.x;
+    const int jl = t / 8, pt = t % 8, lane = t % 32, warp = t / 32;
+    const int j = c * J + jl;
+    const int slot = *current;
+    const int count = MultiRow ? rows : 1;
+    const int qch = kh * GDN_S + t, kch = (GDN_HK + kh) * GDN_S + t;
+    const int vch = (2 * GDN_HK + h) * GDN_S + c * J + t;
+    const float* cinit = cs + slot * GDN_CONV_HISTORY_SIZE;
+    GdnConvHistory qhist{}, khist{}, vhist{};
+    if (t < GDN_S) { qhist = gdn_load_history(cinit, qch); khist = gdn_load_history(cinit, kch); }
+    if (t < J) vhist = gdn_load_history(cinit, vch);
+    float* srow = S + (h * GDN_S + j) * GDN_S + pt;
+    float m[Cols];
+#pragma unroll
+    for (int i = 0; i < Cols; ++i) m[i] = srow[slot * GDN_STATE_SIZE + 8 * i];
+
+    __shared__ float q[GDN_S], k[GDN_S], v[J], out[J];
+    __shared__ float qsum[4], ksum[4], beta, decay;
+    __shared__ float osum[2][OW];
+    for (int r = 0; r < count; ++r) {
+        const int dst = (slot + r + 1) % RECUR_SLOTS, par = r & 1;
+        const float* x = qkvz + r * GDN_QKVZ;
+        float* cnext = cs + dst * GDN_CONV_HISTORY_SIZE;
+        float qc = 0.f, kc = 0.f;
+        if (t < GDN_S) {
+            qc = gdn_conv_step(qhist, convw + qch * GDN_CONV, x[qch]);
+            kc = gdn_conv_step(khist, convw + kch * GDN_CONV, x[kch]);
+            const float qs = warp_sum(qc * qc), ks = warp_sum(kc * kc);
+            if (lane == 0) { qsum[warp] = qs; ksum[warp] = ks; }
+            if (h < GDN_HK && c == 0) { gdn_store_history(cnext, qch, qhist); gdn_store_history(cnext, kch, khist); }
+        }
+        if (t < J) {
+            v[t] = gdn_conv_step(vhist, convw + vch * GDN_CONV, x[vch]);
+            gdn_store_history(cnext, vch, vhist);
+        }
+        if (t == 0) {
+            beta = sigm(ba[r * GDN_BA + h]);
+            decay = expf(gdn_decay(ba[r * GDN_BA + GDN_HV + h], dt[h], a[h]));
+        }
+        __syncthreads();
+        if (t < GDN_S) {
+            float qs = 0.f, ks = 0.f;
+#pragma unroll
+            for (int w = 0; w < 4; ++w) { qs += qsum[w]; ks += ksum[w]; }
+            q[t] = qc / sqrtf(qs + RMS_EPS);
+            k[t] = kc / sqrtf(ks + RMS_EPS);
+        }
+        __syncthreads();
+        float dk = 0.f;
+#pragma unroll
+        for (int i = 0; i < Cols; ++i) {
+            m[i] = __fmul_rn(m[i], decay);
+            dk = fmaf(m[i], k[pt + 8 * i], dk);
+        }
+        dk += __shfl_xor_sync(0xffffffffu, dk, 1); dk += __shfl_xor_sync(0xffffffffu, dk, 2); dk += __shfl_xor_sync(0xffffffffu, dk, 4);
+        const float d = (v[jl] - dk) * beta;
+        float acc = 0.f;
+#pragma unroll
+        for (int i = 0; i < Cols; ++i) {
+            m[i] = fmaf(k[pt + 8 * i], d, m[i]);
+            acc = fmaf(m[i], q[pt + 8 * i], acc);
+            srow[dst * GDN_STATE_SIZE + 8 * i] = m[i];
+        }
+        acc += __shfl_xor_sync(0xffffffffu, acc, 1); acc += __shfl_xor_sync(0xffffffffu, acc, 2); acc += __shfl_xor_sync(0xffffffffu, acc, 4);
+        if (pt == 0) out[jl] = acc * (1.f / sqrtf((float) GDN_S));
+        __syncthreads();
+        float ov = 0.f;
+        if (t < J) {
+            ov = out[t];
+            const float sq = warp_sum(ov * ov);
+            if (lane == 0) osum[par][warp] = sq;
+        }
+        cluster.sync();   // 各 CTA 的 osum 可见；同时保证上一行的 osum[par] 已被所有 CTA 读完（隔行双缓冲）
+        if (t < J) {
+            float ss = 0.f;
+#pragma unroll
+            for (int w = 0; w < 4; ++w) ss += cluster.map_shared_rank(&osum[par][0], w / OW)[w % OW];
+            const int ch = h * GDN_S + c * J + t, i = r * GDN_INNER + ch;
+            const float sc = 1.f / sqrtf(ss / GDN_S + RMS_EPS);
+            const float val = ov * sc * norm[c * J + t] * sigm(x[GDN_QKV + ch]);
+            if (o) o[i] = ov;
+            on[i] = val;
+            if (qo) quant_warp_q8_1(val, qo + i / 32);
+        }
+    }
+    cluster.sync();   // 退出前确保别的 CTA 不再读本 CTA 的共享内存
+}
+
 // ---------------------------------------------------------------- QSA
 __device__ void rope_head(float* x /*smem, 256*/, int pos) {
     // IMRoPE（纯文本三段位置相同）= 前 64 维的 NEOX 旋转：(i, i+32)
@@ -1194,6 +1297,21 @@ bool gdn_fused_enabled() {
 void gdn_fused(float* S, float* cs, const float* qkvz, const float* convw, const float* ba, const float* dt,
                const float* a, const float* norm, float* o, float* on, Q8_1Block* q,
                const int32_t* current, int rows, cudaStream_t st) {
+    static const int ns = [] { const char* e = std::getenv("Q4D_GDN_CL"); return e ? std::atoi(e) : 4; }();
+    if (ns == 2 || ns == 4) {   // cluster 拆分版（Q4D_GDN_CL=0 回原版）
+        cudaLaunchConfig_t cfg = {};
+        cfg.gridDim = dim3(GDN_HV * ns); cfg.blockDim = dim3(GDN_S / ns * 8); cfg.dynamicSmemBytes = 0; cfg.stream = st;
+        cudaLaunchAttribute at[2];
+        at[0].id = cudaLaunchAttributeClusterDimension;
+        at[0].val.clusterDim.x = ns; at[0].val.clusterDim.y = 1; at[0].val.clusterDim.z = 1;
+        at[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+        at[1].val.programmaticStreamSerializationAllowed = 1;
+        cfg.attrs = at; cfg.numAttrs = pdl_enabled() ? 2 : 1;
+        auto kfn = ns == 4 ? (rows > 1 ? k_gdn_fused_cl<true, 4> : k_gdn_fused_cl<false, 4>)
+                           : (rows > 1 ? k_gdn_fused_cl<true, 2> : k_gdn_fused_cl<false, 2>);
+        Q4D_CK(cudaLaunchKernelEx(&cfg, kfn, S, cs, qkvz, convw, ba, dt, a, norm, o, on, q, current, rows));
+        return;
+    }
     q4d_launch(rows > 1 ? k_gdn_fused<true> : k_gdn_fused<false>, GDN_HV, GDN_S * 8, 0,
                st, S, cs, qkvz, convw, ba, dt, a, norm, o, on, q, current, rows);
 }
