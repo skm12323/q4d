@@ -96,7 +96,9 @@ __global__ void k_hc_lo_ss(const float* P, int rows, const float* ss, float* lo,
 }
 // DPW = 每个 warp 负责的 d 数（块内仍是 32 个 d，块大小 1024/DPW）。T≥3 时用 DPW=2：192 个 512 线程块能在一个 wave 内驻留
 // （1024 线程块每 SM 只能驻留 1 个，192 > 170 个 SM 会出现第二个 wave）。每个 d 的算术与量化分组不变 -> 逐位相同。
-template <bool MR, int DPW = 1> __global__ void __launch_bounds__(1024 / DPW) k_hc_up_mix(const uint8_t* W, size_t row_bytes, const float* P, int rows,
+// ST = true（M4，Claude）：本块 128 行 up 权重（4 路 × 32 个 d，每行 272 B）在 pdl_sync 之前用 16 B cp.async 搬进共享内存，
+// 计算时从共享内存读；算术与原版完全相同（逐位一致）。要求 W 与 row_bytes 16 B 对齐（由启动函数检查）。
+template <bool MR, int DPW = 1, bool ST = false> __global__ void __launch_bounds__(1024 / DPW) k_hc_up_mix(const uint8_t* W, size_t row_bytes, const float* P, int rows,
                                                     const float* ss, const float* xw, float* mixed, float* v, Q8_1Block* qm,
                                                     HcRows ro) {
     if constexpr (MR) {   // 多行（M3 verify）：blockIdx.y = 行；T=1 实例不含这段
@@ -104,14 +106,26 @@ template <bool MR, int DPW = 1> __global__ void __launch_bounds__(1024 / DPW) k_
         P += y * ro.P; ss += y * ro.ss; xw += y * ro.xw; mixed += y * ro.mixed; v += y * ro.v;
         if (qm) qm += y * ro.qm;
     }
-    // 权重不依赖上游：先预取本块 128 行
+    // 权重不依赖上游：先预取（或 ST 时直接搬进共享内存）本块 128 行
     const int d0 = blockIdx.x * 32;
-    for (int i = threadIdx.x; i < 128; i += blockDim.x) {
-        const int s = i / 32, d = d0 + i % 32;
-        const char* p = (const char*) (W + (size_t) (s * N_EMBD + d) * row_bytes);
-        asm volatile("prefetch.global.L2 [%0];" :: "l"(p));
-        asm volatile("prefetch.global.L2 [%0];" :: "l"(p + 128));
-        asm volatile("prefetch.global.L2 [%0];" :: "l"(p + 256));
+    constexpr int UP_RB = (HC_LR / 32) * 34;   // 272
+    __shared__ __align__(16) uint8_t tile[ST ? 128 * UP_RB : 16];
+    if constexpr (ST) {
+        for (int i = threadIdx.x; i < 128 * (UP_RB / 16); i += blockDim.x) {
+            const int row = i / (UP_RB / 16), ch = i % (UP_RB / 16), s = row / 32, d = d0 + row % 32;
+            const uint8_t* src = W + (size_t) (s * N_EMBD + d) * row_bytes + ch * 16;
+            const unsigned dst = (unsigned) __cvta_generic_to_shared(tile + row * UP_RB + ch * 16);
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(dst), "l"(src) : "memory");
+        }
+        asm volatile("cp.async.commit_group;" ::: "memory");
+    } else {
+        for (int i = threadIdx.x; i < 128; i += blockDim.x) {
+            const int s = i / 32, d = d0 + i % 32;
+            const char* p = (const char*) (W + (size_t) (s * N_EMBD + d) * row_bytes);
+            asm volatile("prefetch.global.L2 [%0];" :: "l"(p));
+            asm volatile("prefetch.global.L2 [%0];" :: "l"(p + 128));
+            asm volatile("prefetch.global.L2 [%0];" :: "l"(p + 256));
+        }
     }
     pdl_sync();
     __shared__ float sc[HC];
@@ -131,6 +145,7 @@ template <bool MR, int DPW = 1> __global__ void __launch_bounds__(1024 / DPW) k_
         lo[i] = silu(x * (1.f / HC));
         if (blockIdx.x == 0) { v[i] = x; if (i < rows - HC_LR) { float y = 0.f; for (int s = 0; s < HC; ++s) y += sc[s] * P[s * rows + HC_LR + i]; v[HC_LR + i] = y; } }
     }
+    if constexpr (ST) asm volatile("cp.async.wait_group 0;" ::: "memory");
     __syncthreads();
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
 #pragma unroll
@@ -139,7 +154,7 @@ template <bool MR, int DPW = 1> __global__ void __launch_bounds__(1024 / DPW) k_
     float m = 0.f;
 #pragma unroll
     for (int s = 0; s < HC; ++s) {
-        const uint8_t* row = W + (size_t) (s * N_EMBD + d) * row_bytes;
+        const uint8_t* row = ST ? tile + (s * 32 + dl) * UP_RB : W + (size_t) (s * N_EMBD + d) * row_bytes;
         float g = 0.f;
 #pragma unroll
         for (int b = 0; b < HC_LR / 32; ++b) {
@@ -1305,6 +1320,16 @@ void hc_up_mix(const WView& up, const float* P, int rows, const float* ss, const
     }
     static const int dpw_min_rows = [] { const char* e = std::getenv("Q4D_UPMIX_DPW2"); return e ? std::atoi(e) : 3; }();
     static const int dpw = [] { const char* e = std::getenv("Q4D_UPMIX_DPW"); return e ? std::atoi(e) : 2; }();
+    static const bool st_on = [] { const char* e = std::getenv("Q4D_UPMIX_ST"); return !(e && e[0] == '0'); }();
+    if (st_on && !(((uintptr_t) up.p | up.row_bytes) & 15) && up.row_bytes == (HC_LR / 32) * 34) {   // 共享内存暂存版（默认）
+        if (ro.n >= dpw_min_rows && ro.n > 1)
+            q4d_launch(k_hc_up_mix<true, 2, true>, dim3(N_EMBD / 32, ro.n), 512, 0, st, up.p, up.row_bytes, P, rows, ss, xw, mixed, v, qm, ro);
+        else if (ro.n > 1)
+            q4d_launch(k_hc_up_mix<true, 1, true>, dim3(N_EMBD / 32, ro.n), 1024, 0, st, up.p, up.row_bytes, P, rows, ss, xw, mixed, v, qm, ro);
+        else
+            q4d_launch(k_hc_up_mix<false, 1, true>, dim3(N_EMBD / 32, 1), 1024, 0, st, up.p, up.row_bytes, P, rows, ss, xw, mixed, v, qm, ro);
+        return;
+    }
     if (ro.n >= dpw_min_rows && ro.n > 1) {   // 一个 wave 驻留（见 kernel 注释）
         if (dpw == 4) q4d_launch(k_hc_up_mix<true, 4>, dim3(N_EMBD / 32, ro.n), 256, 0, st, up.p, up.row_bytes, P, rows, ss, xw, mixed, v, qm, ro);
         else q4d_launch(k_hc_up_mix<true, 2>, dim3(N_EMBD / 32, ro.n), 512, 0, st, up.p, up.row_bytes, P, rows, ss, xw, mixed, v, qm, ro);
