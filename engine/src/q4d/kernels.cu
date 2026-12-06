@@ -1120,8 +1120,11 @@ void hc_up_mix(const WView& up, const float* P, int rows, const float* ss, const
         }
     }
     static const int dpw_min_rows = [] { const char* e = std::getenv("Q4D_UPMIX_DPW2"); return e ? std::atoi(e) : 3; }();
-    if (ro.n >= dpw_min_rows && ro.n > 1)   // 一个 wave 驻留（见 kernel 注释）
-        q4d_launch(k_hc_up_mix<true, 2>, dim3(N_EMBD / 32, ro.n), 512, 0, st, up.p, up.row_bytes, P, rows, ss, xw, mixed, v, qm, ro);
+    static const int dpw = [] { const char* e = std::getenv("Q4D_UPMIX_DPW"); return e ? std::atoi(e) : 2; }();
+    if (ro.n >= dpw_min_rows && ro.n > 1) {   // 一个 wave 驻留（见 kernel 注释）
+        if (dpw == 4) q4d_launch(k_hc_up_mix<true, 4>, dim3(N_EMBD / 32, ro.n), 256, 0, st, up.p, up.row_bytes, P, rows, ss, xw, mixed, v, qm, ro);
+        else q4d_launch(k_hc_up_mix<true, 2>, dim3(N_EMBD / 32, ro.n), 512, 0, st, up.p, up.row_bytes, P, rows, ss, xw, mixed, v, qm, ro);
+    }
     else
         q4d_launch(ro.n > 1 ? k_hc_up_mix<true> : k_hc_up_mix<false>, dim3(N_EMBD / 32, ro.n), 1024, 0, st, up.p, up.row_bytes, P, rows, ss, xw, mixed, v, qm, ro);
 }
