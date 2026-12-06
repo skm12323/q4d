@@ -725,38 +725,36 @@ __global__ void __launch_bounds__(256) k_qsa_attn(const float* qn, const uint16_
 }
 
 // ---------------------------------------------------------------- MoE
+// top-8（M4 P2a）：按排名一次求出。rank(e) = #{j: p[j] > p[e] 或 (p[j] == p[e] 且 j < e)}，排名 < 8 的写到第 rank 位。
+// 与原来 8 轮"取最大、并列取小号"的结果完全相同（同样的全序），但只要一次同步。
+__device__ __forceinline__ void top8_rank(const float* p, int e, int* sid, float* sw) {
+    const float pe = p[e];
+    int rank = 0;
+    for (int j = 0; j < N_EXPERT; ++j) {
+        const float pj = p[j];
+        rank += (pj > pe) | ((pj == pe) & (j < e));
+        if (rank >= TOPK) break;
+    }
+    if (rank < TOPK) { sid[rank] = e; sw[rank] = pe; }
+}
 __global__ void k_router(const float* l, int32_t* ids, float* wout) {
     l += (size_t) blockIdx.x * N_EXPERT; ids += blockIdx.x * 8; wout += blockIdx.x * 8;   // 多行：块 = 行
     pdl_sync();
     __shared__ float p[N_EXPERT];
-    __shared__ int taken[N_EXPERT];
-    __shared__ float bv[8]; __shared__ int bi[8];
+    __shared__ int sid[TOPK]; __shared__ float sw[TOPK];
     const int e = threadIdx.x;   // blockDim = 256
     const float mx = block_max(l[e]);
     const float ex = expf(l[e] - mx);
     const float sum = block_sum(ex);
-    p[e] = ex / sum; taken[e] = 0;
+    p[e] = ex / sum;
     __syncthreads();
-    float ws = 0.f;
-    for (int k = 0; k < TOPK; ++k) {
-        float v = taken[e] ? -INFINITY : p[e]; int id = e;
-#pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            const float ov = __shfl_xor_sync(0xffffffffu, v, off); const int oi = __shfl_xor_sync(0xffffffffu, id, off);
-            if (ov > v || (ov == v && oi < id)) { v = ov; id = oi; }
-        }
-        if ((e & 31) == 0) { bv[e >> 5] = v; bi[e >> 5] = id; }
-        __syncthreads();
-        if (e == 0) {
-            float b = bv[0]; int ib = bi[0];
-            for (int i = 1; i < 8; ++i) if (bv[i] > b || (bv[i] == b && bi[i] < ib)) { b = bv[i]; ib = bi[i]; }
-            ids[k] = ib; wout[k] = b; taken[ib] = 1; ws += b;
-        }
-        __syncthreads();
-    }
+    top8_rank(p, e, sid, sw);
+    __syncthreads();
     if (e == 0) {
+        float ws = 0.f;
+        for (int k = 0; k < TOPK; ++k) ws += sw[k];
         const float s = fmaxf(ws, 6.103515625e-05f);
-        for (int k = 0; k < TOPK; ++k) wout[k] /= s;
+        for (int k = 0; k < TOPK; ++k) { ids[k] = sid[k]; wout[k] = sw[k] / s; }
     }
 }
 // M3 MoE 并集：T 行各 8 个专家 -> 去重的并集槽（首次出现顺序）。uids[u] = 专家号（未用 -1），
@@ -790,9 +788,7 @@ __global__ void __launch_bounds__(1024) k_router_union(const float* l, int32_t* 
                                                        int32_t* uids, int32_t* umap, float* uw) {
     pdl_sync();
     __shared__ float p[4][N_EXPERT];
-    __shared__ int taken[4][N_EXPERT];
     __shared__ float shr[4][8];
-    __shared__ float bv[4][8]; __shared__ int bi[4][8];
     __shared__ int sid[4][8]; __shared__ float sw[4][8];
     const int g = threadIdx.x / N_EXPERT, e = threadIdx.x % N_EXPERT, lane = e & 31, wg = e >> 5;
     const bool act = g < T;
@@ -816,42 +812,28 @@ __global__ void __launch_bounds__(1024) k_router_union(const float* l, int32_t* 
     __syncthreads();
     float sum = 0.f;
     for (int i = 0; i < 8; ++i) sum += shr[g][i];
-    p[g][e] = ex / sum; taken[g][e] = 0;
+    p[g][e] = ex / sum;
     __syncthreads();
-    float ws = 0.f;
-    for (int k = 0; k < TOPK; ++k) {
-        float val = taken[g][e] ? -INFINITY : p[g][e]; int id = e;
-#pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            const float ov = __shfl_xor_sync(0xffffffffu, val, off); const int oi = __shfl_xor_sync(0xffffffffu, id, off);
-            if (ov > val || (ov == val && oi < id)) { val = ov; id = oi; }
-        }
-        if (lane == 0) { bv[g][wg] = val; bi[g][wg] = id; }
-        __syncthreads();
-        if (e == 0) {
-            float b = bv[g][0]; int ib = bi[g][0];
-            for (int i = 1; i < 8; ++i) if (bv[g][i] > b || (bv[g][i] == b && bi[g][i] < ib)) { b = bv[g][i]; ib = bi[g][i]; }
-            sid[g][k] = ib; sw[g][k] = b; taken[g][ib] = 1; ws += b;
-        }
-        __syncthreads();
-    }
+    if (act) top8_rank(p[g], e, sid[g], sw[g]);
+    __syncthreads();
     if (e == 0 && act) {
+        float ws = 0.f;
+        for (int k = 0; k < TOPK; ++k) ws += sw[g][k];
         const float s = fmaxf(ws, 6.103515625e-05f);
         for (int k = 0; k < TOPK; ++k) { sw[g][k] /= s; ids[g * 8 + k] = sid[g][k]; wout[g * 8 + k] = sw[g][k]; }
     }
     __syncthreads();
-    // 并集（与 k_moe_union 相同的首次出现顺序）
+    // 并集（与 k_moe_union 相同的首次出现顺序）：一个 warp 并行，第 i 项（行优先）首次出现的位置用 ballot 求
     __shared__ int su[64], sm[64], sn;
-    if (threadIdx.x == 0) {
-        int n = 0;
-        for (int r = 0; r < T; ++r)
-            for (int k = 0; k < TOPK; ++k) {
-                const int ex2 = sid[r][k];
-                int u = 0; while (u < n && su[u] != ex2) ++u;
-                if (u == n) su[n++] = ex2;
-                sm[r * TOPK + k] = u;
-            }
-        sn = n;
+    if (threadIdx.x < 32) {
+        const int i = threadIdx.x, n_in = T * TOPK;
+        const int my = i < n_in ? sid[i / TOPK][i % TOPK] : -1 - i;
+        int first = i;
+        for (int j = 0; j < i; ++j) if (sid[j / TOPK][j % TOPK] == my) { first = j; break; }
+        const unsigned fm = __ballot_sync(0xffffffffu, i < n_in && first == i);
+        const int slot = __popc(fm & ((1u << first) - 1u));
+        if (i < n_in) { sm[i] = slot; if (first == i) su[slot] = my; }
+        if (i == 0) sn = __popc(fm);
     }
     __syncthreads();
     for (int u = threadIdx.x; u < umax; u += blockDim.x) uids[u] = u < sn ? su[u] : -1;
