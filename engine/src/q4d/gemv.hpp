@@ -79,6 +79,7 @@ struct ExpertGemvPlan {
     bool down = false;
     int kt = 0;                        // 路由专家格式：4/5/6 = Q4_K/Q5_K/Q6_K
     bool fuse_swiglu = false;          // down：全部 job 都给了 sg/su
+    bool rows2 = false;                // down：两行版（M4，Claude）
     // 融合路由（gate/up，T=1）：每个路由 CTA 从 rl[256] 自算 top-8（与 k_router 相同），块 0 写回 ids/rw
     const float* rl = nullptr; int32_t* ids_out = nullptr; float* rw_out = nullptr;
 };
