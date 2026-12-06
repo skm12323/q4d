@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "launch.cuh"
 #include "gemv.cuh"
 #include "kernels.cuh"
@@ -199,7 +200,12 @@ void gemv_hc_split(const GemvArgs& a, float* P, cudaStream_t st, int rows, size_
     case 1: return launch_hc_split<1>(a, P, st, x_stride, p_stride);
     case 2: return launch_hc_split<2>(a, P, st, x_stride, p_stride);
     case 3: return launch_hc_split<3>(a, P, st, x_stride, p_stride);
-    case 4: return launch_hc_split<4>(a, P, st, x_stride, p_stride);
+    case 4: {   // T=4 的共享权重版在 5090 上反而慢（7.3 对 6.7 µs），默认另选；Q4D_HCS4=1 共享版、2 逐行 T=1 版、其余旧 kernel
+        static const int m = [] { const char* e = std::getenv("Q4D_HCS4"); return e ? std::atoi(e) : 2; }();
+        if (m == 1) return launch_hc_split<4>(a, P, st, x_stride, p_stride);
+        if (m == 2) return launch_hc_split<1, true>(a, P, st, x_stride, p_stride, rows);
+        return gemv_hc_split_legacy(a, P, st, rows, x_stride, p_stride);
+    }
     default: return launch_hc_split<1, true>(a, P, st, x_stride, p_stride, rows);
     }
 }
