@@ -634,8 +634,8 @@ template <bool MultiRow, int NS>
 __global__ void __launch_bounds__(GDN_S / NS * 8) k_gdn_fused_cl(float* S, float* cs, const float* qkvz, const float* convw,
                                                                 const float* ba, const float* dt, const float* a, const float* norm,
                                                                 float* o, float* on, Q8_1Block* qo, const int32_t* current, int rows) {
-    constexpr int J = GDN_S / NS, NT = J * 8, OW = J / 32;   // OW：本 CTA 拥有的输出 warp 数
-    static_assert(J % 32 == 0 && NT >= GDN_S, "NS must be 2 or 4");
+    constexpr int J = GDN_S / NS, NT = J * 8, OUTN = J < 32 ? 32 : J;   // OUTN：负责输出的 CTA 写的通道数（q8_1 组 32 通道）
+    static_assert(NT >= GDN_S && (NS == 2 || NS == 4 || NS == 8), "NS must be 2, 4 or 8");
     namespace cg = cooperative_groups;
     cg::cluster_group cluster = cg::this_cluster();
     pdl_sync();
@@ -643,6 +643,7 @@ __global__ void __launch_bounds__(GDN_S / NS * 8) k_gdn_fused_cl(float* S, float
     const int c = (int) cluster.block_rank(), h = blockIdx.x / NS, kh = h % GDN_HK, t = threadIdx.x;
     const int jl = t / 8, pt = t % 8, lane = t % 32, warp = t / 32;
     const int j = c * J + jl;
+    const bool writer = (c * J) % 32 == 0;   // 本 CTA 负责通道 [c*J, c*J+OUTN) 的输出
     const int slot = *current;
     const int count = MultiRow ? rows : 1;
     const int qch = kh * GDN_S + t, kch = (GDN_HK + kh) * GDN_S + t;
@@ -656,9 +657,9 @@ __global__ void __launch_bounds__(GDN_S / NS * 8) k_gdn_fused_cl(float* S, float
 #pragma unroll
     for (int i = 0; i < Cols; ++i) m[i] = srow[slot * GDN_STATE_SIZE + 8 * i];
 
-    __shared__ float q[GDN_S], k[GDN_S], v[J], out[J];
-    __shared__ float qsum[4], ksum[4], beta, decay;
-    __shared__ float osum[2][OW];
+    __shared__ float q[GDN_S], k[GDN_S], v[J], allo[GDN_S];
+    __shared__ float out[2][J];
+    __shared__ float qsum[4], ksum[4], osum[4], beta, decay;
     for (int r = 0; r < count; ++r) {
         const int dst = (slot + r + 1) % RECUR_SLOTS, par = r & 1;
         const float* x = qkvz + r * GDN_QKVZ;
@@ -704,22 +705,24 @@ __global__ void __launch_bounds__(GDN_S / NS * 8) k_gdn_fused_cl(float* S, float
             srow[dst * GDN_STATE_SIZE + 8 * i] = m[i];
         }
         acc += __shfl_xor_sync(0xffffffffu, acc, 1); acc += __shfl_xor_sync(0xffffffffu, acc, 2); acc += __shfl_xor_sync(0xffffffffu, acc, 4);
-        if (pt == 0) out[jl] = acc * (1.f / sqrtf((float) GDN_S));
-        __syncthreads();
-        float ov = 0.f;
-        if (t < J) {
-            ov = out[t];
+        if (pt == 0) out[par][jl] = acc * (1.f / sqrtf((float) GDN_S));
+        cluster.sync();   // 各 CTA 的 out 可见；隔行双缓冲保证上一行的 out[par] 已被读完
+        // 汇集整个头的 128 个输出，按原版的 4 个 warp 求 osum（同一蝶形），再按 w=0..3 依次相加
+        if (t < GDN_S) {
+            const float ov = cluster.map_shared_rank(&out[par][0], t / J)[t % J];
+            allo[t] = ov;
             const float sq = warp_sum(ov * ov);
-            if (lane == 0) osum[par][warp] = sq;
+            if (lane == 0) osum[warp] = sq;
         }
-        cluster.sync();   // 各 CTA 的 osum 可见；同时保证上一行的 osum[par] 已被所有 CTA 读完（隔行双缓冲）
-        if (t < J) {
+        __syncthreads();
+        if (writer && t < OUTN) {
             float ss = 0.f;
 #pragma unroll
-            for (int w = 0; w < 4; ++w) ss += cluster.map_shared_rank(&osum[par][0], w / OW)[w % OW];
-            const int ch = h * GDN_S + c * J + t, i = r * GDN_INNER + ch;
+            for (int w = 0; w < 4; ++w) ss += osum[w];
+            const int cl = c * J + t, ch = h * GDN_S + cl, i = r * GDN_INNER + ch;
+            const float ov = allo[cl];
             const float sc = 1.f / sqrtf(ss / GDN_S + RMS_EPS);
-            const float val = ov * sc * norm[c * J + t] * sigm(x[GDN_QKV + ch]);
+            const float val = ov * sc * norm[cl] * sigm(x[GDN_QKV + ch]);
             if (o) o[i] = ov;
             on[i] = val;
             if (qo) quant_warp_q8_1(val, qo + i / 32);
@@ -1298,7 +1301,7 @@ void gdn_fused(float* S, float* cs, const float* qkvz, const float* convw, const
                const float* a, const float* norm, float* o, float* on, Q8_1Block* q,
                const int32_t* current, int rows, cudaStream_t st) {
     static const int ns = [] { const char* e = std::getenv("Q4D_GDN_CL"); return e ? std::atoi(e) : 4; }();
-    if (ns == 2 || ns == 4) {   // cluster 拆分版（Q4D_GDN_CL=0 回原版）
+    if (ns == 2 || ns == 4 || ns == 8) {   // cluster 拆分版（Q4D_GDN_CL=0 回原版）
         cudaLaunchConfig_t cfg = {};
         cfg.gridDim = dim3(GDN_HV * ns); cfg.blockDim = dim3(GDN_S / ns * 8); cfg.dynamicSmemBytes = 0; cfg.stream = st;
         cudaLaunchAttribute at[2];
@@ -1307,7 +1310,8 @@ void gdn_fused(float* S, float* cs, const float* qkvz, const float* convw, const
         at[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
         at[1].val.programmaticStreamSerializationAllowed = 1;
         cfg.attrs = at; cfg.numAttrs = pdl_enabled() ? 2 : 1;
-        auto kfn = ns == 4 ? (rows > 1 ? k_gdn_fused_cl<true, 4> : k_gdn_fused_cl<false, 4>)
+        auto kfn = ns == 8 ? (rows > 1 ? k_gdn_fused_cl<true, 8> : k_gdn_fused_cl<false, 8>)
+                 : ns == 4 ? (rows > 1 ? k_gdn_fused_cl<true, 4> : k_gdn_fused_cl<false, 4>)
                            : (rows > 1 ? k_gdn_fused_cl<true, 2> : k_gdn_fused_cl<false, 2>);
         Q4D_CK(cudaLaunchKernelEx(&cfg, kfn, S, cs, qkvz, convw, ba, dt, a, norm, o, on, q, current, rows));
         return;
