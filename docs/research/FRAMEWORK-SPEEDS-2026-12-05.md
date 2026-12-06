@@ -93,3 +93,13 @@ Strata 用 v0.2.28（f60fcb3）按主线新配方重做的 pack（trunk GGUF + `
 - 差距来源：Strata 能在深度 5 下按草稿概率截断，验证多行的边际成本低；我们 verify(T=2) 已 5.9 ms、T=3 7.9 ms（单步 4.2 ms），所以只有 d1 划算。
 - 注意：Strata 的 HC 权重被转成 BF16（`--compat-bf16`，0.65 GiB）——它默认按 BF16 读 HC，`STRATA_HC_Q8=1` 才走 Q8 kernel。
 - 结果文件：`bench/results/2026-12-05-strata-main-f60fcb3-UD-Q4_K_XL-{base,draftvocab}.json`。
+
+## 6. 复测（2026-12-06，M4 P2b 之后）
+
+完整表格见 `docs/M4-STATUS-2026-12-06.md` §2。标准 3 条（代码 / 英文 / 中文，tok/s）：
+- **本项目默认**（微调 MTP + 自适应深度）：401.9 / 351.6 / 354.9；
+- Strata 主线 209be8e：453.0 / 335.0 / 335.5；
+- Strata + 英文草稿词表：498.4 / 388.5 / 286.1；
+- llama.cpp 4f96610，最好的配置（MTP 2 步）：190.2 / 136.5 / 140.3。
+
+注意：Strata 主线需要重新生成 trunk40 GGUF（之前清理磁盘时删了），pack 沿用 12-05 的那份，可以正常加载。
