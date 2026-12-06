@@ -107,10 +107,20 @@ def prefetch(data, plan, seed, every, K, depth=2):
         yield x
 
 
+SUB = {"ids": None, "pos": None, "W": None}   # optional draft sub-vocab head (engine sub64k_p1)
+
+
+def load_ids(path):
+    return np.load(path) if path.endswith(".npy") else np.fromfile(path, dtype="<i4").astype(np.int64)
+
+
 def head_ce(m, R, lab):
+    """lab: global ids (or sub positions when a sub head is active, -1 = outside, masked by the caller)."""
     mixed = m.head_mixed(R)
-    lg = (mixed.to(torch.bfloat16) @ m.head.t()).float()
-    return F.cross_entropy(lg, lab, reduction="none"), (lg.argmax(-1) == lab)
+    W = m.head if SUB["W"] is None else SUB["W"]
+    lg = (mixed.to(torch.bfloat16) @ W.t()).float()
+    lab_ = lab.clamp(min=0)
+    return F.cross_entropy(lg, lab_, reduction="none"), (lg.argmax(-1) == lab_)
 
 
 def seq_loss(m, b, K, wk, dev, ch=256):
@@ -133,8 +143,9 @@ def seq_loss(m, b, K, wk, dev, ch=256):
                 with torch.autocast("cuda", dtype=torch.bfloat16):
                     R, kk, vv = m.roll_step(tin, R, a, k, Kt, Vt, own_k, own_v)
                 own_k.append(kk); own_v.append(vv)
-            ce, hit = checkpoint(head_ce, m, R, lab[:, k], use_reentrant=False)
-            v = val[:, k].float()
+            lk = lab[:, k] if SUB["pos"] is None else SUB["pos"][lab[:, k]]
+            ce, hit = checkpoint(head_ce, m, R, lk, use_reentrant=False)
+            v = (val[:, k] & (lk >= 0)).float()
             loss = loss + wk[k] * (ce * v).sum()
             st["n"][k] += float(v.sum()); st["top1"][k] += float((hit.float() * v).sum()); st["ce"][k] += float((ce.detach() * v).sum())
             if not bool(val[:, k].any()):
@@ -165,7 +176,10 @@ def walk_eval(m, data, idxs, K, dev):
                     with torch.autocast("cuda", dtype=torch.bfloat16):
                         R, kk, vv = m.roll_step(toks[a + k], R, a, k, Kt, Vt, own_k, own_v)
                     own_k.append(kk); own_v.append(vv)
-                d.append(m.logits(m.head_mixed(R)).argmax(-1))
+                if SUB["W"] is None:
+                    d.append(m.logits(m.head_mixed(R)).argmax(-1))
+                else:
+                    d.append(SUB["ids"][(m.head_mixed(R).to(torch.bfloat16) @ SUB["W"].t()).float().argmax(-1)])
             D = torch.stack(d, 1)
             tgt = toks[a[:, None] + torch.arange(1, K + 1, device=dev)[None]]
             eq = (D == tgt).int().cumprod(1).sum(1)
@@ -204,6 +218,7 @@ def main():
     ap.add_argument("--eval-every", type=int, default=25); ap.add_argument("--eval-seqs", type=int, default=60)
     ap.add_argument("--K", type=int, default=3)
     ap.add_argument("--wk", default="1,1,0.5")
+    ap.add_argument("--sub", default=None, help="train/evaluate through a sub-vocab head (int32 .i32 or .npy ids)")
     ap.add_argument("--lr", type=float, default=5e-5)
     ap.add_argument("--epochs", type=int, default=1)
     ap.add_argument("--tok-per-update", type=int, default=16384)
@@ -224,6 +239,10 @@ def main():
     m = MTP(W, names).to(dev)
     del W
     m.set_shared(torch.load(f"{a.shared}/token_embd.pt")["w"].to(dev), torch.load(f"{a.shared}/output.pt")["w"].to(dev))
+    if a.sub:
+        ids = torch.from_numpy(load_ids(a.sub)).long().to(dev)
+        pos = torch.full((m.head.shape[0],), -1, dtype=torch.long, device=dev); pos[ids] = torch.arange(len(ids), device=dev)
+        SUB["ids"], SUB["pos"], SUB["W"] = ids, pos, m.head[ids].contiguous()
     params = [m.w(k) for k in names if k in m.names]
     n_train = sum(p.numel() for p in params)
     decay = [p for p in params if p.dim() >= 2]; nodecay = [p for p in params if p.dim() < 2]

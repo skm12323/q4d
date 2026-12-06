@@ -30,9 +30,12 @@ void mtp_input(const float* e, const float* h, const float* enorm, const float* 
 // 只重算分片（调试：teacher forcing 注入 R 之后）
 void hc_ss(const float* R, float* ss, const float* w_next, float* xw, cudaStream_t st);
 // HC_MIX 后半合一：lo = silu(Σ_s sc_s P_s / 4) -> gate = up·lo（Q8_0 256→8192）-> mixed[d] = mean_s xw*sc_s*σ(gate)
-// 每块负责 32 个 d（32 个 warp，每 warp 一个 d 的 4 路行）；块 0 顺带写出 v[0..rows)；qmixed 非空时块内量化成 q8_1
+// 每块覆盖每行的 32 个 d；块 0 顺带写出 v[0..rows)；qmixed 非空时块内量化成 q8_1
 void hc_up_mix(const WView& up, const float* P, int rows, const float* ss, const float* xw, float* mixed, float* v, cudaStream_t st,
                Q8_1Block* qmixed = nullptr, HcRows ro = HcRows());
+// 保留原调度供开关回退和微基准对拍。
+void hc_up_mix_legacy(const WView& up, const float* P, int rows, const float* ss, const float* xw, float* mixed, float* v, cudaStream_t st,
+                      Q8_1Block* qmixed, HcRows ro);
 // mixed = mean_s (R*w*scale_s) * σ(gate)，scale 由 ss 算
 void hc_mix_out_ss(const float* xw, const float* ss, const float* gate, float* mixed, cudaStream_t st);
 // GDN 前处理合一：gates + conv + silu + q/k 的 l2 norm

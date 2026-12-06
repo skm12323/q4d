@@ -17,6 +17,15 @@ from featdata import FeatSet
 from replay import chain_stats, allanchor_stats
 
 CH = 256
+BUCKETS = [0.2, 0.4, 0.6, 0.7, 0.8, 0.9, 0.95, 1.01]
+BUCKETS_S = ["<0.2", "0.2-0.4", "0.4-0.6", "0.6-0.7", "0.7-0.8", "0.8-0.9", "0.9-0.95", ">=0.95"]
+
+
+def bucket(p):
+    for i, b in enumerate(BUCKETS):
+        if p < b:
+            return i
+    return len(BUCKETS) - 1
 
 
 @torch.no_grad()
@@ -27,13 +36,14 @@ def draft_seq(m, toks, H, n_draft, np_, sub=None, teacher_inputs=False, ref=None
     if ref is not None:
         rR0, rKt, rVt = ref.teacher(toks, H)
     anchors = torch.arange(np_ - 1, n - 1, device=toks.device)
-    out = []
+    out, probs = [], []
     kl = np.zeros(n_draft); kln = np.zeros(n_draft)
     for s in range(0, len(anchors), CH):
         a = anchors[s:s + CH]
         R = R0[a]
         lg = m.logits(m.head_mixed(R), sub)
         d = [lg.argmax(-1)]
+        pr = [torch.softmax(lg, -1).max(-1).values]
         if ref is not None:
             rR = rR0[a]
             rlg = ref.logits(ref.head_mixed(rR), sub)
@@ -48,6 +58,7 @@ def draft_seq(m, toks, H, n_draft, np_, sub=None, teacher_inputs=False, ref=None
             own_k.append(kk); own_v.append(vv)
             lg = m.logits(m.head_mixed(R), sub)
             d.append(lg.argmax(-1))
+            pr.append(torch.softmax(lg, -1).max(-1).values)
             if ref is not None:
                 rR, rk, rv = ref.roll_step(tin, rR, a, k, rKt, rVt, rown_k, rown_v)
                 rown_k.append(rk); rown_v.append(rv)
@@ -56,8 +67,8 @@ def draft_seq(m, toks, H, n_draft, np_, sub=None, teacher_inputs=False, ref=None
         D = torch.stack(d, 1)
         if sub is not None:
             D = sub[D]
-        out.append(D)
-    return torch.cat(out).cpu().numpy(), kl, kln
+        out.append(D); probs.append(torch.stack(pr, 1))
+    return torch.cat(out).cpu().numpy(), kl, kln, torch.cat(probs).float().cpu().numpy()
 
 
 def kl_sum(ref_logits, logits):
@@ -99,19 +110,25 @@ def main():
     ref = None
     if a.kl_ref:
         ref = load_mtp(a.kl_ref, train_names=()).eval(); ref.set_shared(emb, head)
-    sub = torch.from_numpy(np.load(a.sub)).long().cuda() if a.sub else None
+    sub = None
+    if a.sub:
+        ids = np.load(a.sub) if a.sub.endswith(".npy") else np.fromfile(a.sub, dtype="<i4").astype(np.int64)
+        sub = torch.from_numpy(ids).long().cuda()
     t1 = time.time()
     rows, anchors, allacc = [], {}, collections.defaultdict(list)
+    probs_all = {}
+    rel_step = collections.defaultdict(lambda: np.zeros(2, dtype=np.int64))
+    rel_cum = collections.defaultdict(lambda: np.zeros(2, dtype=np.int64))
     KL = np.zeros(a.nd); KLN = np.zeros(a.nd)
     for it in fs.items:
         pid, n, np_ = it["id"], it["n"], it["np"]
         cat = cats.get(pid, it["id"][:2])
         toks = torch.tensor(it["toks"][:n], device="cuda")
         H = fs.feats(it).float().view(n, HC, E)
-        D, kl, kln = draft_seq(m, toks, H, a.nd, np_, sub, a.teacher_inputs, ref)
+        D, kl, kln, PR = draft_seq(m, toks, H, a.nd, np_, sub, a.teacher_inputs, ref)
         KL += kl; KLN += kln
         T = it["toks"]
-        ad = {}
+        ad, prob = {}, {}
         for j, an in enumerate(range(np_ - 1, n - 1)):
             k = min(a.nd, n - 1 - an)
             acc = 0
@@ -120,7 +137,18 @@ def main():
             if k == a.nd:
                 allacc[cat].append(acc)
             ad[an] = D[j][:k].tolist()
+            prob[an] = [round(float(x), 4) for x in PR[j][:k]]
+            # reliability: per step (conditional on the chain being alive) and cumulative
+            alive, cum = True, 1.0
+            for s_ in range(k):
+                pp = float(PR[j][s_]); cum *= pp
+                ok = D[j][s_] == T[an + 1 + s_]
+                if alive:
+                    rel_step[(cat, s_, bucket(pp))] += np.array([1, int(ok)])
+                rel_cum[(cat, s_, bucket(cum))] += np.array([1, int(alive and ok)])
+                alive = alive and ok
         anchors[pid] = ad
+        probs_all[pid] = prob
         an, cyc = np_ - 1, 0
         while an < n - 1:
             d = ad[an]; acc = 0
@@ -136,6 +164,16 @@ def main():
     if ref is not None:
         res["kl_per_step"] = (KL / np.maximum(KLN, 1)).round(5).tolist()
         res["kl_ref"] = a.kl_ref
+    def rel_table(R):
+        out = {}
+        for (c, st, b), (n_, k_) in sorted(R.items()):
+            grp = "prose" if c.startswith("prose") else c
+            out.setdefault(grp, {}).setdefault(str(st + 1), {}).setdefault(BUCKETS_S[b], [0, 0])
+            v = out[grp][str(st + 1)][BUCKETS_S[b]]; v[0] += int(n_); v[1] += int(k_)
+        return out
+    res["reliability_step"] = rel_table(rel_step)
+    res["reliability_cum"] = rel_table(rel_cum)
+    json.dump(probs_all, open(a.out + ".probs.json", "w"))
     if a.probe:
         res["align"] = align(a.probe, anchors, {it["id"]: it["np"] for it in fs.items}, a.nd)
     with open(a.out + ".jsonl", "w") as f:
