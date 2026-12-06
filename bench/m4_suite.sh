@@ -13,7 +13,7 @@ LOG=$(mktemp)
 for d in $DEPTHS; do for name in code prose zh; do
   case $name in code) p="$C";; prose) p="$P";; zh) p="$Z";; esac
   rm -f "$LOG"
-  dd=$d; ad=""
+  dd=$d; ad="Q4D_ADAPT=0"   # 数字深度 = 固定深度
   [ "$d" = "A" ] && { dd=3; ad="Q4D_ADAPT=${ADAPT:-0.8,0.6}"; }   # A = 自适应深度（最大 3）
   r=$(flock ~/gpu.lock systemd-run --user --scope -q -p MemoryMax=56G env $ad Q4D_SUBVOCAB=$SUB Q4D_SPEC_LOG=$LOG \
       timeout 400 "$BIN" $M 256 $dd "$p" 2>&1)
