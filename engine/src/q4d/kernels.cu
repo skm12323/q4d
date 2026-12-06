@@ -1474,7 +1474,8 @@ void hc_up_mix(const WView& up, const float* P, int rows, const float* ss, const
         if (e && std::strcmp(e, "pair") == 0) return 2;
         return 1;
     }();
-    if (ro.n < 3) return hc_up_mix_legacy(up, P, rows, ss, xw, mixed, v, st, qm, ro);
+    // 循环内实测（验证 µs，旧 → Codex）：T=3 5714 → 5730、T=4 6904 → 7037、T=6 9348 → 9251 -> 只在 T=6 用新版
+    if (ro.n < 6) return hc_up_mix_legacy(up, P, rows, ss, xw, mixed, v, st, qm, ro);
     if (tokens_per_cta == 2) return launch_up_mix_async<2, 1024, true>(up, P, rows, ss, xw, mixed, v, st, qm, ro);
     launch_up_mix_async<1, 512, true>(up, P, rows, ss, xw, mixed, v, st, qm, ro);
 }
