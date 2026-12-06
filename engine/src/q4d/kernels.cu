@@ -1,5 +1,6 @@
 #include "launch.cuh"
 #include "kernels.cuh"
+#include <cooperative_groups.h>
 #include <cuda_fp16.h>
 #include <cmath>
 #include <cstdlib>
@@ -625,6 +626,138 @@ __global__ void __launch_bounds__(GDN_S * 8) k_gdn_fused(float* S, float* cs, co
     }
 }
 
+// One cluster per value head. Each CTA owns a contiguous slice of the state
+// rows. The output norm exchanges one sum per original 32-channel warp.
+template <bool MultiRow, int Blocks>
+__global__ void __launch_bounds__(GDN_S * 8 / Blocks)
+k_gdn_fused_cluster(float* S, float* cs, const float* qkvz, const float* convw, const float* ba, const float* dt,
+                    const float* a, const float* norm, float* o, float* on, Q8_1Block* qo,
+                    const int32_t* current, int rows) {
+    pdl_sync();
+    const auto cluster = cooperative_groups::this_cluster();
+    constexpr int Warps = GDN_S / 32;
+    constexpr int Cols = GDN_S / 8;
+    constexpr int Channels = GDN_S / Blocks;
+    constexpr int BlocksPerWarp = Channels < 32 ? 2 : 1;
+    constexpr int NormChannels = Channels * BlocksPerWarp;
+    constexpr int NormWarps = NormChannels / 32;
+    constexpr int SnapshotRows = MultiRow ? RECUR_SLOTS - 1 : 1;
+    static_assert(Blocks == 2 || Blocks == 4 || Blocks == 8);
+    static_assert(Channels * 8 >= GDN_S && NormChannels % 32 == 0);
+
+    const int rank = cluster.block_rank(), h = blockIdx.x / Blocks, kh = h % GDN_HK;
+    const int t = threadIdx.x, j = t / 8, pt = t % 8, lane = t % 32, warp = t / 32;
+    const int j0 = rank * Channels;
+    const int slot = *current, count = MultiRow ? rows : 1;
+    const int qch = kh * GDN_S + t, kch = (GDN_HK + kh) * GDN_S + t;
+    const int vch = (2 * GDN_HK + h) * GDN_S + j0 + t;
+    const float* cinit = cs + slot * GDN_CONV_HISTORY_SIZE;
+    GdnConvHistory qhist{}, khist{}, vhist{};
+    if (t < GDN_S) {
+        qhist = gdn_load_history(cinit, qch);
+        khist = gdn_load_history(cinit, kch);
+    }
+    if (t < Channels) vhist = gdn_load_history(cinit, vch);
+    const bool write_qk = h < GDN_HK && rank == 0;
+    const bool norm_thread = rank % BlocksPerWarp == 0 && t < NormChannels;
+
+    float* srow = S + (h * GDN_S + j0 + j) * GDN_S + pt;
+    float m[Cols];
+#pragma unroll
+    for (int i = 0; i < Cols; ++i) m[i] = srow[slot * GDN_STATE_SIZE + 8 * i];
+
+    __shared__ float q[GDN_S], k[GDN_S], v[Channels], out[Channels];
+    __shared__ float qsum[Warps], ksum[Warps], osum[SnapshotRows][NormWarps], beta, decay;
+    for (int r = 0; r < count; ++r) {
+        // T <= RECUR_SLOTS - 1, so snapshot stores cannot touch any CTA's initial history.
+        const int dst = (slot + r + 1) % RECUR_SLOTS;
+        const float* x = qkvz + r * GDN_QKVZ;
+        float* cnext = cs + dst * GDN_CONV_HISTORY_SIZE;
+        float qc = 0.f, kc = 0.f;
+        if (t < GDN_S) {
+            qc = gdn_conv_step(qhist, convw + qch * GDN_CONV, x[qch]);
+            kc = gdn_conv_step(khist, convw + kch * GDN_CONV, x[kch]);
+            const float qs = warp_sum(qc * qc), ks = warp_sum(kc * kc);
+            if (lane == 0) { qsum[warp] = qs; ksum[warp] = ks; }
+            if (write_qk) {
+                gdn_store_history(cnext, qch, qhist);
+                gdn_store_history(cnext, kch, khist);
+            }
+        }
+        if (t < Channels) {
+            v[t] = gdn_conv_step(vhist, convw + vch * GDN_CONV, x[vch]);
+            gdn_store_history(cnext, vch, vhist);
+        }
+        if (t == 0) {
+            beta = sigm(ba[r * GDN_BA + h]);
+            decay = expf(gdn_decay(ba[r * GDN_BA + GDN_HV + h], dt[h], a[h]));
+        }
+        __syncthreads();
+        if (t < GDN_S) {
+            float qs = 0.f, ks = 0.f;
+#pragma unroll
+            for (int w = 0; w < Warps; ++w) { qs += qsum[w]; ks += ksum[w]; }
+            q[t] = qc / sqrtf(qs + RMS_EPS);
+            k[t] = kc / sqrtf(ks + RMS_EPS);
+        }
+        __syncthreads();
+        float dk = 0.f;
+#pragma unroll
+        for (int i = 0; i < Cols; ++i) {
+            m[i] = __fmul_rn(m[i], decay);
+            dk = fmaf(m[i], k[pt + 8 * i], dk);
+        }
+        dk += __shfl_xor_sync(0xffffffffu, dk, 1); dk += __shfl_xor_sync(0xffffffffu, dk, 2); dk += __shfl_xor_sync(0xffffffffu, dk, 4);
+        const float d = (v[j] - dk) * beta;
+        float acc = 0.f;
+#pragma unroll
+        for (int i = 0; i < Cols; ++i) {
+            m[i] = fmaf(k[pt + 8 * i], d, m[i]);
+            acc = fmaf(m[i], q[pt + 8 * i], acc);
+        }
+        acc += __shfl_xor_sync(0xffffffffu, acc, 1); acc += __shfl_xor_sync(0xffffffffu, acc, 2); acc += __shfl_xor_sync(0xffffffffu, acc, 4);
+        if (pt == 0) out[j] = acc * (1.f / sqrtf((float) GDN_S));
+
+        // With eight CTAs the even rank gathers the two halves of each original warp.
+        if constexpr (BlocksPerWarp == 2) cluster.sync();
+        else __syncthreads();
+        float ov = 0.f;
+        if (norm_thread) {
+            if constexpr (BlocksPerWarp == 2) {
+                const float* half = t < Channels ? out : cluster.map_shared_rank(out, rank + 1);
+                ov = half[t % Channels];
+            } else {
+                ov = out[t];
+            }
+            const float s = warp_sum(ov * ov);
+            if (lane == 0) osum[r][warp] = s;
+        }
+
+        // One DSMEM slot per verify row lets the next row start while peers
+        // still read this row's sums. Store the local state while the sums arrive.
+        auto ready = cluster.barrier_arrive();
+#pragma unroll
+        for (int i = 0; i < Cols; ++i) srow[dst * GDN_STATE_SIZE + 8 * i] = m[i];
+        cluster.barrier_wait(std::move(ready));
+        if (norm_thread) {
+            float ss = 0.f;
+#pragma unroll
+            for (int w = 0; w < Warps; ++w) {
+                const int owner = (w / NormWarps) * BlocksPerWarp;
+                ss += cluster.map_shared_rank(osum[r], owner)[w % NormWarps];
+            }
+            const int ch = h * GDN_S + j0 + t, i = r * GDN_INNER + ch;
+            const float sc = 1.f / sqrtf(ss / GDN_S + RMS_EPS);
+            const float val = ov * sc * norm[j0 + t] * sigm(x[GDN_QKV + ch]);
+            if (o) o[i] = ov;
+            on[i] = val;
+            if (qo) quant_warp_q8_1(val, qo + i / 32);
+        }
+    }
+    // Peers must finish all DSMEM reads before any CTA exits.
+    cluster.sync();
+}
+
 // ---------------------------------------------------------------- QSA
 __device__ void rope_head(float* x /*smem, 256*/, int pos) {
     // IMRoPE（纯文本三段位置相同）= 前 64 维的 NEOX 旋转：(i, i+32)
@@ -1194,8 +1327,29 @@ bool gdn_fused_enabled() {
 void gdn_fused(float* S, float* cs, const float* qkvz, const float* convw, const float* ba, const float* dt,
                const float* a, const float* norm, float* o, float* on, Q8_1Block* q,
                const int32_t* current, int rows, cudaStream_t st) {
-    q4d_launch(rows > 1 ? k_gdn_fused<true> : k_gdn_fused<false>, GDN_HV, GDN_S * 8, 0,
-               st, S, cs, qkvz, convw, ba, dt, a, norm, o, on, q, current, rows);
+    static const int cluster_blocks = [] {
+        const char* v = std::getenv("Q4D_GDN_CLUSTER");
+        if (!v || !v[0] || v[1]) return 4;
+        switch (v[0]) {
+            case '0': return 0;
+            case '2': return 2;
+            case '8': return 8;
+            default: return 4;
+        }
+    }();
+    const auto launch_cluster = [&]<int Blocks>() {
+        q4d_launch_cluster(rows > 1 ? k_gdn_fused_cluster<true, Blocks> : k_gdn_fused_cluster<false, Blocks>,
+                           GDN_HV * Blocks, GDN_S * 8 / Blocks, Blocks, 0, st,
+                           S, cs, qkvz, convw, ba, dt, a, norm, o, on, q, current, rows);
+    };
+    switch (cluster_blocks) {
+        case 2: launch_cluster.operator()<2>(); break;
+        case 4: launch_cluster.operator()<4>(); break;
+        case 8: launch_cluster.operator()<8>(); break;
+        default:
+            q4d_launch(rows > 1 ? k_gdn_fused<true> : k_gdn_fused<false>, GDN_HV, GDN_S * 8, 0,
+                       st, S, cs, qkvz, convw, ba, dt, a, norm, o, on, q, current, rows);
+    }
 }
 void qsa_prep(const float* qg, const float* k, const float* v, const float* qnw, const float* knw, const int32_t* pos_n,
               float* qn, float* gate, uint16_t* kd, uint16_t* vd, cudaStream_t st, float* kf, int rows) {
