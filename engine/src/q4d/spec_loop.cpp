@@ -108,6 +108,15 @@ template <class F> void SpecLoop::add_if(cudaStream_t st, cudaGraphConditionalHa
     body();
     cudaGraph_t tmp;
     Q4D_CK(cudaStreamEndCapture(st2_, &tmp));
+    if (std::getenv("Q4D_DBG_EDGES")) {   // 调试：子图里程序化（PDL）边的数量
+        cudaGraph_t bg = ip.conditional.phGraph_out[0];
+        size_t ne = 0;
+        Q4D_CK(cudaGraphGetEdges(bg, nullptr, nullptr, nullptr, &ne));
+        std::vector<cudaGraphNode_t> fr(ne), to(ne); std::vector<cudaGraphEdgeData> ed2(ne);
+        Q4D_CK(cudaGraphGetEdges(bg, fr.data(), to.data(), ed2.data(), &ne));
+        size_t np = 0; for (auto& e : ed2) np += e.type == cudaGraphDependencyTypeProgrammatic;
+        std::fprintf(stderr, "q4d: IF body edges %zu, programmatic %zu\n", ne, np);
+    }
 }
 
 void SpecLoop::capture() {
@@ -210,6 +219,14 @@ void SpecLoop::capture() {
     set_loop_cond(hw, d_stop_, d_ncyc_, cap_, dec_.d_posn_, D_ + 1, dec_.max_tail_, mtp_.max_ctx_, st);
     cudaGraph_t tmp;
     Q4D_CK(cudaStreamEndCapture(st, &tmp));
+    if (std::getenv("Q4D_DBG_EDGES")) {
+        size_t ne = 0;
+        Q4D_CK(cudaGraphGetEdges(B, nullptr, nullptr, nullptr, &ne));
+        std::vector<cudaGraphNode_t> fr(ne), to(ne); std::vector<cudaGraphEdgeData> ed2(ne);
+        Q4D_CK(cudaGraphGetEdges(B, fr.data(), to.data(), ed2.data(), &ne));
+        size_t np = 0; for (auto& e : ed2) np += e.type == cudaGraphDependencyTypeProgrammatic;
+        std::fprintf(stderr, "q4d: WHILE body edges %zu, programmatic %zu\n", ne, np);
+    }
     Q4D_CK(cudaGraphInstantiate(&g_, G, 0));
     cudaGraphDestroy(G);
     dec_.dev_mode_ = mtp_.dev_mode_ = false;
