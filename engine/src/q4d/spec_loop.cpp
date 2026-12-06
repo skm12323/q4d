@@ -74,7 +74,7 @@ SpecLoop::SpecLoop(Decoder& dec, Mtp& mtp, const ModelW& w, int depth, int max_o
         tau_[1] = t2; tau_[2] = t3;
         d_deff_ = dalloc<int32_t>(1);
         if (!d_probs_) d_probs_ = dalloc<float>(Decoder::VMAX);
-        std::fprintf(stderr, "q4d: adaptive depth <= %d, tau %.2f %.2f\n", D_, t2, t3);
+        std::fprintf(stderr, "q4d: adaptive depth <= %d, draft cumprob >= %.2f, verify cumprob >= %.2f\n", D_, t2, t3);
     }
 
     dec.tok_embd_dev_ = tok_embd_; dec.tok_row_bytes_ = te->nb[1]; dec.ple_dev_ = p; dec.d_hist_ = d_hist_;
