@@ -1054,7 +1054,8 @@ __global__ void k_ple(float* R, const float* key, const float* value, const floa
 }
 
 // ---------------------------------------------------------------- misc
-__global__ void k_argmax1(const float* x, int n, float* tv, int32_t* ti) {
+__global__ void k_argmax1(const float* x, int n, float* tv, int32_t* ti, size_t xs) {
+    x += blockIdx.y * xs; tv += blockIdx.y * gridDim.x; ti += blockIdx.y * gridDim.x;   // 多行：blockIdx.y = 行
     pdl_sync();
     float best = -INFINITY; int bi = 0x7fffffff;
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x)
@@ -1068,21 +1069,28 @@ __global__ void k_argmax1(const float* x, int n, float* tv, int32_t* ti) {
     if ((threadIdx.x & 31) == 0) { sv[threadIdx.x >> 5] = best; si[threadIdx.x >> 5] = bi; }
     __syncthreads();
     if (threadIdx.x == 0) {
-        for (int i = 1; i < (int) (blockDim.x >> 5); ++i)
-            if (sv[i] > best || (sv[i] == best && si[i] < bi)) { best = sv[i]; bi = si[i]; }
-        // 线程 0 自己的值已在 best/bi 中（sv[0]）
         best = sv[0]; bi = si[0];
         for (int i = 1; i < (int) (blockDim.x >> 5); ++i)
             if (sv[i] > best || (sv[i] == best && si[i] < bi)) { best = sv[i]; bi = si[i]; }
         tv[blockIdx.x] = best; ti[blockIdx.x] = bi;
     }
 }
+// 第二级：一个 warp 并行归约（原来是单线程串行 256 次依赖读，~12 µs）。比较规则（值大优先、并列取小下标）是全序，
+// 结果与归约顺序无关 -> 与串行版相同。多行：块 = 行。
 __global__ void k_argmax2(const float* tv, const int32_t* ti, int nb, int32_t* out) {
+    tv += blockIdx.x * nb; ti += blockIdx.x * nb;
     pdl_sync();
-    if (threadIdx.x != 0) return;
-    float best = tv[0]; int bi = ti[0];
-    for (int i = 1; i < nb; ++i) if (tv[i] > best || (tv[i] == best && ti[i] < bi)) { best = tv[i]; bi = ti[i]; }
-    *out = bi;
+    float best = -INFINITY; int bi = 0x7fffffff;
+    for (int i = threadIdx.x; i < nb; i += 32) {
+        const float v = tv[i]; const int id = ti[i];
+        if (v > best || (v == best && id < bi)) { best = v; bi = id; }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, best, off); const int oi = __shfl_xor_sync(0xffffffffu, bi, off);
+        if (ov > best || (ov == best && oi < bi)) { best = ov; bi = oi; }
+    }
+    if (threadIdx.x == 0) out[blockIdx.x] = bi;
 }
 __global__ void k_q8_qdq(const float* x, float* y, int n) {
     pdl_sync();
@@ -1257,8 +1265,12 @@ void gather_rows(const uint8_t* src, size_t row_bytes, const int32_t* d_ids, int
 }
 void remap_index(int32_t* v, const int32_t* table, cudaStream_t st) { q4d_launch(k_remap, 1, 32, 0, st, v, table); }
 void argmax(const float* x, int n, int32_t* out, float* tv, int32_t* ti, cudaStream_t st) {
-    q4d_launch(k_argmax1, 256, 256, 0, st, x, n, tv, ti);
+    q4d_launch(k_argmax1, 256, 256, 0, st, x, n, tv, ti, (size_t) 0);
     q4d_launch(k_argmax2, 1, 32, 0, st, tv, ti, 256, out);
+}
+void argmax_rows(const float* x, int n, size_t xs, int rows, int32_t* out, float* tv, int32_t* ti, cudaStream_t st) {
+    q4d_launch(k_argmax1, dim3(256, rows), 256, 0, st, x, n, tv, ti, xs);
+    q4d_launch(k_argmax2, rows, 32, 0, st, tv, ti, 256, out);
 }
 void q8_qdq(const float* x, float* y, int n, cudaStream_t st) { q4d_launch(k_q8_qdq, (n + 255) / 256, 256, 0, st, x, y, n); }
 void scale_add(float* y, const float* x, float s, int n, cudaStream_t st) {

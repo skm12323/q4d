@@ -91,6 +91,8 @@ void ple_apply(float* R, const float* key, const float* value, const float* nk, 
 
 // ---- 杂项
 void argmax(const float* x, int n, int32_t* out, float* tmp_val, int32_t* tmp_idx, cudaStream_t st);
+// 多行：x 行距 xs，out[r]；tmp 需 rows*256 个
+void argmax_rows(const float* x, int n, size_t xs, int rows, int32_t* out, float* tmp_val, int32_t* tmp_idx, cudaStream_t st);
 // dst[i] = src 的第 ids[i] 行（字节拷贝；用于打包草稿子词表的 LM head 行）
 void gather_rows(const uint8_t* src, size_t row_bytes, const int32_t* d_ids, int n, uint8_t* dst, cudaStream_t st);
 // *v = table[*v]（子词表下标 -> 词表 id）

@@ -106,10 +106,12 @@ void Decoder::verify_forward(int T) {
     for (int r = 0; r < T; ++r) hc_init_ss(v_R_ + r * SR, v_x0_ + r * SM, SS(r, 0), w_.L[0].hc_attn.norm, v_xw_ + r * SR, st_);
     for (int il = 0; il < N_LAYER; ++il) {
         const LayerW& L = w_.L[il];
+        if (il == 1) {   // PLE 的两个投影 T 行一次发射（每行与单行逐位相同）；ple_apply 有行间卷积历史依赖，仍按行
+            GemvArgs a; a.w = L.ple_key; a.x = v_pemb_; a.y = v_pkey_; gemv_rows(a, T, SM, SR, st_);
+            GemvArgs b; b.w = L.ple_value; b.x = v_pemb_; b.y = v_pval_; gemv_rows(b, T, SM, SM, st_);
+        }
         for (int r = 0; r < T; ++r) {
             if (il == 1) {
-                GemvArgs a; a.w = L.ple_key; a.x = v_pemb_ + r * SM; a.y = v_pkey_ + r * SR; gemv(a, st_);
-                GemvArgs b; b.w = L.ple_value; b.x = v_pemb_ + r * SM; b.y = v_pval_ + r * SM; gemv(b, st_);
                 ple_apply(v_R_ + r * SR, v_pkey_ + r * SR, v_pval_ + r * SM, L.ple_norm_key, L.ple_norm_query, L.ple_norm_conv,
                           L.ple_conv1d, d_ple_hist_, st_, SS(r, 2 * il), L.hc_attn.norm, v_xw_ + r * SR, current, r);
             }
@@ -156,7 +158,7 @@ void Decoder::verify_forward(int T) {
     Q4D_CK(cudaMemcpyAsync(d_vhrow_, v_R_, (size_t) T * SR * 4, cudaMemcpyDeviceToDevice, st_));
     hc_mix_v(w_.hc_head, true, 2 * N_LAYER, T);
     gemv2(jv_head_, T, st_);
-    for (int r = 0; r < T; ++r) argmax(v_logits_ + (size_t) r * N_VOCAB, N_VOCAB, v_tok_ + r, v_tv_ + r * 256, v_ti_ + r * 256, st_);
+    argmax_rows(v_logits_, N_VOCAB, N_VOCAB, T, v_tok_, v_tv_, v_ti_, st_);   // T 行一次发射（tv/ti 行距 256，同原布局）
     if (!dev_mode_) Q4D_CK(cudaMemcpyAsync(h_vtok_, v_tok_, (size_t) T * 4, cudaMemcpyDeviceToHost, st_));
 }
 
