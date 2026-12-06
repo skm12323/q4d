@@ -1054,12 +1054,14 @@ static void launch_expert(ExpertGemvPlan p, const Gemv2Args* jobs, cudaStream_t 
 
 void gemv2_expert_batch(ExpertGemvPlan plan, const Gemv2Args* jobs, int n_jobs, int blocks,
                         int tokens, cudaStream_t st) {
-    if (plan.stripes && tokens >= 1 && tokens <= 4) {
+    if (plan.stripes && tokens >= 1 && tokens <= 6) {
         switch (tokens) {
         case 1: return launch_expert<1>(plan, jobs, st);
         case 2: return launch_expert<2>(plan, jobs, st);
         case 3: return launch_expert<3>(plan, jobs, st);
         case 4: return launch_expert<4>(plan, jobs, st);
+        case 5: return launch_expert<5>(plan, jobs, st);
+        case 6: return launch_expert<6>(plan, jobs, st);
         }
     }
     gemv2_batch(jobs, n_jobs, blocks, tokens, st);

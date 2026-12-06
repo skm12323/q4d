@@ -30,7 +30,7 @@ constexpr int GDN_HK = 16, GDN_HV = 32, GDN_S = 128, GDN_CONV = 4, GDN_QKV = 819
 constexpr size_t GDN_STATE_SIZE = GDN_HV * GDN_S * GDN_S, GDN_CONV_HISTORY_SIZE = GDN_QKV * (GDN_CONV - 1);
 constexpr size_t PLE_HISTORY_SIZE = HC * N_EMBD * 9;
 // One committed slot and up to four speculative rows, shared by GDN and PLE.
-constexpr int RECUR_SLOTS = 5;
+constexpr int RECUR_SLOTS = 7;   // 验证最多 RECUR_SLOTS-1 = 6 行（投机深度 ≤ 5）
 constexpr int N_EXPERT = 256, TOPK = 8, FF_EXP = 512;
 constexpr int IDX_HEADS = 4, IDX_DIM = 128, IDX_TOPK = 2048, KPOOL = 4;
 constexpr int IDX_CELL_STRIDE = IDX_TOPK + 8, IDX_COUNT_STRIDE = 8;

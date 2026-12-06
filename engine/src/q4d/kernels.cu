@@ -4,6 +4,7 @@
 #include <cooperative_groups.h>
 #include <cmath>
 #include <cstdlib>
+#include <cstdio>
 
 namespace q4d {
 
@@ -962,7 +963,7 @@ __global__ void __launch_bounds__(1024) k_router_union(const float* l, int32_t* 
 // 门控 GEMV + 路由（+ T 行并集）合一（M4 P2a）。块 (x, 行)：每块 4 个专家 logit，与 gemv_kernel（F32、in=2048、wpr=2）
 // 同样的 lane 分工与累加 -> logit 逐位相同。每行最后完成的块（计数器）做该行 softmax/top-8（与 k_router 同序列）；
 // 多行时最后完成的行再求并集（与 k_router_union 同顺序）。计数器由最后一个块清零，可被 graph 反复重放。
-__device__ int g_gate_cnt[5];
+__device__ int g_gate_cnt[8];   // [0..6]：各行计数；[7]：行间计数（T ≤ 6）
 // 尾部（每行最后完成的块）：NT 个线程处理 256 个专家，按"虚拟 warp"（专家 32 个一组）复现 256 线程的 block_max / block_sum
 // 归约序列（组内 xor 蝶形，再按组号依次合并）-> 与 k_router 逐位相同。
 template <int NT>
@@ -1048,24 +1049,39 @@ __global__ void __launch_bounds__(RPB * 64) k_gate_router(const uint8_t* W, size
     __syncthreads();
     if (threadIdx.x == 0) {
         __threadfence();
-        last = atomicAdd(&g_gate_cnt[4], 1) == T - 1;
+        last = atomicAdd(&g_gate_cnt[7], 1) == T - 1;
     }
     __syncthreads();
     if (!last) return;
     __threadfence();
-    __shared__ int su[32], sm[32], sn, sin_[32]; __shared__ float swr[32];
-    if (threadIdx.x < 32) {
-        const int i = threadIdx.x, n_in = T * TOPK;
-        const int my = i < n_in ? __ldcg(ids + i) : -1 - i;
+    // 并集（首次出现顺序，同 k_moe_union）：T*8 ≤ 64 项，每项一个线程；首次出现位置与槽号都按顺序扫描求（≤ 64 次）
+    __shared__ int su[64], sm[64], sn, sin_[64], sfirst[64]; __shared__ float swr[64];
+    const int n_in = T * TOPK;
+    if (threadIdx.x < 64) {
+        const int i = threadIdx.x;
+        sin_[i] = i < n_in ? __ldcg(ids + i) : -1 - i;
         if (i < n_in) swr[i] = __ldcg(wout + i);
-        sin_[i] = my;
-        __syncwarp();
+    }
+    __syncthreads();
+    if (threadIdx.x < n_in) {
+        const int i = threadIdx.x, my = sin_[i];
         int first = i;
         for (int j = 0; j < i; ++j) if (sin_[j] == my) { first = j; break; }
-        const unsigned fm = __ballot_sync(0xffffffffu, i < n_in && first == i);
-        const int slot = __popc(fm & ((1u << first) - 1u));
-        if (i < n_in) { sm[i] = slot; if (first == i) su[slot] = my; }
-        if (i == 0) { sn = __popc(fm); g_gate_cnt[4] = 0; }
+        sfirst[i] = first;
+    }
+    __syncthreads();
+    if (threadIdx.x < n_in) {
+        const int i = threadIdx.x, first = sfirst[i];
+        int slot = 0;
+        for (int j = 0; j < first; ++j) slot += sfirst[j] == j;
+        sm[i] = slot;
+        if (first == i) su[slot] = sin_[i];
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        int n = 0;
+        for (int j = 0; j < n_in; ++j) n += sfirst[j] == j;
+        sn = n; g_gate_cnt[7] = 0;
     }
     __syncthreads();
     for (int u = threadIdx.x; u < umax; u += blockDim.x) uids[u] = u < sn ? su[u] : -1;
@@ -1400,6 +1416,8 @@ void moe_union(const int32_t* ids, const float* rw, int T, int vmax, int umax, i
 }
 void router_union(const float* logits, int32_t* ids, float* w, int T, int vmax, int umax, int32_t* uids, int32_t* umap, float* uw,
                   cudaStream_t st) {
+    if (T > 4) { std::fprintf(stderr, "q4d: router_union supports T <= 4 (use gate_router)
+"); std::abort(); }
     q4d_launch(k_router_union, 1, N_EXPERT * T, 0, st, logits, ids, w, T, vmax, umax, uids, umap, uw);
 }
 void gate_router(const WView& w, const float* x, size_t xs, float* logits, int32_t* ids, float* rw, int T, int vmax, int umax,

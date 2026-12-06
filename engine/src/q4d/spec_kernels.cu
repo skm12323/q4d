@@ -98,7 +98,7 @@ __global__ void k_build_vtok(int32_t* dst, const int32_t* x, const int32_t* draf
 
 __global__ void k_copy_i32(int32_t* dst, const int32_t* src) { pdl_sync(); if (threadIdx.x == 0) *dst = *src; }
 
-struct Conds { cudaGraphConditionalHandle h[4]; };
+struct Conds { cudaGraphConditionalHandle h[8]; };
 __global__ void k_set_catchup(Conds c, int n, const int32_t* a) {
     pdl_sync();
     if (threadIdx.x == 0) for (int i = 0; i < n; ++i) cudaGraphSetConditional(c.h[i], *a >= i + 1 ? 1u : 0u);
@@ -211,11 +211,11 @@ void set_draft_cond(cudaGraphConditionalHandle h, const float* probs, float td, 
 }
 void set_verify_conds(const cudaGraphConditionalHandle* h, int n, int32_t* deff, const float* probs, float tv, int32_t* draft,
                       cudaStream_t st) {
-    Conds c{}; for (int i = 0; i < n && i < 4; ++i) c.h[i] = h[i];
+    Conds c{}; for (int i = 0; i < n && i < 8; ++i) c.h[i] = h[i];
     k_set_verify_conds<<<1, 32, 0, st>>>(c, n, deff, probs, tv, draft);
 }
 void set_catchup_conds(const cudaGraphConditionalHandle* h, int n, const int32_t* a, cudaStream_t st) {
-    Conds c{}; for (int i = 0; i < n && i < 4; ++i) c.h[i] = h[i];
+    Conds c{}; for (int i = 0; i < n && i < 8; ++i) c.h[i] = h[i];
     k_set_catchup<<<1, 32, 0, st>>>(c, n, a);
 }
 void set_loop_cond(cudaGraphConditionalHandle h, const int32_t* stop, int32_t* ncyc, int cap, const int32_t* pos_n, int step,
