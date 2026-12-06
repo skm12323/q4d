@@ -1,0 +1,8 @@
+Write a Python function that parses an ISO-8601 duration string like 'P3DT4H5M' into total seconds. Include docstring and handle invalid input with ValueError. Output only the code.
+Implement an LRU cache class in Python with get and put methods in O(1) time. Output only the code.
+Write a C function that reverses a singly linked list in place and returns the new head. Output only the code.
+Write a JavaScript function that debounces another function with a configurable delay and an immediate option. Output only the code.
+Write a Rust function that reads a CSV file and returns the sum of the values in a named column. Output only the code.
+Write a SQL query that returns the top 3 customers by total order amount for each country, using window functions. Output only the code.
+Write a Python script that walks a directory tree and prints the 10 largest files with human-readable sizes. Output only the code.
+Write a Go HTTP handler that accepts JSON with a name field and responds with a greeting, returning 400 on bad input. Output only the code.
