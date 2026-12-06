@@ -729,18 +729,22 @@ __global__ void __launch_bounds__(256) k_qsa_attn(const float* qn, const uint16_
 // 与原来 8 轮"取最大、并列取小号"的结果完全相同（同样的全序），但只要一次同步。
 __device__ __forceinline__ void top8_rank(const float* p, int e, int* sid, float* sw) {
     const float pe = p[e];
-    int rank = 0;
-    for (int j = 0; j < N_EXPERT; ++j) {
-        const float pj = p[j];
-        rank += (pj > pe) | ((pj == pe) & (j < e));
-        if (rank >= TOPK) break;
+    int r0 = 0, r1 = 0, r2 = 0, r3 = 0;   // 四路独立计数（整数加法，顺序无关），float4 广播读，无分支 -> 指令级并行
+#pragma unroll 16
+    for (int j = 0; j < N_EXPERT; j += 4) {
+        const float4 q = *(const float4*) (p + j);
+        r0 += (q.x > pe) | ((q.x == pe) & (j + 0 < e));
+        r1 += (q.y > pe) | ((q.y == pe) & (j + 1 < e));
+        r2 += (q.z > pe) | ((q.z == pe) & (j + 2 < e));
+        r3 += (q.w > pe) | ((q.w == pe) & (j + 3 < e));
     }
+    const int rank = r0 + r1 + r2 + r3;
     if (rank < TOPK) { sid[rank] = e; sw[rank] = pe; }
 }
 __global__ void k_router(const float* l, int32_t* ids, float* wout) {
     l += (size_t) blockIdx.x * N_EXPERT; ids += blockIdx.x * 8; wout += blockIdx.x * 8;   // 多行：块 = 行
     pdl_sync();
-    __shared__ float p[N_EXPERT];
+    __shared__ __align__(16) float p[N_EXPERT];
     __shared__ int sid[TOPK]; __shared__ float sw[TOPK];
     const int e = threadIdx.x;   // blockDim = 256
     const float mx = block_max(l[e]);
@@ -787,7 +791,7 @@ __global__ void k_moe_union(const int32_t* ids, const float* rw, int T, int vmax
 __global__ void __launch_bounds__(1024) k_router_union(const float* l, int32_t* ids, float* wout, int T, int vmax, int umax,
                                                        int32_t* uids, int32_t* umap, float* uw) {
     pdl_sync();
-    __shared__ float p[4][N_EXPERT];
+    __shared__ __align__(16) float p[4][N_EXPERT];
     __shared__ float shr[4][8];
     __shared__ int sid[4][8]; __shared__ float sw[4][8];
     const int g = threadIdx.x / N_EXPERT, e = threadIdx.x % N_EXPERT, lane = e & 31, wg = e >> 5;
