@@ -91,7 +91,7 @@ __global__ void __launch_bounds__(32 * GEMV_WARPS) gemv_batch_kernel(const GemvA
 }
 
 // HC 降维按路拆 K：块 (row 组, 路 s) 只算该路 2048 维的部分和（不乘缩放），写 P[s*out + r]
-template <bool MR> __global__ void __launch_bounds__(32 * GEMV_WARPS) gemv_hc_split_kernel(GemvArgs a, float* P, size_t xs, size_t ps) {
+template <bool MR> __global__ void __launch_bounds__(32 * GEMV_WARPS) gemv_hc_split_scalar_kernel(GemvArgs a, float* P, size_t xs, size_t ps) {
     if constexpr (MR) { a.x += blockIdx.z * xs; P += blockIdx.z * ps; }   // 多行：blockIdx.z = 行
     prefetch_rows(a);
     pdl_sync();
@@ -147,6 +147,73 @@ __global__ void __launch_bounds__(32 * GEMV_WARPS) gemv_hc_split_rows_kernel(Gem
     for (int t = 0; t < T; ++t) P[t * ps + s * a.w.out + r] = acc[t] + red[t][warp + 1];
 }
 
+void gemv_hc_split_reference(const GemvArgs& a, float* P, cudaStream_t st, int rows, size_t xs, size_t ps) {
+    q4d_launch(rows > 1 ? gemv_hc_split_scalar_kernel<true> : gemv_hc_split_scalar_kernel<false>,
+               dim3((a.w.out + 3) / 4, HC, rows), 32 * GEMV_WARPS, 0, st, a, P, xs, ps);
+}
+
+namespace {
+constexpr int HC_TILE_ROWS = 2;
+constexpr int HC_ROUTE_BYTES = (N_EMBD / 32) * 34;
+static_assert(HC_ROUTE_BYTES % 16 == 0 && N_EMBD % 64 == 0);
+
+// 每个输出行的一对 warp 仍分别算偶/奇块。T 个 token 各有自己的一对 warp，
+// 合作搬同一段连续的 64 个 Q8_0 块。T=0 是任意行数的 z 网格后备路径。
+template <int T>
+__global__ void __launch_bounds__(HC_TILE_ROWS * 64 * (T == 0 ? 1 : T))
+gemv_hc_split_kernel(GemvArgs a, float* P, size_t xs, size_t ps) {
+    constexpr int TOKENS = T == 0 ? 1 : T;
+    constexpr int THREADS_PER_ROW = TOKENS * 64;
+    __shared__ __align__(16) uint8_t tile[HC_TILE_ROWS][HC_ROUTE_BYTES];
+    __shared__ float odd[HC_TILE_ROWS][TOKENS];
+    const int local_row = threadIdx.x / THREADS_PER_ROW;
+    const int u = threadIdx.x % THREADS_PER_ROW;
+    const int row = blockIdx.x * HC_TILE_ROWS + local_row;
+    const int route = blockIdx.y;
+    if (row < a.w.out) {
+        const uint8_t* src = a.w.p + size_t(row) * a.w.row_bytes + route * HC_ROUTE_BYTES;
+        for (int i = u; i < HC_ROUTE_BYTES / 16; i += THREADS_PER_ROW) {
+            const unsigned dst = static_cast<unsigned>(__cvta_generic_to_shared(&tile[local_row][16 * i]));
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(dst), "l"(src + 16 * i) : "memory");
+        }
+    }
+    asm volatile("cp.async.commit_group;" ::: "memory");
+    pdl_sync();
+    asm volatile("cp.async.wait_group 0;" ::: "memory");
+    __syncthreads();
+
+    const int lane = u % 32, part = (u / 32) & 1, local_token = u / 64;
+    const float* x = a.x + route * N_EMBD;
+    if constexpr (T != 1) {
+        const int token = T == 0 ? int(blockIdx.z) : local_token;
+        x += token * xs;
+        P += token * ps;
+    }
+    float acc = 0.f;
+    if (row < a.w.out) {
+#pragma unroll 8
+        for (int k = 0; k < N_EMBD / 64; ++k) {
+            const int b = 2 * k + part;
+            const uint8_t* blk = tile[local_row] + b * 34;
+            acc += h2f(*reinterpret_cast<const uint16_t*>(blk))
+                 * float(reinterpret_cast<const int8_t*>(blk + 2)[lane]) * x[b * 32 + lane];
+        }
+        acc = warp_sum(acc);
+        if (part == 1 && lane == 0) odd[local_row][local_token] = acc;
+    }
+    __syncthreads();
+    if (row < a.w.out && part == 0 && lane == 0)
+        P[route * a.w.out + row] = acc + odd[local_row][local_token];
+}
+
+template <int T>
+void launch_hc_split(const GemvArgs& a, float* P, cudaStream_t st, int rows, size_t xs, size_t ps) {
+    constexpr int tokens = T == 0 ? 1 : T;
+    const dim3 grid((a.w.out + HC_TILE_ROWS - 1) / HC_TILE_ROWS, HC, T == 0 ? rows : 1);
+    q4d_launch(gemv_hc_split_kernel<T>, grid, HC_TILE_ROWS * tokens * 64, 0, st, a, P, xs, ps);
+}
+}  // namespace
+
 void gemv_hc_split(const GemvArgs& a, float* P, cudaStream_t st, int rows, size_t x_stride, size_t p_stride) {
     if (rows >= 2 && rows <= 4 && std::getenv("Q4D_HC_ROWS")) {   // 实测无收益（额外行的权重读本来就命中 L2；合并后各行串行），默认关
         const dim3 g((a.w.out + 3) / 4, HC);
@@ -156,7 +223,16 @@ void gemv_hc_split(const GemvArgs& a, float* P, cudaStream_t st, int rows, size_
         case 4: q4d_launch(gemv_hc_split_rows_kernel<4>, g, 32 * GEMV_WARPS, 0, st, a, P, x_stride, p_stride); return;
         }
     }
-    q4d_launch(rows > 1 ? gemv_hc_split_kernel<true> : gemv_hc_split_kernel<false>, dim3((a.w.out + 3) / 4, HC, rows), 32 * GEMV_WARPS, 0, st, a, P, x_stride, p_stride);
+    // GGUF 的 HC 行距为 8704 B。非标准视图仍可用原先的 2B 对齐标量读。
+    if ((reinterpret_cast<uintptr_t>(a.w.p) | a.w.row_bytes) & 15)
+        return gemv_hc_split_reference(a, P, st, rows, x_stride, p_stride);
+    switch (rows) {
+    case 1: return launch_hc_split<1>(a, P, st, rows, x_stride, p_stride);
+    case 2: return launch_hc_split<2>(a, P, st, rows, x_stride, p_stride);
+    case 3: return launch_hc_split<3>(a, P, st, rows, x_stride, p_stride);
+    case 4: return launch_hc_split<4>(a, P, st, rows, x_stride, p_stride);
+    default: return launch_hc_split<0>(a, P, st, rows, x_stride, p_stride);
+    }
 }
 
 void gemv_batch(const GemvArgs* d_jobs, int n_jobs, int max_blocks, cudaStream_t st, int smem_floats) {

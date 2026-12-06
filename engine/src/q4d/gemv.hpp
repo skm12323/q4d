@@ -38,6 +38,8 @@ inline int gemv_blocks(const GemvArgs& a) {
 // 调试开关：对量化权重的 GEMV，先把激活按 q8_1 量化再反量化（仿真 llama.cpp mmvq），便于逐层严格对齐
 // HC 降维（Q8_0，in = 4×2048，x = R*w）：按路拆 K，P[s*out + r] 为第 s 路的部分和，缩放与求和由 hc_lo_ss 完成
 void gemv_hc_split(const GemvArgs& a, float* P, cudaStream_t st, int rows = 1, size_t x_stride = 0, size_t p_stride = 0);
+// 原始标量 kernel，供 HC 微基准对拍及未对齐的权重视图使用。
+void gemv_hc_split_reference(const GemvArgs& a, float* P, cudaStream_t st, int rows, size_t x_stride, size_t p_stride);
 void gemv_set_emulate_q8(bool on);
 bool gemv_emulate_q8();
 
