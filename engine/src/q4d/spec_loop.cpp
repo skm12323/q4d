@@ -178,6 +178,10 @@ void SpecLoop::capture() {
         set_verify_conds(hv.data(), D_, d_deff_, st);
         for (int i = 0; i < D_; ++i)
             add_if(st, hv[i], [&, i] { dec_.st_ = st2_; dec_.verify_forward(i + 2); dec_.st_ = st; });
+    } else if (std::getenv("Q4D_IFWRAP")) {   // 调试：固定深度的验证也包进一个恒真的 IF 子图，测嵌套子图本身的开销
+        cudaGraphConditionalHandle h;
+        Q4D_CK(cudaGraphConditionalHandleCreate(&h, B, 1, cudaGraphCondAssignDefault));
+        add_if(st, h, [&] { dec_.st_ = st2_; dec_.verify_forward(T); dec_.st_ = st; });
     } else {
         dec_.verify_forward(T);
     }
