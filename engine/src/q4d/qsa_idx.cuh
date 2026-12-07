@@ -3,7 +3,8 @@
 
 namespace q4d {
 
-constexpr int IDX_MAX_POOLS = 4096;   // M1：双调排序上限（约 16K 上下文）
+constexpr int IDX_MAX_POOLS = 32768;   // 128K 上下文（基数选择版选块；旧双调排序版只支持 4096 池 = 16K）
+constexpr int IDX_BITONIC_MAX = 4096;
 
 // 写 raw 键到 itail[pos_n[1]]，算索引查询 qi[4][128]；块凑满时算池化键写入同一行后半
 void idx_prep(const float* kraw, const float* qraw, const float* qnw, const float* knw, const int32_t* pos_n,

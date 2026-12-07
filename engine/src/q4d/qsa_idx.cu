@@ -146,8 +146,8 @@ __global__ void k_idx_score(const float* qi, const int32_t* pos_n, const uint16_
 template <bool MultiRow>
 __global__ void __launch_bounds__(1024) k_idx_select(const float* score, const int32_t* pos_n, int32_t* cells, int32_t* n_cells) {
     pdl_sync();
-    __shared__ float sv[IDX_MAX_POOLS];
-    __shared__ int si[IDX_MAX_POOLS];
+    __shared__ float sv[IDX_BITONIC_MAX];
+    __shared__ int si[IDX_BITONIC_MAX];
     const int rr = MultiRow ? blockIdx.y : 0;
     if constexpr (MultiRow) {
         score += rr * IDX_MAX_POOLS;

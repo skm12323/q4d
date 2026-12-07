@@ -212,7 +212,7 @@ void Decoder::attach(llama_context* ctx, int n_past, const std::vector<int32_t>&
     n_base_ = n_past; n_tail_ = 0; hist_ = hist;
     recur_slot_ = 0;
     vT_ = 0;
-    if ((n_base_ + max_tail_) / KPOOL > IDX_MAX_POOLS) { std::fprintf(stderr, "q4d: M1 indexer supports <= 16384 cells (n_past %d + tail %d)\n", n_base_, max_tail_); std::abort(); }
+    if ((n_base_ + max_tail_) / KPOOL > IDX_MAX_POOLS) { std::fprintf(stderr, "q4d: indexer supports <= %d cells (n_past %d + tail %d)\n", IDX_MAX_POOLS * KPOOL, n_base_, max_tail_); std::abort(); }
     const int32_t pn[3] = {n_past, 0, recur_slot_};
     Q4D_CK(cudaMemcpy(d_posn_, pn, sizeof pn, cudaMemcpyHostToDevice));
     for (auto& g : gexec_) if (g) { cudaGraphExecDestroy(g); g = nullptr; }

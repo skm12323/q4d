@@ -3,6 +3,7 @@
 #include "q4d/decode.hpp"
 #include "q4d/mtp.hpp"
 #include "q4d/spec_loop.hpp"
+#include "q4d/qsa_idx.cuh"
 #include "llama.h"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
@@ -46,8 +47,8 @@ int main(int argc, char** argv) {
     const int N = llama_tokenize(vocab, prompt.c_str(), (int) prompt.size(), toks.data(), (int) toks.size(), true, true);
     toks.resize(N);
     // 上下文按提示长度定（长上下文测试）；引擎的索引器上限 16384 cell = 提示 + tail
-    const int max_tail = std::min(4096, 16384 - N);
-    if (max_tail < n_gen + 2 * q4d::Decoder::VMAX) { std::fprintf(stderr, "prompt %d tokens too long for n_gen %d (indexer limit 16384)\n", N, n_gen); return 1; }
+    const int max_tail = std::min(4096, q4d::IDX_MAX_POOLS * q4d::KPOOL - N);
+    if (max_tail < n_gen + 2 * q4d::Decoder::VMAX) { std::fprintf(stderr, "prompt %d tokens too long for n_gen %d (indexer limit %d)\n", N, n_gen, q4d::IDX_MAX_POOLS * q4d::KPOOL); return 1; }
     llama_context_params cp = llama_context_default_params();
     cp.n_ctx = std::max(4096, N + n_gen + 512); cp.n_batch = std::max(4096, N + 16); cp.n_ubatch = 512;
     llama_context* ctx = llama_init_from_model(model, cp);
