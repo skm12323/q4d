@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# memwatch：全局内存看门狗（容器里没有 systemd / earlyoom 时用）。守住"整个容器 ≤ 上限"的规矩（默认 64G），
+# 避免触发平台的容器硬上限（会让内核随机杀进程，可能连 sshd 一起杀掉）。
+#
+# 用法：memwatch [上限，默认 64G] [间隔秒，默认 1]      常驻：nohup memwatch 64G >/dev/null 2>&1 &
+# 环境变量：MEMWATCH_LOG（默认 /root/shared-nvme/logs/memwatch.log）、MEMWATCH_PROTECT（不杀的进程名，正则）、
+#           MEMWATCH_DRYRUN=1（演练：只记录会结束哪个进程，不发信号）
+#
+# 用量口径 = cgroup 的 memory.current − inactive_file（与 kubelet 的 working set 相同：不计可回收的冷文件缓存）。
+# 超限时选"匿名 + 共享 + 锁页内存"最大的非保护进程，先 SIGTERM，5 s 后仍在则 SIGKILL；同一轮只杀一个，再重新测量。
+set -uo pipefail
+
+CG=/sys/fs/cgroup
+to_bytes() { local v=${1^^} n u; n=${v%[KMGT]}; u=${v:${#n}}
+    case $u in K) echo $((n*1024));; M) echo $((n*1024**2));; G) echo $((n*1024**3));; T) echo $((n*1024**4));; *) echo "$n";; esac; }
+LIMIT=$(to_bytes "${1:-64G}")
+INTERVAL=${2:-1}
+LOG=${MEMWATCH_LOG:-/root/shared-nvme/logs/memwatch.log}
+PROTECT=${MEMWATCH_PROTECT:-'^(sshd|sshd-session|memwatch|start_sshd|bash|sh|tmux.*|screen|init|tini|dumb-init|sleep|dockerd|containerd.*|systemd.*)$'}
+mkdir -p "$(dirname "$LOG")"
+log() { echo "$(date '+%F %T') $*" >> "$LOG"; }
+
+usage_bytes() {
+    if [ -f "$CG/memory.current" ]; then   # cgroup v2
+        local cur inact; cur=$(cat "$CG/memory.current"); inact=$(awk '/^inactive_file /{print $2}' "$CG/memory.stat")
+        echo $((cur - ${inact:-0}))
+    elif [ -f "$CG/memory/memory.usage_in_bytes" ]; then   # cgroup v1
+        local cur inact; cur=$(cat "$CG/memory/memory.usage_in_bytes"); inact=$(awk '/^total_inactive_file /{print $2}' "$CG/memory/memory.stat")
+        echo $((cur - ${inact:-0}))
+    else   # 没有 cgroup 信息：退回 MemTotal − MemAvailable
+        awk '/^MemTotal:/{t=$2} /^MemAvailable:/{a=$2} END{print (t-a)*1024}' /proc/meminfo
+    fi
+}
+
+proc_bytes() {   # $1 = pid：RssAnon + RssShmem，锁页更大时取锁页（KiB → 字节）
+    local a s l
+    read -r a s < <(awk '/^RssAnon:/{a=$2} /^RssShmem:/{s=$2} END{print a+0, s+0}' "/proc/$1/status" 2>/dev/null) || { echo 0; return; }
+    l=$(awk '/^Locked:/{print $2+0}' "/proc/$1/smaps_rollup" 2>/dev/null)
+    [ "${l:-0}" -gt $((a + s)) ] && echo $((l * 1024)) || echo $(((a + s) * 1024))
+}
+
+pick_victim() {   # 输出 "pid bytes name"
+    local best=0 bpid="" bname="" p n b
+    for p in /proc/[0-9]*; do
+        p=${p#/proc/}
+        [ "$p" = "$$" ] && continue
+        n=$(cat "/proc/$p/comm" 2>/dev/null) || continue
+        [[ $n =~ $PROTECT ]] && continue
+        b=$(proc_bytes "$p")
+        [ "$b" -gt "$best" ] && { best=$b; bpid=$p; bname=$n; }
+    done
+    [ -n "$bpid" ] && echo "$bpid $best $bname"
+}
+
+log "start: limit $((LIMIT >> 20)) MiB, interval ${INTERVAL}s, pid $$"
+trap 'log "stop"; exit 0' TERM INT
+while :; do
+    used=$(usage_bytes)
+    if [ "$used" -gt "$LIMIT" ]; then
+        read -r vpid vbytes vname < <(pick_victim) || true
+        if [ -n "${vpid:-}" ]; then
+            cmd=$(tr '\0' ' ' < "/proc/$vpid/cmdline" 2>/dev/null | cut -c1-200)
+            if [ -n "${MEMWATCH_DRYRUN:-}" ]; then
+                log "DRYRUN over limit: used $((used >> 20)) MiB > $((LIMIT >> 20)) MiB; would SIGTERM pid $vpid ($vname, $((vbytes >> 20)) MiB): $cmd"
+                sleep "$INTERVAL"; continue
+            fi
+            log "over limit: used $((used >> 20)) MiB > $((LIMIT >> 20)) MiB; SIGTERM pid $vpid ($vname, $((vbytes >> 20)) MiB): $cmd"
+            kill -TERM "$vpid" 2>/dev/null
+            for _ in $(seq 50); do kill -0 "$vpid" 2>/dev/null || break; sleep 0.1; done
+            kill -0 "$vpid" 2>/dev/null && { log "SIGKILL pid $vpid"; kill -KILL "$vpid" 2>/dev/null; }
+            sleep 1; continue
+        else
+            log "over limit: used $((used >> 20)) MiB but no killable process found"
+        fi
+    fi
+    sleep "$INTERVAL"
+done

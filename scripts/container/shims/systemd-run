@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# 容器里的 systemd-run 替身：只支持本项目用到的形式
+#   systemd-run --user --scope [-q] -p MemoryMax=<上限> <命令...>
+# 转成 memrun <上限> <命令...>；没有 MemoryMax 时直接执行命令。把本目录放在 PATH 最前面即可，现有脚本无需修改。
+set -uo pipefail
+HERE="$(cd "$(dirname "$0")" && pwd)"
+limit=""
+while [ $# -gt 0 ]; do
+    case $1 in
+        --user|--scope|-q|--quiet|--collect|--same-dir|--wait|-G) shift ;;
+        -p|--property) case $2 in MemoryMax=*) limit=${2#MemoryMax=} ;; esac; shift 2 ;;
+        -p*) case ${1#-p} in MemoryMax=*) limit=${1#-pMemoryMax=} ;; esac; shift ;;
+        --property=*) case ${1#--property=} in MemoryMax=*) limit=${1#--property=MemoryMax=} ;; esac; shift ;;
+        --unit=*|--slice=*|--description=*) shift ;;
+        --unit|--slice|--description) shift 2 ;;
+        --) shift; break ;;
+        -*) echo "systemd-run 替身: 不支持的参数 $1（已忽略）" >&2; shift ;;
+        *) break ;;
+    esac
+done
+[ $# -gt 0 ] || { echo "systemd-run 替身: 缺少命令" >&2; exit 2; }
+if [ -n "$limit" ]; then exec "$HERE/../memrun" "$limit" "$@"; else exec "$@"; fi

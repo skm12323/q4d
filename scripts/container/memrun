@@ -1,0 +1,139 @@
+#!/usr/bin/env bash
+# memrun：给单个任务加内存上限（容器里没有 systemd 时替代 `systemd-run --user --scope -p MemoryMax=...`）。
+#
+# 用法：memrun <上限，如 56G / 512M / 字节数> <命令> [参数...]
+#       memrun --setup      # cgroup v2 首次使用前执行一次：把现有进程移到叶子组 init/，在根上启用 memory 控制器
+#       memrun --check      # 只报告会用哪种模式
+#
+# 模式（自动选择，可用 MEMRUN_MODE=cgroup2|cgroup1|watch 强制）：
+#   cgroup2 / cgroup1：建一个子 cgroup，设 memory.max（v1 为 memory.limit_in_bytes），把任务放进去；超限时内核只杀这个任务。
+#   watch：cgroup 不可写时的退路。每 0.5 s 统计任务进程树的匿名 + 共享 + 锁页内存（不计映射文件页，如 mmap 的 GGUF），
+#          超限先发 SIGTERM，5 s 后仍在则 SIGKILL。
+# 退出码与被包装命令相同；因超限被杀时返回 137 并在 stderr 打印原因。
+set -uo pipefail
+
+CG=/sys/fs/cgroup
+
+to_bytes() {   # 56G / 1.5G / 512M / 4096K / 纯数字
+    local v=${1^^} n u
+    n=${v%[KMGT]}; u=${v:${#n}}
+    case $u in
+        K) awk -v n="$n" 'BEGIN{printf "%d", n*1024}' ;;
+        M) awk -v n="$n" 'BEGIN{printf "%d", n*1024^2}' ;;
+        G) awk -v n="$n" 'BEGIN{printf "%d", n*1024^3}' ;;
+        T) awk -v n="$n" 'BEGIN{printf "%d", n*1024^4}' ;;
+        *) printf "%d" "$n" ;;
+    esac
+}
+
+cg2_ready() {   # 根组可写且已对子组启用 memory
+    [ -f "$CG/cgroup.controllers" ] && [ -w "$CG/cgroup.subtree_control" ] && grep -qw memory "$CG/cgroup.subtree_control"
+}
+cg2_possible() { [ -f "$CG/cgroup.controllers" ] && grep -qw memory "$CG/cgroup.controllers" && [ -w "$CG/cgroup.subtree_control" ]; }
+cg1_ready() { [ -d "$CG/memory" ] && [ -w "$CG/memory" ]; }
+
+pick_mode() {
+    if [ -n "${MEMRUN_MODE:-}" ]; then echo "$MEMRUN_MODE"; return; fi
+    if cg2_ready; then echo cgroup2
+    elif cg1_ready; then echo cgroup1
+    else echo watch; fi
+}
+
+setup_cg2() {
+    cg2_possible || { echo "memrun: cgroup v2 不可写或没有 memory 控制器，只能用 watch 模式" >&2; return 1; }
+    # cgroup v2 的"无内部进程"规则：根组有进程时不能给子组启用控制器 -> 先把所有进程移到叶子组 init/
+    mkdir -p "$CG/init"
+    local p
+    while read -r p; do echo "$p" > "$CG/init/cgroup.procs" 2>/dev/null || true; done < "$CG/cgroup.procs"
+    echo +memory > "$CG/cgroup.subtree_control" || { echo "memrun: 启用 memory 控制器失败" >&2; return 1; }
+    echo "memrun: cgroup v2 已就绪（进程在 $CG/init，子组可设 memory.max）"
+}
+
+case "${1:-}" in
+    --setup) setup_cg2; exit $? ;;
+    --check)
+        echo "mode: $(pick_mode)"
+        [ -f "$CG/cgroup.controllers" ] && echo "cgroup v2 controllers: $(cat $CG/cgroup.controllers)  subtree: $(cat $CG/cgroup.subtree_control 2>/dev/null)  writable: $([ -w $CG/cgroup.subtree_control ] && echo yes || echo no)"
+        [ -f "$CG/memory.max" ] && echo "container memory.max: $(cat $CG/memory.max)"
+        cg2_possible && ! cg2_ready && echo "提示：先执行 memrun --setup 可启用 cgroup2 模式"
+        exit 0 ;;
+    ""|-h|--help) sed -n '2,13p' "$0"; exit 0 ;;
+esac
+
+[ $# -ge 2 ] || { echo "用法: memrun <上限> <命令> [参数...]" >&2; exit 2; }
+LIMIT=$(to_bytes "$1"); shift
+[ "$LIMIT" -gt 0 ] 2>/dev/null || { echo "memrun: 无法解析上限" >&2; exit 2; }
+MODE=$(pick_mode)
+NAME="memrun.$$"
+
+child=0
+forward() { [ "$child" -gt 0 ] && kill -"$1" "$child" 2>/dev/null; }
+trap 'forward TERM' TERM; trap 'forward INT' INT; trap 'forward HUP' HUP
+
+case $MODE in
+cgroup2)
+    D="$CG/$NAME"; mkdir "$D" || exit 1
+    echo "$LIMIT" > "$D/memory.max"
+    [ -f "$D/memory.swap.max" ] && echo 0 > "$D/memory.swap.max" 2>/dev/null
+    [ -f "$D/memory.oom.group" ] && echo 1 > "$D/memory.oom.group" 2>/dev/null   # 超限时整组一起杀，不留半个任务
+    # 子 shell 先把自己放进组，再 exec 目标命令，确保命令的所有子进程都在组内
+    bash -c 'echo $$ > "$1/cgroup.procs" && shift && exec "$@"' memrun "$D" "$@" &
+    child=$!
+    wait "$child"; rc=$?
+    while [ "$child" -gt 0 ] && kill -0 "$child" 2>/dev/null; do wait "$child"; rc=$?; done
+    oom=$(awk '/^oom_kill /{print $2}' "$D/memory.events" 2>/dev/null)
+    [ "${oom:-0}" -gt 0 ] && { echo "memrun: 任务超过内存上限 $LIMIT 字节，被内核结束（oom_kill=$oom）" >&2; rc=137; }
+    # 组里还有残留进程（命令自己 fork 后退出）时，先杀掉再删组
+    if [ -s "$D/cgroup.procs" ]; then
+        [ -f "$D/cgroup.kill" ] && echo 1 > "$D/cgroup.kill" || xargs -r kill -9 < "$D/cgroup.procs"
+        for _ in $(seq 50); do [ -s "$D/cgroup.procs" ] || break; sleep 0.1; done
+    fi
+    rmdir "$D" 2>/dev/null
+    exit "$rc" ;;
+cgroup1)
+    D="$CG/memory/$NAME"; mkdir "$D" || exit 1
+    echo "$LIMIT" > "$D/memory.limit_in_bytes"
+    [ -f "$D/memory.memsw.limit_in_bytes" ] && echo "$LIMIT" > "$D/memory.memsw.limit_in_bytes" 2>/dev/null
+    bash -c 'echo $$ > "$1/cgroup.procs" && shift && exec "$@"' memrun "$D" "$@" &
+    child=$!
+    wait "$child"; rc=$?
+    while kill -0 "$child" 2>/dev/null; do wait "$child"; rc=$?; done
+    fc=$(cat "$D/memory.failcnt" 2>/dev/null || echo 0)
+    [ "$rc" -eq 137 ] && [ "$fc" -gt 0 ] && echo "memrun: 任务超过内存上限 $LIMIT 字节，被内核结束" >&2
+    xargs -r kill -9 < "$D/cgroup.procs" 2>/dev/null; sleep 0.2
+    rmdir "$D" 2>/dev/null
+    exit "$rc" ;;
+watch)
+    # 进程树内存：RssAnon + RssShmem，锁页（Locked）更大时取锁页；不计 RssFile（映射文件页可被回收，cgroup 里也不算硬占用）
+    tree_pids() {   # $1 = 根 pid；输出整棵子树
+        local all; all=$(ps -e -o pid=,ppid=)
+        awk -v root="$1" '{par[$1]=$2} END{q[root]=1; changed=1; while(changed){changed=0; for(p in par) if(!(p in q) && (par[p] in q)){q[p]=1; changed=1}} for(p in q) print p}' <<< "$all"
+    }
+    tree_bytes() {
+        local tot=0 p a s l
+        for p in $(tree_pids "$1"); do
+            read -r a s < <(awk '/^RssAnon:/{a=$2} /^RssShmem:/{s=$2} END{print a+0, s+0}' "/proc/$p/status" 2>/dev/null) || continue
+            l=$(awk '/^Locked:/{print $2+0}' "/proc/$p/smaps_rollup" 2>/dev/null)
+            [ "${l:-0}" -gt $((a + s)) ] && tot=$((tot + l)) || tot=$((tot + a + s))
+        done
+        echo $((tot * 1024))
+    }
+    "$@" &
+    child=$!
+    killed=0
+    while kill -0 "$child" 2>/dev/null; do
+        used=$(tree_bytes "$child")
+        if [ "$used" -gt "$LIMIT" ]; then
+            echo "memrun: 任务内存 $((used >> 20)) MiB 超过上限 $((LIMIT >> 20)) MiB，结束任务" >&2
+            pids=$(tree_pids "$child"); kill -TERM $pids 2>/dev/null
+            for _ in $(seq 50); do kill -0 "$child" 2>/dev/null || break; sleep 0.1; done
+            pids=$(tree_pids "$child"); kill -KILL $pids 2>/dev/null
+            killed=1; break
+        fi
+        sleep 0.5
+    done
+    wait "$child"; rc=$?
+    [ "$killed" -eq 1 ] && rc=137
+    exit "$rc" ;;
+*) echo "memrun: 未知模式 $MODE" >&2; exit 2 ;;
+esac
