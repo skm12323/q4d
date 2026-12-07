@@ -50,18 +50,29 @@ int main(int argc, char** argv) {
     const int max_tail = std::min(4096, q4d::IDX_MAX_POOLS * q4d::KPOOL - N);
     if (max_tail < n_gen + 2 * q4d::Decoder::VMAX) { std::fprintf(stderr, "prompt %d tokens too long for n_gen %d (indexer limit %d)\n", N, n_gen, q4d::IDX_MAX_POOLS * q4d::KPOOL); return 1; }
     llama_context_params cp = llama_context_default_params();
-    cp.n_ctx = std::max(4096, N + n_gen + 512); cp.n_batch = std::max(4096, N + 16); cp.n_ubatch = 512;
+    // 分段预填充：每个 token 都要输出（取 MTP 用的 h），一次全输出时 logits 缓冲 = N × 词表 × 4 B（64K 提示约 60 GB）
+    constexpr int PCH = 1024;
+    cp.n_ctx = std::max(4096, N + n_gen + 512); cp.n_batch = 4096; cp.n_ubatch = 512;
     llama_context* ctx = llama_init_from_model(model, cp);
     llama_set_embeddings_nextn(ctx, true, false);
-    llama_batch b = llama_batch_init(N, 0, 1);
-    for (int i = 0; i < N; ++i) { b.token[i] = toks[i]; b.pos[i] = i; b.n_seq_id[i] = 1; b.seq_id[i][0] = 0; b.logits[i] = 1; }
-    b.n_tokens = N;
-    if (llama_decode(ctx, b) != 0) return 1;
-    const float* lg = llama_get_logits_ith(ctx, N - 1);
-    int first = 0; for (int i = 1; i < q4d::N_VOCAB; ++i) if (lg[i] > lg[first]) first = i;
     const int HW = q4d::HC * q4d::N_EMBD;
     std::vector<float> hrows((size_t) N * HW);
-    for (int i = 0; i < N; ++i) { const float* h = llama_get_embeddings_nextn_ith(ctx, i); std::copy(h, h + HW, hrows.begin() + (size_t) i * HW); }
+    int first = 0;
+    {
+        llama_batch b = llama_batch_init(PCH, 0, 1);
+        for (int s0 = 0; s0 < N; s0 += PCH) {
+            const int nb = std::min(PCH, N - s0);
+            for (int i = 0; i < nb; ++i) { b.token[i] = toks[s0 + i]; b.pos[i] = s0 + i; b.n_seq_id[i] = 1; b.seq_id[i][0] = 0; b.logits[i] = 1; }
+            b.n_tokens = nb;
+            if (llama_decode(ctx, b) != 0) return 1;
+            for (int i = 0; i < nb; ++i) { const float* h = llama_get_embeddings_nextn_ith(ctx, i); std::copy(h, h + HW, hrows.begin() + (size_t) (s0 + i) * HW); }
+            if (s0 + nb == N) {
+                const float* lg = llama_get_logits_ith(ctx, nb - 1);
+                for (int i = 1; i < q4d::N_VOCAB; ++i) if (lg[i] > lg[first]) first = i;
+            }
+        }
+        llama_batch_free(b);
+    }
     const std::vector<int32_t> hist(toks.begin(), toks.end());
 
     q4d::ModelW w; q4d::load_model_views(model, w);
