@@ -7,6 +7,7 @@
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
 #include "ggml-cuda.h"
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -17,7 +18,15 @@ int main(int argc, char** argv) {
     if (argc < 2) return 1;
     const int n_gen = argc > 2 ? std::atoi(argv[2]) : 256;
     const int D = argc > 3 ? std::atoi(argv[3]) : 2;
-    const std::string user = argc > 4 ? argv[4] : "Write a calm paragraph about a harbour town at dusk.";
+    std::string user = argc > 4 ? argv[4] : "Write a calm paragraph about a harbour town at dusk.";
+    if (!user.empty() && user[0] == '@') {   // @文件：提示从文件读（长上下文测试）
+        FILE* f = std::fopen(user.c_str() + 1, "rb");
+        if (!f) { std::fprintf(stderr, "cannot read %s\n", user.c_str() + 1); return 1; }
+        std::string s; char buf[65536]; size_t n;
+        while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) s.append(buf, n);
+        std::fclose(f);
+        user = s;
+    }
     const std::string prompt = "<|im_start|>user\n" + user + "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
     if (D < 0 || D + 1 > q4d::Decoder::VMAX) { std::fprintf(stderr, "depth must be 0..%d\n", q4d::Decoder::VMAX - 1); return 1; }
 
@@ -31,14 +40,17 @@ int main(int argc, char** argv) {
     if (ple_pinned) { mp.load_mode = LLAMA_LOAD_MODE_NONE; mp.lazy_mode = LLAMA_LAZY_MODE_OFF; }   // 整张读进 pinned 缓冲（默认 >4GiB 张量按需 mmap 读）
     mp.tensor_buft_overrides = ov;
     llama_model* model = llama_model_load_from_file(argv[1], mp);
-    llama_context_params cp = llama_context_default_params();
-    cp.n_ctx = 4096; cp.n_batch = 4096; cp.n_ubatch = 512;
-    llama_context* ctx = llama_init_from_model(model, cp);
-    llama_set_embeddings_nextn(ctx, true, false);
     const llama_vocab* vocab = llama_model_get_vocab(model);
     std::vector<llama_token> toks(prompt.size() + 16);
     const int N = llama_tokenize(vocab, prompt.c_str(), (int) prompt.size(), toks.data(), (int) toks.size(), true, true);
     toks.resize(N);
+    // 上下文按提示长度定（长上下文测试）；引擎的索引器上限 16384 cell = 提示 + tail
+    const int max_tail = std::min(4096, 16384 - N);
+    if (max_tail < n_gen + 2 * q4d::Decoder::VMAX) { std::fprintf(stderr, "prompt %d tokens too long for n_gen %d (indexer limit 16384)\n", N, n_gen); return 1; }
+    llama_context_params cp = llama_context_default_params();
+    cp.n_ctx = std::max(4096, N + n_gen + 512); cp.n_batch = std::max(4096, N + 16); cp.n_ubatch = 512;
+    llama_context* ctx = llama_init_from_model(model, cp);
+    llama_set_embeddings_nextn(ctx, true, false);
     llama_batch b = llama_batch_init(N, 0, 1);
     for (int i = 0; i < N; ++i) { b.token[i] = toks[i]; b.pos[i] = i; b.n_seq_id[i] = 1; b.seq_id[i][0] = 0; b.logits[i] = 1; }
     b.n_tokens = N;
@@ -51,7 +63,7 @@ int main(int argc, char** argv) {
     const std::vector<int32_t> hist(toks.begin(), toks.end());
 
     q4d::ModelW w; q4d::load_model_views(model, w);
-    q4d::Decoder dec(w, 4096);
+    q4d::Decoder dec(w, max_tail);
     auto piece = [&](int t) { char pc[128] = {0}; llama_token_to_piece(vocab, t, pc, 127, 0, true); return std::string(pc); };
 
     // ---- 参考：普通贪心
@@ -64,7 +76,7 @@ int main(int argc, char** argv) {
 
     // ---- 投机
     dec.attach(ctx, N, hist);
-    q4d::Mtp mtp(w, 8192);
+    q4d::Mtp mtp(w, std::max(8192, N + n_gen + 64));
     if (const char* sv = std::getenv("Q4D_SUBVOCAB"); sv && *sv) {   // 草稿子词表：int32 小端 token id 列表
         std::vector<int32_t> ids;
         if (FILE* f = std::fopen(sv, "rb")) { int32_t v; while (std::fread(&v, 4, 1, f) == 1) ids.push_back(v); std::fclose(f); }
@@ -160,6 +172,28 @@ int main(int argc, char** argv) {
                     gout.size() / t_gpu, loop.cycles(), loop.cycles() ? (double) gout.size() / loop.cycles() : 0.0, batch);
         std::printf("gpu identical prefix: %zu / %zu (ref %zu) %s\n", gs, gn, ref.size(),
                     gs == gn && gout.size() == ref.size() ? "(GPU == GREEDY)" : "(MISMATCH)");
+    }
+    // ---- 可选：llama.cpp 自己的贪心解码作外部参考（Q4D_LLAMA_REF=1；llama 的缓存此时仍停在提示末尾）
+    if (std::getenv("Q4D_LLAMA_REF")) {
+        std::vector<int> lref; int y = first;
+        llama_batch b1 = llama_batch_init(1, 0, 1);
+        for (int i = 0; i < (int) ref.size(); ++i) {
+            lref.push_back(y);
+            if (llama_vocab_is_eog(vocab, y)) break;
+            b1.n_tokens = 1; b1.token[0] = y; b1.pos[0] = N + i; b1.n_seq_id[0] = 1; b1.seq_id[0][0] = 0; b1.logits[0] = 1;
+            if (llama_decode(ctx, b1) != 0) { std::fprintf(stderr, "llama decode failed\n"); break; }
+            const float* l = llama_get_logits_ith(ctx, 0);
+            int best = 0; for (int t = 1; t < q4d::N_VOCAB; ++t) if (l[t] > l[best]) best = t;
+            y = best;
+        }
+        size_t ls = 0; while (ls < ref.size() && ls < lref.size() && ref[ls] == lref[ls]) ++ls;
+        std::printf("llama.cpp reference: identical prefix %zu / %zu %s\n", ls, std::min(ref.size(), lref.size()),
+                    ls == std::min(ref.size(), lref.size()) ? "(ENGINE == LLAMA)" : "(ENGINE != LLAMA)");
+        if (ls < lref.size() && ls < ref.size()) {
+            std::string a, c; for (size_t i = ls; i < std::min(ls + 8, ref.size()); ++i) a += piece(ref[i]);
+            for (size_t i = ls; i < std::min(ls + 8, lref.size()); ++i) c += piece(lref[i]);
+            std::printf("  first diff at %zu: engine [%s] llama [%s]\n", ls, a.c_str(), c.c_str());
+        }
     }
     return 0;
 }
