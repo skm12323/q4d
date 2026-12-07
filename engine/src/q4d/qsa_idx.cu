@@ -3,6 +3,7 @@
 // 所有长度从设备端 pos_n 推出，便于 CUDA graph 捕获。
 #include "launch.cuh"
 #include "qsa_idx.cuh"
+#include <cstdlib>
 #include <cuda_fp16.h>
 #include <cmath>
 
@@ -185,6 +186,102 @@ __global__ void __launch_bounds__(1024) k_idx_select(const float* score, const i
     if (t == 0) *n_cells = KPOOL * ntop + ntail;
 }
 
+// 选块的基数选择版（M4 长上下文，Claude）：找出"分数降序、同分小编号优先"全序下的前 ntop 个池，按池编号升序输出。
+// 与双调排序版选中的集合完全相同，只是输出顺序不同（编号升序而不是分数降序）。1 个块 1024 线程，nv ≤ IDX_MAX_POOLS。
+__device__ __forceinline__ unsigned idx_key(float f) {
+    const unsigned u = __float_as_uint(f);
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+template <bool MultiRow>
+__global__ void __launch_bounds__(1024) k_idx_select_rs(const float* score, const int32_t* pos_n, int32_t* cells, int32_t* n_cells) {
+    pdl_sync();
+    constexpr int PER = IDX_MAX_POOLS / 1024;   // 每线程负责连续 PER 个池
+    __shared__ unsigned hist[256];
+    __shared__ unsigned s_prefix, s_krem;
+    __shared__ int wsum[32], wsum2[32];
+    const int rr = MultiRow ? blockIdx.y : 0;
+    if constexpr (MultiRow) {
+        score += rr * IDX_MAX_POOLS;
+        cells += rr * IDX_CELL_STRIDE;
+        n_cells += rr * IDX_COUNT_STRIDE;
+    }
+    const int t = threadIdx.x, lane = t & 31, w = t >> 5;
+    const int p = pos_n[0] + rr;
+    const int nv = (p + 1) / KPOOL;
+    const int ntail = (p + 1) % KPOOL;
+    const int ntop = nv < IDX_TOPK / KPOOL ? nv : IDX_TOPK / KPOOL;
+    if (nv <= IDX_TOPK / KPOOL) {
+        for (int j = t; j < nv; j += blockDim.x)
+            for (int k = 0; k < KPOOL; ++k) cells[KPOOL * j + k] = KPOOL * j + k;
+    } else {
+        unsigned key[PER];
+#pragma unroll
+        for (int i = 0; i < PER; ++i) { const int j = t * PER + i; key[i] = j < nv ? idx_key(score[j]) : 0u; }
+        // 基数选择：第 ntop 大的键
+        unsigned prefix = 0, mask = 0, krem = ntop;
+        for (int shift = 24; shift >= 0; shift -= 8) {
+            if (t < 256) hist[t] = 0;
+            __syncthreads();
+#pragma unroll
+            for (int i = 0; i < PER; ++i) {
+                const int j = t * PER + i;
+                if (j < nv && (key[i] & mask) == prefix) atomicAdd(&hist[(key[i] >> shift) & 255], 1u);
+            }
+            __syncthreads();
+            if (t == 0) {
+                unsigned acc = 0; int b = 255;
+                for (; b > 0; --b) { if (acc + hist[b] >= krem) break; acc += hist[b]; }
+                s_prefix = prefix | ((unsigned) b << shift); s_krem = krem - acc;
+            }
+            __syncthreads();
+            prefix = s_prefix; krem = s_krem; mask |= 255u << shift;
+            __syncthreads();
+        }
+        // prefix = 阈值键 T；取全部 > T 的，以及 == T 的前 krem 个（编号小优先）
+        int neq = 0;
+#pragma unroll
+        for (int i = 0; i < PER; ++i) { const int j = t * PER + i; neq += (j < nv && key[i] == prefix); }
+        // 块内排他前缀和（编号升序）
+        auto block_scan = [&](int v, int* ws) {
+            int x = v;
+#pragma unroll
+            for (int o = 1; o < 32; o <<= 1) { const int y = __shfl_up_sync(0xffffffffu, x, o); if (lane >= o) x += y; }
+            if (lane == 31) ws[w] = x;
+            __syncthreads();
+            if (w == 0) {
+                int z = ws[lane];
+#pragma unroll
+                for (int o = 1; o < 32; o <<= 1) { const int y = __shfl_up_sync(0xffffffffu, z, o); if (lane >= o) z += y; }
+                ws[lane] = z;
+            }
+            __syncthreads();
+            return x - v + (w ? ws[w - 1] : 0);
+        };
+        int eqb = block_scan(neq, wsum);
+        bool sel[PER]; int nsel = 0;
+#pragma unroll
+        for (int i = 0; i < PER; ++i) {
+            const int j = t * PER + i;
+            bool s_ = false;
+            if (j < nv) {
+                if (key[i] > prefix) s_ = true;
+                else if (key[i] == prefix) { s_ = (unsigned) eqb < krem; ++eqb; }
+            }
+            sel[i] = s_; nsel += s_;
+        }
+        int pos = block_scan(nsel, wsum2);
+#pragma unroll
+        for (int i = 0; i < PER; ++i)
+            if (sel[i]) {
+                const int j = t * PER + i;
+                for (int k = 0; k < KPOOL; ++k) cells[KPOOL * pos + k] = KPOOL * j + k;
+                ++pos;
+            }
+    }
+    if (t < ntail) cells[KPOOL * ntop + t] = p - t;
+    if (t == 0) *n_cells = KPOOL * ntop + ntail;
+}
+
 }  // namespace
 
 void idx_prep(const float* kraw, const float* qraw, const float* qnw, const float* knw, const int32_t* pos_n,
@@ -200,7 +297,9 @@ void idx_score(const float* qi, const int32_t* pos_n, const uint16_t* ibase, int
                st, qi, pos_n, ibase, n_base, itail, score);
 }
 void idx_select(const float* score, const int32_t* pos_n, int32_t* cells, int32_t* n_cells, cudaStream_t st, int rows) {
-    q4d_launch(rows > 1 ? k_idx_select<true> : k_idx_select<false>, dim3(1, rows), 1024, 0, st, score, pos_n, cells, n_cells);
+    static const bool old = [] { const char* e = std::getenv("Q4D_IDXSEL_OLD"); return e && e[0] == '1'; }();
+    if (old) { q4d_launch(rows > 1 ? k_idx_select<true> : k_idx_select<false>, dim3(1, rows), 1024, 0, st, score, pos_n, cells, n_cells); return; }
+    q4d_launch(rows > 1 ? k_idx_select_rs<true> : k_idx_select_rs<false>, dim3(1, rows), 1024, 0, st, score, pos_n, cells, n_cells);   // 基数选择（默认）
 }
 
 }  // namespace q4d
