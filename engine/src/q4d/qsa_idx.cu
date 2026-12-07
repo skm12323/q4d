@@ -223,9 +223,12 @@ __global__ void __launch_bounds__(1024) k_idx_select_rs(const float* score, cons
             if (t < 256) hist[t] = 0;
             __syncthreads();
 #pragma unroll
-            for (int i = 0; i < PER; ++i) {
+            for (int i = 0; i < PER; ++i) {   // warp 内同桶合并后每桶一次原子加（分数高位大多相同，直接加会严重冲突）
                 const int j = t * PER + i;
-                if (j < nv && (key[i] & mask) == prefix) atomicAdd(&hist[(key[i] >> shift) & 255], 1u);
+                const bool act = j < nv && (key[i] & mask) == prefix;
+                const unsigned bin = act ? (key[i] >> shift) & 255 : 256u;
+                const unsigned peers = __match_any_sync(0xffffffffu, bin);
+                if (act && (__ffs(peers) - 1) == lane) atomicAdd(&hist[bin], (unsigned) __popc(peers));
             }
             __syncthreads();
             if (t == 0) {
@@ -292,7 +295,7 @@ void idx_prep(const float* kraw, const float* qraw, const float* qnw, const floa
 void idx_score(const float* qi, const int32_t* pos_n, const uint16_t* ibase, int n_base, const uint16_t* itail, int max_pools,
                float* score, cudaStream_t st, int rows) {
     int blocks = (max_pools + 7) / 8;
-    if (rows > 1 && blocks > 64) blocks = 64;   // Limit empty CTAs on the all-cells path.
+    // 多行原来限制 64 块（全选路径时少些空块），96K 上下文时 2.4 万个池只有 64 块在扫（10 层 269 µs）。空块提前退出，代价很小。
     q4d_launch(rows > 1 ? k_idx_score<true> : k_idx_score<false>, dim3(blocks, rows), 256, 0,
                st, qi, pos_n, ibase, n_base, itail, score);
 }
