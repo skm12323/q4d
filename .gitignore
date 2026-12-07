@@ -7,3 +7,4 @@ models/
 *.ncu-rep
 scripts/remote.env
 __pycache__/
+server-backup/
