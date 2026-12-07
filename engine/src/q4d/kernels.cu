@@ -972,6 +972,114 @@ __global__ void __launch_bounds__(256) k_qsa_attn(const float* qn, const uint16_
     if (qo) quant_warp_q8_1(ov, qo + (h * HEAD_DIM + t) / 32);
 }
 
+// ---- QSA 注意力 flash-decoding 版（M4 长上下文，Claude）：cell 列表按 QCH 个一段切分，块 (段, KV 头, 行) 同时算该 KV 头的
+// 8 个查询头（K/V 每段只读一次），写局部 (m, l, acc[256])；合并 kernel 求 o = Σ acc·e^{m-M} / Σ l·e^{m-M} 并做门控与量化。
+// 分段只取决于该行的 cell 列表 -> T=1 与验证第 r 行逐位相同（投机 == 贪心）。与旧 kernel 求和顺序不同（不逐位）。
+constexpr int QCH = 32, QNCH = (QSA_MAXC + QCH - 1) / QCH, QGQ = N_HEAD / N_HEAD_KV;
+constexpr int QPART = HEAD_DIM + 2;   // acc[256], m, l
+__device__ float g_qsa_part[6 * QNCH * N_HEAD * QPART];   // 最多 6 行
+template <bool MultiRow>
+__global__ void __launch_bounds__(256) k_qsa_part(const float* qn, const uint16_t* kb, const uint16_t* vb, int n_base,
+                                                  const uint16_t* kt, const uint16_t* vt, const int32_t* cells,
+                                                  const int32_t* n_cells) {
+    const int rr = MultiRow ? blockIdx.z : 0;
+    pdl_sync();
+    if constexpr (MultiRow) {
+        qn += rr * (N_HEAD * HEAD_DIM);
+        cells += rr * IDX_CELL_STRIDE;
+        n_cells += rr * IDX_COUNT_STRIDE;
+    }
+    const int ch = blockIdx.x, kv = blockIdx.y, t = threadIdx.x, lane = t & 31, w = t >> 5;
+    const int n = *n_cells, c0 = ch * QCH;
+    if (c0 >= n) return;
+    const int cnt = min(QCH, n - c0);
+    __shared__ float q[QGQ][HEAD_DIM];
+    __shared__ __align__(16) uint16_t kvs[QCH][HEAD_DIM];
+    __shared__ float sp[QGQ][QCH];
+    __shared__ float sm[QGQ], sl[QGQ];
+#pragma unroll
+    for (int h = 0; h < QGQ; ++h) q[h][t] = qn[(kv * QGQ + h) * HEAD_DIM + t];
+    // K 段搬进共享内存（每 cell 256 个 f16 = 32 个 uint4）
+    for (int i = t; i < cnt * (HEAD_DIM / 8); i += 256) {
+        const int j = i / (HEAD_DIM / 8), c = i % (HEAD_DIM / 8);
+        const int cc = cells[c0 + j];
+        const uint16_t* kr = (cc < n_base ? kb + (size_t) cc * 512 : kt + (size_t) (cc - n_base) * 512) + kv * HEAD_DIM;
+        *(uint4*) &kvs[j][c * 8] = *(const uint4*) (kr + c * 8);
+    }
+    __syncthreads();
+    // 打分：warp w = 查询头 w，逐 cell 整 warp 点积（与旧 kernel 同样的 lane 分工与蝶形）
+    for (int j = 0; j < cnt; ++j) {
+        float s = 0.f;
+        for (int i = lane; i < HEAD_DIM; i += 32) s += q[w][i] * __half2float(__ushort_as_half(kvs[j][i]));
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) s += __shfl_xor_sync(0xffffffffu, s, off);
+        if (lane == 0) sp[w][j] = s * (1.f / 16.f);
+    }
+    __syncwarp();
+    {   // 段内 softmax：lane j = cell j
+        const float sv = lane < cnt ? sp[w][lane] : -INFINITY;
+        float m = sv;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, off));
+        const float e = lane < cnt ? expf(sv - m) : 0.f;
+        float l = e;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) l += __shfl_xor_sync(0xffffffffu, l, off);
+        sp[w][lane] = e;
+        if (lane == 0) { sm[w] = m; sl[w] = l; }
+    }
+    __syncthreads();
+    // V 段搬进共享内存（复用 K 的缓冲）
+    for (int i = t; i < cnt * (HEAD_DIM / 8); i += 256) {
+        const int j = i / (HEAD_DIM / 8), c = i % (HEAD_DIM / 8);
+        const int cc = cells[c0 + j];
+        const uint16_t* vr = (cc < n_base ? vb + (size_t) cc * 512 : vt + (size_t) (cc - n_base) * 512) + kv * HEAD_DIM;
+        *(uint4*) &kvs[j][c * 8] = *(const uint4*) (vr + c * 8);
+    }
+    __syncthreads();
+    float acc[QGQ] = {};
+    for (int j = 0; j < cnt; ++j) {
+        const float v = __half2float(__ushort_as_half(kvs[j][t]));
+#pragma unroll
+        for (int h = 0; h < QGQ; ++h) acc[h] += sp[h][j] * v;
+    }
+    float* part = g_qsa_part + ((size_t) (rr * QNCH + ch) * N_HEAD + kv * QGQ) * QPART;
+#pragma unroll
+    for (int h = 0; h < QGQ; ++h) {
+        part[h * QPART + t] = acc[h];
+        if (t == 0) { part[h * QPART + HEAD_DIM] = sm[h]; part[h * QPART + HEAD_DIM + 1] = sl[h]; }
+    }
+}
+template <bool MultiRow>
+__global__ void __launch_bounds__(256) k_qsa_combine(const int32_t* n_cells, const float* gate, float* o, float* opre, Q8_1Block* qo) {
+    const int rr = MultiRow ? blockIdx.y : 0;
+    pdl_sync();
+    if constexpr (MultiRow) {
+        const int off = rr * (N_HEAD * HEAD_DIM);
+        gate += off; o += off;
+        n_cells += rr * IDX_COUNT_STRIDE;
+        if (opre) opre += off;
+        if (qo) qo += off / 32;
+    }
+    const int h = blockIdx.x, t = threadIdx.x;
+    const int nch = (*n_cells + QCH - 1) / QCH;
+    const float* base = g_qsa_part + ((size_t) rr * QNCH * N_HEAD + h) * QPART;
+    float M = -INFINITY;
+    for (int c = 0; c < nch; ++c) M = fmaxf(M, base[(size_t) c * N_HEAD * QPART + HEAD_DIM]);
+    float L = 0.f, O = 0.f;
+    for (int c = 0; c < nch; ++c) {
+        const float* pc = base + (size_t) c * N_HEAD * QPART;
+        const float sc = expf(pc[HEAD_DIM] - M);
+        L += pc[HEAD_DIM + 1] * sc;
+        O += pc[t] * sc;
+    }
+    const float r = O / L;
+    if (opre) opre[h * HEAD_DIM + t] = r;
+    const float ov = r * sigm(gate[h * HEAD_DIM + t]);
+    o[h * HEAD_DIM + t] = ov;
+    if (qo) quant_warp_q8_1(ov, qo + (h * HEAD_DIM + t) / 32);
+}
+
 // ---------------------------------------------------------------- MoE
 // top-8（M4 P2a）：按排名一次求出。rank(e) = #{j: p[j] > p[e] 或 (p[j] == p[e] 且 j < e)}，排名 < 8 的写到第 rank 位。
 // 与原来 8 轮"取最大、并列取小号"的结果完全相同（同样的全序），但只要一次同步。
@@ -1580,6 +1688,14 @@ void qsa_prep(const float* qg, const float* k, const float* v, const float* qnw,
 void qsa_attn(const float* qn, const uint16_t* kb, const uint16_t* vb, int n_base, const uint16_t* kt, const uint16_t* vt,
               const int32_t* cells, const int32_t* n_cells, const float* gate, float* o, cudaStream_t st, float* opre,
               Q8_1Block* qo, int rows) {
+    static const bool old = [] { const char* e = std::getenv("Q4D_QSA_OLD"); return e && e[0] == '1'; }();
+    if (!old && rows <= 6) {   // flash-decoding 版（默认）
+        q4d_launch(rows > 1 ? k_qsa_part<true> : k_qsa_part<false>, dim3(QNCH, N_HEAD_KV, rows), 256, 0,
+                   st, qn, kb, vb, n_base, kt, vt, cells, n_cells);
+        q4d_launch(rows > 1 ? k_qsa_combine<true> : k_qsa_combine<false>, dim3(N_HEAD, rows), 256, 0,
+                   st, (const int32_t*) n_cells, gate, o, opre, qo);
+        return;
+    }
     q4d_launch(rows > 1 ? k_qsa_attn<true> : k_qsa_attn<false>, dim3(N_HEAD, rows), 256, 0,
                st, qn, kb, vb, n_base, kt, vt, cells, n_cells, gate, o, opre, qo);
 }
