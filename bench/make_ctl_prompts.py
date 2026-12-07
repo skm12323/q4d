@@ -19,8 +19,8 @@ assert len(filler) > 96000 * CPT, len(filler)
 
 def rd(p, n): return open(p, encoding="utf-8", errors="ignore").read()[:n]
 tails = {
-    "code": ("\n\n===== src/llama-sampling.cpp (excerpt) =====\n" + rd(f"{L}/src/llama-sampling.cpp", 4500) +
-             "\n\nExplain what the code in the last excerpt (src/llama-sampling.cpp) does, in about 150 words, "
+    "code": ("\n\n===== src/llama-sampler.cpp (excerpt) =====\n" + rd(f"{L}/src/llama-sampler.cpp", 4500) +
+             "\n\nExplain what the code in the last excerpt (src/llama-sampler.cpp) does, in about 150 words, "
              "then rewrite its core idea as a short Python function."),
     "prose": ("\n\n===== README.md (excerpt) =====\n" + rd(f"{L}/README.md", 4500) +
               "\n\nSummarize the README excerpt above for a new user in about 200 words, as a short guide."),
