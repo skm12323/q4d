@@ -41,11 +41,25 @@ def main():
     ap.add_argument("--runs", type=int, default=5)
     ap.add_argument("--n", type=int, default=256)
     ap.add_argument("--tag", required=True)
+    ap.add_argument("--files", default="", help="长提示：逗号分隔的文件路径（每个文件 = 一条提示），每条按 runs 次取中位数")
     ap.add_argument("--set", default="std", choices=["std", "adapt"],
                     help="std = 3 条固定提示；adapt = bench/prompts/adapt_{code,prose,zh}.txt 的 24 条（每类按总 token / 总时间汇总）")
     a = ap.parse_args()
     one(a.url, "Say hi.", 8)  # warm-up
     res = {}
+    if a.files:
+        for f in a.files.split(","):
+            p = open(f, encoding="utf-8").read()
+            xs = [one(a.url, p, a.n) for _ in range(a.runs)]
+            med = statistics.median(x[0] for x in xs)
+            name = pathlib.Path(f).stem
+            res[name] = {"median_tps": med, "runs": [x[0] for x in xs]}
+            print(f"{name:10s} median {med:7.1f} tok/s  " + " ".join(f"{x[0]:.1f}" for x in xs))
+        out = pathlib.Path(__file__).parent / "results" / f"{datetime.date.today()}-{a.tag}-long.json"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps({"tag": a.tag, "n": a.n, "results": res}, indent=1))
+        print("saved", out)
+        return
     if a.set == "adapt":
         for cls in ("code", "prose", "zh"):
             ps = [l.strip() for l in open(pathlib.Path(__file__).parent / "prompts" / f"adapt_{cls}.txt", encoding="utf-8") if l.strip()]

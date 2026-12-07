@@ -10,12 +10,13 @@ BIN="$HOME/src/llama.cpp/build/bin"
 PY="$HOME/venv/bin/python"
 run() {  # tag, extra args...
   local tag="$1"; shift
-  "$BIN/llama-server" -m "$M" -fa on -ngl 999 -ot per_layer_token_embd=CPU -c 32768 -np 1 \
+  "$BIN/llama-server" -m "$M" -fa on -ngl 999 -ot per_layer_token_embd=CPU -c ${CTX:-32768} -np 1 \
       --port 8080 --no-mmproj "$@" > "$HOME/logs/llama-server-$tag.log" 2>&1 &
   local pid=$!
   for _ in $(seq 120); do curl -sf localhost:8080/health >/dev/null && break; sleep 2; done
   "$PY" "$HERE/server_decode.py" --url http://127.0.0.1:8080 --runs 5 --n 256 --tag "llamacpp-$Q$SUF-$tag"
   [ -n "${ADAPT24:-}" ] && "$PY" "$HERE/server_decode.py" --url http://127.0.0.1:8080 --runs 1 --n 256 --set adapt --tag "llamacpp-$Q$SUF-$tag"
+  [ -n "${LONGFILES:-}" ] && "$PY" "$HERE/server_decode.py" --url http://127.0.0.1:8080 --runs 2 --n 256 --files "$LONGFILES" --tag "llamacpp-$Q$SUF-$tag"
   kill $pid; wait $pid 2>/dev/null
 }
 ARMS=${ARMS:-"raw mtp1 mtp2"}

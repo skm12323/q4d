@@ -44,6 +44,7 @@ run() {  # arm
     sleep 3
     '$PY' '$HERE/server_decode.py' --url http://127.0.0.1:18080 --runs 5 --n 256 --tag '$TAG-$arm'
     [ -n \"${ADAPT24:-}\" ] && '$PY' '$HERE/server_decode.py' --url http://127.0.0.1:18080 --runs 1 --n 256 --set adapt --tag '$TAG-$arm'
+    [ -n \"${LONGFILES:-}\" ] && '$PY' '$HERE/server_decode.py' --url http://127.0.0.1:18080 --runs 2 --n 256 --files '${LONGFILES:-}' --tag '$TAG-$arm'
     kill \$pid; wait \$pid 2>/dev/null; sleep 3
     pkill -f '[S]trata-main/build-q4lite/strata' ; sleep 2   # 引擎子进程兜底
     nvidia-smi --query-compute-apps=pid --format=csv,noheader | grep -q . && echo 'WARN: GPU procs left'
