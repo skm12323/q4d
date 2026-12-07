@@ -9,6 +9,7 @@
 #include "ggml-cuda.h"
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -172,6 +173,39 @@ int main(int argc, char** argv) {
                     gout.size() / t_gpu, loop.cycles(), loop.cycles() ? (double) gout.size() / loop.cycles() : 0.0, batch);
         std::printf("gpu identical prefix: %zu / %zu (ref %zu) %s\n", gs, gn, ref.size(),
                     gs == gn && gout.size() == ref.size() ? "(GPU == GREEDY)" : "(MISMATCH)");
+    }
+    // ---- 可选：第一步 logits 对比（Q4D_LOGIT_CMP=k：比较第 k 个生成位置，k 之前沿用引擎的贪心 token 走到同一位置）
+    if (const char* lc = std::getenv("Q4D_LOGIT_CMP")) {
+        const int K = std::atoi(lc) < 1 ? 1 : std::atoi(lc);
+        dec.attach(ctx, N, hist);
+        std::vector<float> le(q4d::N_VOCAB), ll(q4d::N_VOCAB);
+        // 引擎：喂 ref[0..K-1]，取最后一步 logits
+        for (int i = 0; i < K && i < (int) ref.size(); ++i) dec.step(ref[i]);
+        Q4D_CK(cudaDeviceSynchronize());
+        Q4D_CK(cudaMemcpy(le.data(), dec.logits_dev(), q4d::N_VOCAB * 4, cudaMemcpyDeviceToHost));
+        llama_batch b2 = llama_batch_init(1, 0, 1);
+        for (int i = 0; i < K && i < (int) ref.size(); ++i) {
+            b2.n_tokens = 1; b2.token[0] = ref[i]; b2.pos[0] = N + i; b2.n_seq_id[0] = 1; b2.seq_id[0][0] = 0; b2.logits[0] = 1;
+            llama_decode(ctx, b2);
+        }
+        std::copy(llama_get_logits_ith(ctx, 0), llama_get_logits_ith(ctx, 0) + q4d::N_VOCAB, ll.begin());
+        llama_memory_seq_rm(llama_get_memory(ctx), 0, N, -1);   // 还原 llama 缓存到提示末尾
+        auto top = [&](const std::vector<float>& v) { std::vector<int> id(v.size()); for (size_t i = 0; i < id.size(); ++i) id[i] = (int) i;
+            std::partial_sort(id.begin(), id.begin() + 5, id.end(), [&](int a, int b) { return v[a] > v[b]; }); id.resize(5); return id; };
+        auto softmax_lp = [&](const std::vector<float>& v) { double m = *std::max_element(v.begin(), v.end()), z = 0; for (float x : v) z += std::exp(x - m); return std::pair<double,double>(m, std::log(z)); };
+        const auto [me, ze] = softmax_lp(le); const auto [ml, zl] = softmax_lp(ll);
+        double kl = 0, maxd = 0;
+        for (int t = 0; t < q4d::N_VOCAB; ++t) {
+            const double pl = std::exp(ll[t] - ml - zl), lpe = le[t] - me - ze, lpl = ll[t] - ml - zl;
+            kl += pl * (lpl - lpe); maxd = std::max(maxd, (double) std::fabs(le[t] - ll[t]));
+        }
+        std::printf("logit cmp at gen pos %d: KL(llama||engine) %.3e, max |dlogit| %.4f\n", K, kl, maxd);
+        for (int which = 0; which < 2; ++which) {
+            const auto& v = which ? ll : le; const double m = which ? ml : me, z = which ? zl : ze;
+            std::printf("  %s top5:", which ? "llama " : "engine");
+            for (int id : top(v)) std::printf(" [%s] %.4f", piece(id).c_str(), std::exp(v[id] - m - z));
+            std::printf("\n");
+        }
     }
     // ---- 可选：llama.cpp 自己的贪心解码作外部参考（Q4D_LLAMA_REF=1；llama 的缓存此时仍停在提示末尾）
     if (std::getenv("Q4D_LLAMA_REF")) {
