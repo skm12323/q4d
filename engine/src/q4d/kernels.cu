@@ -972,6 +972,146 @@ __global__ void __launch_bounds__(256) k_qsa_attn(const float* qn, const uint16_
     if (qo) quant_warp_q8_1(ov, qo + (h * HEAD_DIM + t) / 32);
 }
 
+constexpr int QSA_GQA_HEADS = N_HEAD / N_HEAD_KV;
+constexpr int QSA_SPLIT_CELLS = 32;
+constexpr int QSA_MAX_SPLITS = (QSA_MAXC + QSA_SPLIT_CELLS - 1) / QSA_SPLIT_CELLS;
+constexpr int QSA_SPLIT_THREADS = 256;
+constexpr int QSA_MERGE_THREADS = 128;
+static_assert(QSA_GQA_HEADS == QSA_SPLIT_THREADS / 32 && HEAD_DIM == 8 * 32);
+static_assert(512 / 16 <= QSA_MAX_SPLITS && 128 / 8 <= QSA_MAX_SPLITS);
+static_assert(QSA_MAX_SPLITS <= QSA_MERGE_THREADS);
+
+struct alignas(128) QsaHeadPartials {
+    float acc[QSA_MAX_SPLITS][HEAD_DIM];
+    float2 ml[QSA_MAX_SPLITS];
+};
+
+// Short rows use smaller splits to keep more SMs busy. Both kernels use the
+// same boundaries for a given cell count, including rows in a mixed batch.
+__device__ __forceinline__ int qsa_split_size(int n) {
+    return n <= 128 ? 8 : n <= 512 ? 16 : QSA_SPLIT_CELLS;
+}
+
+__device__ __forceinline__ float4 qsa_unpack_half4(uint32_t lo, uint32_t hi) {
+    return make_float4(__half2float(__ushort_as_half(static_cast<uint16_t>(lo))),
+                       __half2float(__ushort_as_half(static_cast<uint16_t>(lo >> 16))),
+                       __half2float(__ushort_as_half(static_cast<uint16_t>(hi))),
+                       __half2float(__ushort_as_half(static_cast<uint16_t>(hi >> 16))));
+}
+
+__global__ void __launch_bounds__(QSA_SPLIT_THREADS, 2) k_qsa_attn_split(
+        const float* qn, const uint16_t* kb, const uint16_t* vb, int n_base,
+        const uint16_t* kt, const uint16_t* vt, const int32_t* cells, const int32_t* n_cells, QsaHeadPartials* partials) {
+    pdl_sync();
+    const int row = blockIdx.y, split = blockIdx.x / N_HEAD_KV, kv = blockIdx.x % N_HEAD_KV;
+    const int total = n_cells[row * IDX_COUNT_STRIDE];
+    const int split_size = qsa_split_size(total);
+    const int first = split * split_size;
+    if (first >= total) return;
+    const int n = min(split_size, total - first);
+    cells += row * IDX_CELL_STRIDE + first;
+    const int first_head = row * N_HEAD + kv * QSA_GQA_HEADS;
+    partials += first_head;
+
+    constexpr int Q_VECS = HEAD_DIM / 4;
+    __shared__ float4 query[QSA_GQA_HEADS][Q_VECS];
+    __shared__ __align__(16) uint16_t value[QSA_SPLIT_CELLS][HEAD_DIM];
+    __shared__ float score[QSA_GQA_HEADS][QSA_SPLIT_CELLS];
+    __shared__ __align__(16) float weight[QSA_SPLIT_CELLS][QSA_GQA_HEADS];
+    const int t = threadIdx.x, lane = t % 32, warp = t / 32;
+    const float4* q = reinterpret_cast<const float4*>(qn + first_head * HEAD_DIM);
+    for (int i = t; i < QSA_GQA_HEADS * Q_VECS; i += QSA_SPLIT_THREADS)
+        query[i / Q_VECS][i % Q_VECS] = q[i];
+    __syncthreads();
+
+    // One warp loads a cell's K into registers and stages its V in shared
+    // memory. The eight query heads reuse both loads.
+    for (int c = warp; c < n; c += QSA_GQA_HEADS) {
+        const int cell = cells[c];
+        const bool base = cell < n_base;
+        const size_t offset = (size_t) (base ? cell : cell - n_base) * (N_HEAD_KV * HEAD_DIM) + kv * HEAD_DIM;
+        const uint4 k = reinterpret_cast<const uint4*>((base ? kb : kt) + offset)[lane];
+        reinterpret_cast<uint4*>(value[c])[lane] = reinterpret_cast<const uint4*>((base ? vb : vt) + offset)[lane];
+        const float4 k0 = qsa_unpack_half4(k.x, k.y);
+        const float4 k1 = qsa_unpack_half4(k.z, k.w);
+#pragma unroll
+        for (int h = 0; h < QSA_GQA_HEADS; ++h) {
+            const float4 q0 = query[h][2 * lane], q1 = query[h][2 * lane + 1];
+            float s0 = q0.x * k0.x, s1 = q1.x * k1.x;
+            s0 = fmaf(q0.y, k0.y, s0); s1 = fmaf(q1.y, k1.y, s1);
+            s0 = fmaf(q0.z, k0.z, s0); s1 = fmaf(q1.z, k1.z, s1);
+            s0 = fmaf(q0.w, k0.w, s0); s1 = fmaf(q1.w, k1.w, s1);
+            const float dot = warp_sum(s0 + s1);
+            if (lane == 0) score[h][c] = dot * (1.f / 16.f);
+        }
+    }
+    __syncthreads();
+
+    // One warp per head computes the local softmax statistics.
+    const float s = lane < n ? score[warp][lane] : -INFINITY;
+    float m = s;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, off));
+    const float e = lane < n ? expf(s - m) : 0.f;
+    const float l = warp_sum(e);
+    if (lane < n) weight[lane][warp] = e;
+    if (lane == 0) partials[warp].ml[split] = make_float2(m, l);
+    __syncthreads();
+
+    // A thread owns one output dimension and reuses each V across all heads.
+    float acc[QSA_GQA_HEADS] = {};
+    for (int c = 0; c < n; ++c) {
+        const float v = __half2float(__ushort_as_half(value[c][t]));
+#pragma unroll
+        for (int h = 0; h < QSA_GQA_HEADS; h += 4) {
+            const float4 w = reinterpret_cast<const float4*>(weight[c])[h / 4];
+            acc[h] = fmaf(w.x, v, acc[h]);
+            acc[h + 1] = fmaf(w.y, v, acc[h + 1]);
+            acc[h + 2] = fmaf(w.z, v, acc[h + 2]);
+            acc[h + 3] = fmaf(w.w, v, acc[h + 3]);
+        }
+    }
+#pragma unroll
+    for (int h = 0; h < QSA_GQA_HEADS; ++h) partials[h].acc[split][t] = acc[h];
+}
+
+__global__ void __launch_bounds__(QSA_MERGE_THREADS) k_qsa_attn_merge(
+        const QsaHeadPartials* partials, const int32_t* n_cells, const float* gate, float* o, float* opre, Q8_1Block* qo) {
+    pdl_sync();
+    constexpr int WARPS = QSA_MERGE_THREADS / 32;
+    constexpr int HEAD_BLOCKS = HEAD_DIM / 32;
+    const int row = blockIdx.y, head = row * N_HEAD + blockIdx.x / HEAD_BLOCKS;
+    const int t = threadIdx.x, lane = t % 32, warp = t / 32;
+    const int dim = (blockIdx.x % HEAD_BLOCKS) * 32 + lane;
+    const int total = n_cells[row * IDX_COUNT_STRIDE], split_size = qsa_split_size(total);
+    const int splits = (total + split_size - 1) / split_size;
+    const QsaHeadPartials& p = partials[head];
+    // Rescale every partial numerator and normalizer to the row's maximum.
+    const float2 ml = t < splits ? p.ml[t] : make_float2(-INFINITY, 0.f);
+    const float m = block_max(ml.x);
+    const float scale = t < splits ? expf(ml.x - m) : 0.f;
+    const float l = block_sum(scale * ml.y);
+
+    __shared__ float scales[QSA_MAX_SPLITS];
+    __shared__ float numerator[WARPS][32];
+    if (t < splits) scales[t] = scale;
+    __syncthreads();
+    float acc = 0.f;
+    for (int i = warp; i < splits; i += WARPS) acc = fmaf(scales[i], p.acc[i][dim], acc);
+    numerator[warp][lane] = acc;
+    __syncthreads();
+    if (warp == 0) {
+#pragma unroll
+        for (int i = 1; i < WARPS; ++i) acc += numerator[i][lane];
+        const float pre = acc / l;
+        const int out = head * HEAD_DIM + dim;
+        if (opre) opre[out] = pre;
+        const float ov = pre * sigm(gate[out]);
+        o[out] = ov;
+        if (qo) quant_warp_q8_1(ov, qo + out / 32);
+    }
+}
+
 // ---------------------------------------------------------------- MoE
 // top-8（M4 P2a）：按排名一次求出。rank(e) = #{j: p[j] > p[e] 或 (p[j] == p[e] 且 j < e)}，排名 < 8 的写到第 rank 位。
 // 与原来 8 轮"取最大、并列取小号"的结果完全相同（同样的全序），但只要一次同步。
@@ -1577,11 +1717,25 @@ void qsa_prep(const float* qg, const float* k, const float* v, const float* qnw,
     q4d_launch(rows > 1 ? k_qsa_prep<true> : k_qsa_prep<false>, dim3(N_HEAD + N_HEAD_KV, rows), HEAD_DIM, 0,
                st, qg, k, v, qnw, knw, pos_n, qn, gate, kd, vd, kf);
 }
+size_t qsa_attn_workspace_bytes(int rows) { return (size_t) rows * N_HEAD * sizeof(QsaHeadPartials); }
+
 void qsa_attn(const float* qn, const uint16_t* kb, const uint16_t* vb, int n_base, const uint16_t* kt, const uint16_t* vt,
-              const int32_t* cells, const int32_t* n_cells, const float* gate, float* o, cudaStream_t st, float* opre,
-              Q8_1Block* qo, int rows) {
-    q4d_launch(rows > 1 ? k_qsa_attn<true> : k_qsa_attn<false>, dim3(N_HEAD, rows), 256, 0,
-               st, qn, kb, vb, n_base, kt, vt, cells, n_cells, gate, o, opre, qo);
+              const int32_t* cells, const int32_t* n_cells, const float* gate, float* o, void* workspace,
+              cudaStream_t st, float* opre, Q8_1Block* qo, int rows) {
+    static const bool old = [] {
+        const char* e = std::getenv("Q4D_QSA_OLD");
+        return e && std::strcmp(e, "1") == 0;
+    }();
+    if (old) {
+        q4d_launch(rows > 1 ? k_qsa_attn<true> : k_qsa_attn<false>, dim3(N_HEAD, rows), 256, 0,
+                   st, qn, kb, vb, n_base, kt, vt, cells, n_cells, gate, o, opre, qo);
+        return;
+    }
+    auto* partials = static_cast<QsaHeadPartials*>(workspace);
+    q4d_launch(k_qsa_attn_split, dim3(QSA_MAX_SPLITS * N_HEAD_KV, rows), QSA_SPLIT_THREADS, 0,
+               st, qn, kb, vb, n_base, kt, vt, cells, n_cells, partials);
+    q4d_launch(k_qsa_attn_merge, dim3(N_HEAD * (HEAD_DIM / 32), rows), QSA_MERGE_THREADS, 0,
+               st, partials, n_cells, gate, o, opre, qo);
 }
 template <bool CommitState> __global__ void k_advance(int32_t* p) {
     pdl_sync();

@@ -139,7 +139,7 @@ void Decoder::verify_forward(int T) {
             idx_select(v_score_, d_posn_, v_cells_, v_ncells_, st_, T);
             qsa_prep(v_qg_, v_k_, v_vv_, L.q_norm, L.k_norm, d_posn_, v_qn_, v_agate_, tail_k_[il], tail_v_[il], st_, nullptr, T);
             qsa_attn(v_qn_, kv_k_[il], kv_v_[il], n_base_, tail_k_[il], tail_v_[il], v_cells_, v_ncells_,
-                     v_agate_, v_o_, st_, nullptr, v_qo_, T);
+                     v_agate_, v_o_, d_qsa_workspace_, st_, nullptr, v_qo_, T);
         }
         gemv2(jv_out_[il], T, st_);
         HcRows rc; rc.n = T; rc.R = SR; rc.y = SY; rc.ye = SYE; rc.shg = 8; rc.v = SV; rc.ss = SSS; rc.xw = SR;

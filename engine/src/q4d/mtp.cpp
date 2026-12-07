@@ -18,6 +18,7 @@ Mtp::Mtp(const ModelW& w, int max_ctx) : w_(w), m_(w.mtp), max_ctx_(max_ctx) {
     Q4D_CK(cudaStreamCreateWithFlags(&st_, cudaStreamNonBlocking));
     Q4D_CK(cudaMalloc(&kv_k_, (size_t) max_ctx * 512 * 2)); Q4D_CK(cudaMalloc(&kv_v_, (size_t) max_ctx * 512 * 2));
     Q4D_CK(cudaMalloc(&idx_, (size_t) max_ctx * 256 * 2));
+    Q4D_CK(cudaMalloc(&d_qsa_workspace_, qsa_attn_workspace_bytes(1)));
     Q4D_CK(cudaMalloc(&d_posn_, 8)); set_pos(0);
     Q4D_CK(cudaMallocHost(&h_e_, N_EMBD * 4)); Q4D_CK(cudaMallocHost(&h_tok_, 4));
     d_e_ = dz(N_EMBD); d_h_ = dz(HC * N_EMBD); d_X_ = dz(HC * 2 * N_EMBD); d_R_ = dz(HC * N_EMBD); d_xw_ = dz(HC * N_EMBD);
@@ -97,6 +98,7 @@ void Mtp::set_subvocab(const std::vector<int32_t>& ids) {
 Mtp::~Mtp() {
     if (g_head_) cudaGraphExecDestroy(g_head_);
     if (g_nohead_) cudaGraphExecDestroy(g_nohead_);
+    cudaFree(d_qsa_workspace_);
     cudaStreamDestroy(st_);
 }
 
@@ -136,7 +138,8 @@ void Mtp::forward(bool with_head) {
     idx_score(d_qi_, d_posn_, nullptr, 0, idx_, max_ctx_ / KPOOL, d_score_, st_);
     idx_select(d_score_, d_posn_, d_cells_, d_ncells_, st_);
     qsa_prep(d_qg_, d_k_, d_vv_, L.q_norm, L.k_norm, d_posn_, d_qn_, d_agate_, kv_k_, kv_v_, st_);
-    qsa_attn(d_qn_, nullptr, nullptr, 0, kv_k_, kv_v_, d_cells_, d_ncells_, d_agate_, d_o_, st_, nullptr, q_o_);
+    qsa_attn(d_qn_, nullptr, nullptr, 0, kv_k_, kv_v_, d_cells_, d_ncells_,
+             d_agate_, d_o_, d_qsa_workspace_, st_, nullptr, q_o_);
     run_b2(b_out_, 1);
     hc_combine_ss(d_R_, d_y_, nullptr, nullptr, d_v_, d_ss_ + 32, L.hc_ffn.norm, d_xw_, st_);
     hc_mix(L.hc_ffn, false, 1);

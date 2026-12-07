@@ -108,6 +108,7 @@ private:
     uint16_t* idx_tail_[N_LAYER] = {};
     float *d_kraw_, *d_qraw_, *d_qi_, *d_score_;
     int32_t *d_cells_, *d_ncells_;
+    void* d_qsa_workspace_ = nullptr;
     int n_base_ = 0, n_tail_ = 0;
     std::vector<int32_t> hist_;
     // 激活

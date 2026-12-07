@@ -50,6 +50,7 @@ Decoder::Decoder(const ModelW& w, int max_tail) : w_(w), max_tail_(max_tail) {
     d_kraw_ = dalloc(IDX_DIM); d_qraw_ = dalloc(IDX_HEADS * IDX_DIM); d_qi_ = dalloc(IDX_HEADS * IDX_DIM);
     d_score_ = dalloc(IDX_MAX_POOLS);
     Q4D_CK(cudaMalloc(&d_cells_, (IDX_TOPK + KPOOL) * 4)); Q4D_CK(cudaMalloc(&d_ncells_, 4));
+    Q4D_CK(cudaMalloc(&d_qsa_workspace_, qsa_attn_workspace_bytes(VMAX)));
     d_R_ = dalloc(HC * N_EMBD); d_xn_ = dalloc(HC * N_EMBD); d_v_ = dalloc(512); d_lo_ = dalloc(HC_LR);
     d_inj_ = dalloc(HC); d_gate_ = dalloc(HC * N_EMBD); d_mixed_ = dalloc(N_EMBD); d_y_ = dalloc(N_EMBD);
     d_qkvz_ = dalloc(GDN_QKV + GDN_INNER); d_ba_ = dalloc(64); d_c_ = dalloc(GDN_QKV); d_beta_ = dalloc(GDN_HV);
@@ -171,6 +172,7 @@ Decoder::~Decoder() {
     }
     cudaFree(d_ple_hist_);
     cudaFree(d_posn_);
+    cudaFree(d_qsa_workspace_);
     cudaStreamDestroy(st_);
 }
 
@@ -310,8 +312,8 @@ void Decoder::layer(int il) {
         emit("Qcur" + sfx, d_qn_, N_HEAD * HEAD_DIM);
         emit("Kcur" + sfx, d_on_, N_HEAD_KV * HEAD_DIM);
         emit("Vcur" + sfx, d_vv_, N_HEAD_KV * HEAD_DIM);
-        qsa_attn(d_qn_, kv_k_[il], kv_v_[il], n_base_, tail_k_[il], tail_v_[il], d_cells_, d_ncells_, d_agate_, d_o_, st_,
-                 on_tensor ? d_on_ : nullptr, gemv_emulate_q8() ? nullptr : qx_o_);
+        qsa_attn(d_qn_, kv_k_[il], kv_v_[il], n_base_, tail_k_[il], tail_v_[il], d_cells_, d_ncells_,
+                 d_agate_, d_o_, d_qsa_workspace_, st_, on_tensor ? d_on_ : nullptr, gemv_emulate_q8() ? nullptr : qx_o_);
         emit("kqv_out" + sfx, d_on_, N_HEAD * HEAD_DIM);
         if (gemv_emulate_q8()) { GemvArgs d; d.w = L.attn_out; d.x = d_o_; d.y = d_y_; gemv(d, st_); }
         else gemv2(j2_out_[il], 1, st_);

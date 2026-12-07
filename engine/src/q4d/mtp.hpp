@@ -42,6 +42,7 @@ private:
     cudaGraphExec_t g_head_ = nullptr, g_nohead_ = nullptr;
     uint16_t *kv_k_ = nullptr, *kv_v_ = nullptr, *idx_ = nullptr;
     int32_t* d_posn_ = nullptr;
+    void* d_qsa_workspace_ = nullptr;
     float *h_e_ = nullptr; int32_t* h_tok_ = nullptr;           // pinned
     float *d_e_, *d_h_, *d_X_, *d_R_, *d_xw_, *d_xn_, *d_ss_, *d_v_, *d_lo_, *d_gate_, *d_mixed_, *d_y_;
     float *d_qg_, *d_k_, *d_vv_, *d_kraw_, *d_qraw_, *d_qi_, *d_score_, *d_qn_, *d_agate_, *d_o_;

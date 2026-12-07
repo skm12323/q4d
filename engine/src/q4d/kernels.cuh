@@ -68,9 +68,11 @@ void qsa_prep(const float* qg, const float* k, const float* v, const float* qnw,
               float* qn, float* gate, uint16_t* k_tail, uint16_t* v_tail, cudaStream_t st, float* k_f32 = nullptr, int rows = 1);
 // 注意力：cell [0, n_base) 来自 base K/V（f16 [n][512]），[n_base, n_base+n_tail) 来自 tail
 // 注意 cells[0..*n_cells) 这些 cell（< n_base 的在 base K/V，其余在 tail）
+// Allocate this workspace with cudaMalloc before capture and reuse it on the same stream.
+size_t qsa_attn_workspace_bytes(int rows);
 void qsa_attn(const float* qn, const uint16_t* kb, const uint16_t* vb, int n_base, const uint16_t* kt,
               const uint16_t* vt, const int32_t* cells, const int32_t* n_cells, const float* gate, float* o,
-              cudaStream_t st, float* o_pregate = nullptr, Q8_1Block* q = nullptr, int rows = 1);
+              void* workspace, cudaStream_t st, float* o_pregate = nullptr, Q8_1Block* q = nullptr, int rows = 1);
 void advance_pos(int32_t* pos_n, cudaStream_t st, bool commit_state = false);   // pos++, n_tail++
 
 // ---- MoE
