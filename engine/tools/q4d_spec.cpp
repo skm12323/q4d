@@ -207,6 +207,38 @@ int main(int argc, char** argv) {
             std::printf("\n");
         }
     }
+    // ---- 可选：teacher forcing 一致性扫描（Q4D_KL_SWEEP=n）：沿引擎贪心序列 ref[0..n-1]，两边每步喂同一 token，
+    // 统计 KL(llama||engine)、top-1 一致率、引擎 top-1 在 llama 下的概率差。llama 缓存从提示末尾往后写（之后不再用 llama）。
+    if (const char* ks = std::getenv("Q4D_KL_SWEEP")) {
+        const int K = std::min((int) ref.size(), std::max(1, std::atoi(ks)));
+        dec.attach(ctx, N, hist);
+        std::vector<float> le(q4d::N_VOCAB);
+        llama_batch b3 = llama_batch_init(1, 0, 1);
+        std::vector<double> kls; int agree = 0; double gap_sum = 0;
+        for (int i = 0; i < K; ++i) {
+            dec.step(ref[i]);
+            Q4D_CK(cudaDeviceSynchronize());
+            Q4D_CK(cudaMemcpy(le.data(), dec.logits_dev(), q4d::N_VOCAB * 4, cudaMemcpyDeviceToHost));
+            b3.n_tokens = 1; b3.token[0] = ref[i]; b3.pos[0] = N + i; b3.n_seq_id[0] = 1; b3.seq_id[0][0] = 0; b3.logits[0] = 1;
+            if (llama_decode(ctx, b3) != 0) break;
+            const float* ll = llama_get_logits_ith(ctx, 0);
+            double me = -1e30, ml = -1e30; int ae = 0, al = 0;
+            for (int t = 0; t < q4d::N_VOCAB; ++t) { if (le[t] > me) { me = le[t]; ae = t; } if (ll[t] > ml) { ml = ll[t]; al = t; } }
+            double ze = 0, zl = 0;
+            for (int t = 0; t < q4d::N_VOCAB; ++t) { ze += std::exp(le[t] - me); zl += std::exp(ll[t] - ml); }
+            ze = std::log(ze); zl = std::log(zl);
+            double kl = 0;
+            for (int t = 0; t < q4d::N_VOCAB; ++t) { const double lpl = ll[t] - ml - zl; kl += std::exp(lpl) * (lpl - (le[t] - me - ze)); }
+            kls.push_back(kl); agree += ae == al;
+            gap_sum += std::exp(ll[al] - ml - zl) - std::exp(ll[ae] - ml - zl);   // 引擎选错时在 llama 分布下损失的概率
+        }
+        std::vector<double> sk = kls; std::sort(sk.begin(), sk.end());
+        double mean = 0; for (double v : kls) mean += v; mean /= kls.empty() ? 1 : kls.size();
+        std::printf("kl sweep: N=%d positions %zu | KL mean %.3e median %.3e p90 %.3e | top-1 agree %.1f%% | mean prob gap %.4f\n",
+                    N, kls.size(), mean, sk.empty() ? 0 : sk[sk.size() / 2], sk.empty() ? 0 : sk[sk.size() * 9 / 10],
+                    100.0 * agree / std::max<size_t>(1, kls.size()), gap_sum / std::max<size_t>(1, kls.size()));
+        return 0;
+    }
     // ---- 可选：llama.cpp 自己的贪心解码作外部参考（Q4D_LLAMA_REF=1；llama 的缓存此时仍停在提示末尾）
     if (std::getenv("Q4D_LLAMA_REF")) {
         std::vector<int> lref; int y = first;
