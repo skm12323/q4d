@@ -197,6 +197,7 @@ __global__ void __launch_bounds__(1024) k_idx_select_rs(const float* score, cons
     pdl_sync();
     constexpr int PER = IDX_MAX_POOLS / 1024;   // 每线程负责连续 PER 个池
     __shared__ unsigned hist[256];
+    __shared__ unsigned whist[32][256];   // 每 warp 一份直方图（同地址原子冲突只在 warp 内）
     __shared__ unsigned s_prefix, s_krem;
     __shared__ int wsum[32], wsum2[32];
     const int rr = MultiRow ? blockIdx.y : 0;
@@ -220,16 +221,15 @@ __global__ void __launch_bounds__(1024) k_idx_select_rs(const float* score, cons
         // 基数选择：第 ntop 大的键
         unsigned prefix = 0, mask = 0, krem = ntop;
         for (int shift = 24; shift >= 0; shift -= 8) {
-            if (t < 256) hist[t] = 0;
+            for (int i = t; i < 32 * 256; i += 1024) (&whist[0][0])[i] = 0;
             __syncthreads();
 #pragma unroll
-            for (int i = 0; i < PER; ++i) {   // warp 内同桶合并后每桶一次原子加（分数高位大多相同，直接加会严重冲突）
+            for (int i = 0; i < PER; ++i) {
                 const int j = t * PER + i;
-                const bool act = j < nv && (key[i] & mask) == prefix;
-                const unsigned bin = act ? (key[i] >> shift) & 255 : 256u;
-                const unsigned peers = __match_any_sync(0xffffffffu, bin);
-                if (act && (__ffs(peers) - 1) == lane) atomicAdd(&hist[bin], (unsigned) __popc(peers));
+                if (j < nv && (key[i] & mask) == prefix) atomicAdd(&whist[w][(key[i] >> shift) & 255], 1u);
             }
+            __syncthreads();
+            if (t < 256) { unsigned c = 0; for (int k = 0; k < 32; ++k) c += whist[k][t]; hist[t] = c; }
             __syncthreads();
             if (t == 0) {
                 unsigned acc = 0; int b = 255;
