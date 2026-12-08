@@ -47,9 +47,10 @@ void copy_i32(int32_t* dst, const int32_t* src, cudaStream_t st);
 // 条件节点控制（CUDA graph IF/WHILE）：h[i] = (*a >= i+1)，i < n
 // M4 P2b 自适应深度
 void adapt_reset(int32_t* draft, float* probs, int D, int32_t* deff, bool keep_first, cudaStream_t st);
-void set_draft_cond(cudaGraphConditionalHandle h, const float* probs, float td, int k, int32_t* deff, cudaStream_t st);
+void set_draft_cond(cudaGraphConditionalHandle h, const float* probs, float td, int k, int32_t* deff, cudaStream_t st,
+                    const int32_t* lk_use = nullptr);
 void set_verify_conds(const cudaGraphConditionalHandle* h, int n, int32_t* deff, const float* probs, float tv, int32_t* draft,
-                      cudaStream_t st);
+                      cudaStream_t st, const int32_t* lk_use = nullptr);
 void set_catchup_conds(const cudaGraphConditionalHandle* h, int n, const int32_t* a, cudaStream_t st);
 // WHILE 继续条件：!stop && ++ncyc < cap && pos_n[1] + step <= tail_cap && pos_n[0] + step <= ctx_cap
 void set_loop_cond(cudaGraphConditionalHandle h, const int32_t* stop, int32_t* ncyc, int cap, const int32_t* pos_n, int step,
@@ -58,6 +59,18 @@ void set_loop_cond(cudaGraphConditionalHandle h, const int32_t* stop, int32_t* n
 void set_merge_conds(const cudaGraphConditionalHandle* h, int n, const int32_t* a, int32_t* mtp_pos,
                      cudaGraphConditionalHandle loop, const int32_t* stop, int32_t* ncyc, int cap, const int32_t* pos_n,
                      int tail_cap, int ctx_cap, cudaStream_t st);
+
+// ---- P4 查找草稿（后缀匹配，GPU 常驻）。每轮开头：上下文 = hist[0..P) + x（x 在位置 P）。
+// lookup_scan：多块扫描历史，求与上下文末尾最长的后缀匹配（≤ kmax），用原子最大值记下 (匹配长度 << 24 | 位置)，同长取最近。
+// lookup_decide：先用已知的真实 token 影子评估上一轮的查找提议、更新接受率 EMA；再按本轮匹配出提议，
+//   匹配长度 ≥ min_match 且 EMA ≥ thr 时启用：草稿 = 提议（≤ cap ≤ D），概率记 1，有效深度 = 提议长度，use = 1。
+//   上一次被采用时 cap = clamp(接受数 + 2, 2, D)。
+struct LookupState {
+    int32_t prop[16]; int32_t lp = 0, pp = 0, cap = 0, use = 0; float ema = 0.5f; uint32_t best = 0;
+};
+void lookup_scan(const int32_t* hist, const int32_t* pos_n, const int32_t* x, LookupState* lk, int kmax, cudaStream_t st);
+void lookup_decide(const int32_t* hist, const int32_t* pos_n, const int32_t* x, LookupState* lk, int32_t* draft, float* probs,
+                   int32_t* deff, int D, int min_match, float thr, float alpha, cudaStream_t st);
 
 // ---- 测量（Q4D_SPEC_LOG）：GPU globaltimer 时间戳、MTP 草稿 top-1 概率、每轮日志
 void stamp(uint64_t* buf, const int32_t* cyc, int slot, int nslots, int cap, cudaStream_t st, bool prev_cycle = false);

@@ -76,6 +76,14 @@ SpecLoop::SpecLoop(Decoder& dec, Mtp& mtp, const ModelW& w, int depth, int max_o
         d_deff_ = dalloc<int32_t>(1);
         if (!d_probs_) d_probs_ = dalloc<float>(Decoder::VMAX);
         std::fprintf(stderr, "q4d: adaptive depth <= %d, draft cumprob >= %.2f, verify cumprob >= %.2f\n", D_, t2, t3);
+        if (const char* le = std::getenv("Q4D_LOOKUP"); !(le && le[0] == '0')) {
+            lookup_ = true;
+            if (const char* lp = std::getenv("Q4D_LOOKUP_P")) std::sscanf(lp, "%d,%f,%d,%f", &lk_min_, &lk_thr_, &lk_kmax_, &lk_alpha_);
+            Q4D_CK(cudaMalloc(&d_lk_, sizeof(LookupState)));
+            const LookupState init{};
+            Q4D_CK(cudaMemcpy(d_lk_, &init, sizeof init, cudaMemcpyHostToDevice));
+            std::fprintf(stderr, "q4d: lookup drafts: min_match %d, ema >= %.2f, kmax %d, alpha %.2f\n", lk_min_, lk_thr_, lk_kmax_, lk_alpha_);
+        }
     }
 
     const char* merge = std::getenv("Q4D_MTP_MERGE");
@@ -97,6 +105,7 @@ void SpecLoop::start(const std::vector<int32_t>& hist, int32_t x, const float* h
     Q4D_CK(cudaMemcpy(d_hprev_, hprev_dev, (size_t) HC * N_EMBD * 4, cudaMemcpyDeviceToDevice));
     Q4D_CK(cudaMemset(d_nout_, 0, 4)); Q4D_CK(cudaMemset(d_stop_, 0, 4)); Q4D_CK(cudaMemset(d_stats_, 0, 8));
     stats_[0] = stats_[1] = 0;
+    if (d_lk_) { const LookupState init{}; Q4D_CK(cudaMemcpy(d_lk_, &init, sizeof init, cudaMemcpyHostToDevice)); }
     if (!g_) capture();
 }
 
@@ -185,11 +194,15 @@ void SpecLoop::capture() {
     if (log_path_) stamp(d_stamps_, d_lcyc_, 0, NSTAMP, LOG_CAP, st);
     if (!merge_) set_pos_from(mtp_.d_posn_, d_P_, 0, st);
     if (adapt_) adapt_reset(d_draft_, d_probs_, D_, d_deff_, merge_, st);
+    if (lookup_) {   // P4：后缀查找草稿（命中且近期接受率高时替代 MTP 起草）
+        lookup_scan(d_hist_, dec_.d_posn_, d_x_, d_lk_, lk_kmax_, st);
+        lookup_decide(d_hist_, dec_.d_posn_, d_x_, d_lk_, d_draft_, d_probs_, d_deff_, D_, lk_min_, lk_thr_, lk_alpha_, st);
+    }
     for (int k = merge_ ? 1 : 0; k < D_; ++k) {
         if (adapt_ && k > 0) {
             cudaGraphConditionalHandle h;
             Q4D_CK(cudaGraphConditionalHandleCreate(&h, B, 0, 0));
-            set_draft_cond(h, d_probs_, tau_[1], k, d_deff_, st);
+            set_draft_cond(h, d_probs_, tau_[1], k, d_deff_, st, lookup_ ? &d_lk_->use : nullptr);
             add_if(st, h, [&] { mtp_.st_ = st2_; draft_step(k); mtp_.st_ = st; });
         } else {
             draft_step(k);
@@ -202,7 +215,7 @@ void SpecLoop::capture() {
     if (adapt_) {   // 每个 T = 2..D+1 一份验证子图，按有效深度选一个
         std::vector<cudaGraphConditionalHandle> hv(D_);
         for (int i = 0; i < D_; ++i) Q4D_CK(cudaGraphConditionalHandleCreate(&hv[i], B, 0, 0));
-        set_verify_conds(hv.data(), D_, d_deff_, d_probs_, tau_[2], d_draft_, st);
+        set_verify_conds(hv.data(), D_, d_deff_, d_probs_, tau_[2], d_draft_, st, lookup_ ? &d_lk_->use : nullptr);
         for (int i = 0; i < D_; ++i)
             add_if(st, hv[i], [&, i] { dec_.st_ = st2_; dec_.verify_forward(i + 2); dec_.st_ = st; });
     } else if (std::getenv("Q4D_IFWRAP")) {   // 调试：固定深度的验证也包进一个恒真的 IF 子图，测嵌套子图本身的开销

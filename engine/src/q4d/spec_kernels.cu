@@ -191,9 +191,11 @@ __global__ void k_adapt_reset(int32_t* draft, float* probs, int D, int32_t* deff
     if (t == 0) *deff = 1;
 }
 // 第 k 步（k ≥ 1）是否起草：前 k 步都已起草（deff == k）且累乘概率 Π_{i<k} p_i ≥ td；起草则 deff = k+1
-__global__ void k_set_draft_cond(cudaGraphConditionalHandle h, const float* probs, float td, int k, int32_t* deff) {
+__global__ void k_set_draft_cond(cudaGraphConditionalHandle h, const float* probs, float td, int k, int32_t* deff,
+                                 const int32_t* lk_use) {
     pdl_sync();
     if (threadIdx.x != 0) return;
+    if (lk_use && *lk_use) { cudaGraphSetConditional(h, 0u); return; }   // 本轮用查找草稿：不再起草
     float cp = 1.f;
     for (int i = 0; i < k; ++i) cp *= probs[i];
     const bool go = *deff == k && cp >= td;
@@ -202,12 +204,14 @@ __global__ void k_set_draft_cond(cudaGraphConditionalHandle h, const float* prob
 }
 // 验证深度：起草后只验证累乘概率 Π_{i≤j} p_i ≥ tv 的前缀（至少 1 行草稿）；之后的草稿作废（置 -1，接受自然截断）。
 // 第 i 个 IF 对应 T = i + 2（验证深度 = i + 1）
-__global__ void k_set_verify_conds(Conds c, int n, int32_t* deff, const float* probs, float tv, int32_t* draft) {
+__global__ void k_set_verify_conds(Conds c, int n, int32_t* deff, const float* probs, float tv, int32_t* draft,
+                                   const int32_t* lk_use) {
     pdl_sync();
     if (threadIdx.x != 0) return;
     const int dd = *deff;
     int dv = 1; float cp = probs[0];
-    while (dv < dd) { cp *= probs[dv]; if (cp < tv) break; ++dv; }
+    if (lk_use && *lk_use) dv = dd;   // 查找草稿：全部验证
+    else while (dv < dd) { cp *= probs[dv]; if (cp < tv) break; ++dv; }
     for (int k = dv; k < n; ++k) draft[k] = -1;
     *deff = dv;
     for (int i = 0; i < n; ++i) cudaGraphSetConditional(c.h[i], dv == i + 1 ? 1u : 0u);
@@ -215,13 +219,14 @@ __global__ void k_set_verify_conds(Conds c, int n, int32_t* deff, const float* p
 void adapt_reset(int32_t* draft, float* probs, int D, int32_t* deff, bool keep_first, cudaStream_t st) {
     q4d_launch(k_adapt_reset, 1, 32, 0, st, draft, probs, D, deff, keep_first);
 }
-void set_draft_cond(cudaGraphConditionalHandle h, const float* probs, float td, int k, int32_t* deff, cudaStream_t st) {
-    k_set_draft_cond<<<1, 32, 0, st>>>(h, probs, td, k, deff);
+void set_draft_cond(cudaGraphConditionalHandle h, const float* probs, float td, int k, int32_t* deff, cudaStream_t st,
+                    const int32_t* lk_use) {
+    k_set_draft_cond<<<1, 32, 0, st>>>(h, probs, td, k, deff, lk_use);
 }
 void set_verify_conds(const cudaGraphConditionalHandle* h, int n, int32_t* deff, const float* probs, float tv, int32_t* draft,
-                      cudaStream_t st) {
+                      cudaStream_t st, const int32_t* lk_use) {
     Conds c{}; for (int i = 0; i < n && i < 8; ++i) c.h[i] = h[i];
-    k_set_verify_conds<<<1, 32, 0, st>>>(c, n, deff, probs, tv, draft);
+    k_set_verify_conds<<<1, 32, 0, st>>>(c, n, deff, probs, tv, draft, lk_use);
 }
 void set_catchup_conds(const cudaGraphConditionalHandle* h, int n, const int32_t* a, cudaStream_t st) {
     Conds c{}; for (int i = 0; i < n && i < 8; ++i) c.h[i] = h[i];
@@ -236,6 +241,56 @@ void set_merge_conds(const cudaGraphConditionalHandle* h, int n, const int32_t* 
                      int tail_cap, int ctx_cap, cudaStream_t st) {
     Conds c{}; for (int i = 0; i < n && i < 8; ++i) c.h[i] = h[i];
     k_set_loop<true><<<1, 32, 0, st>>>(loop, stop, ncyc, cap, pos_n, n, tail_cap, ctx_cap, c, a, mtp_pos);
+}
+
+// ---- P4 查找草稿
+__global__ void k_lookup_scan(const int32_t* hist, const int32_t* pos_n, const int32_t* x, LookupState* lk, int kmax) {
+    pdl_sync();
+    const int P = pos_n[0], xv = *x;
+    uint32_t best = 0;
+    for (int s = blockIdx.x * blockDim.x + threadIdx.x; s < P; s += gridDim.x * blockDim.x) {
+        if (hist[s] != xv) continue;
+        int m = 1;
+        while (m < kmax && s - m >= 0 && hist[s - m] == hist[P - m]) ++m;   // 上下文第 P-m 个 token 在 hist 里（m ≥ 1）
+        const uint32_t v = ((uint32_t) m << 24) | (uint32_t) s;
+        if (v > best) best = v;
+    }
+    for (int o = 16; o > 0; o >>= 1) { const uint32_t u = __shfl_xor_sync(0xffffffffu, best, o); best = u > best ? u : best; }
+    if ((threadIdx.x & 31) == 0 && best) atomicMax(&lk->best, best);
+}
+__global__ void k_lookup_decide(const int32_t* hist, const int32_t* pos_n, const int32_t* x, LookupState* lk, int32_t* draft,
+                                float* probs, int32_t* deff, int D, int min_match, float thr, float alpha) {
+    pdl_sync();
+    if (threadIdx.x != 0) return;
+    const int P = pos_n[0], xv = *x;
+    auto tok = [&](int i) { return i < P ? hist[i] : (i == P ? xv : -1); };
+    if (lk->cap <= 0) lk->cap = D;
+    if (lk->lp > 0) {   // 影子评估上一轮的提议（位置 pp+1.. 的已知 token）
+        const int known = P - lk->pp, n = lk->lp < known ? lk->lp : known;
+        int acc = 0;
+        while (acc < n && lk->prop[acc] == tok(lk->pp + 1 + acc)) ++acc;
+        const float ratio = n > 0 ? (float) acc / (float) (acc < n ? lk->lp : n) : 0.f;
+        lk->ema = (1.f - alpha) * lk->ema + alpha * ratio;
+        if (lk->use) { const int c = acc + 2; lk->cap = c < 2 ? 2 : (c > D ? D : c); }
+    }
+    const uint32_t b = lk->best; lk->best = 0;
+    const int m = (int) (b >> 24), s = (int) (b & 0xffffffu);
+    int L = 0;
+    if (m >= min_match)
+        for (int i = 0; i < lk->cap && i < 16; ++i) { const int t = tok(s + 1 + i); if (t < 0) break; lk->prop[i] = t; ++L; }
+    lk->lp = L; lk->pp = P;
+    lk->use = (L >= 1 && lk->ema >= thr) ? 1 : 0;
+    if (lk->use) {
+        for (int i = 0; i < D; ++i) { draft[i] = i < L ? lk->prop[i] : -1; probs[i] = i < L ? 1.f : -1.f; }
+        *deff = L;
+    }
+}
+void lookup_scan(const int32_t* hist, const int32_t* pos_n, const int32_t* x, LookupState* lk, int kmax, cudaStream_t st) {
+    q4d_launch(k_lookup_scan, 120, 256, 0, st, hist, pos_n, x, lk, kmax);
+}
+void lookup_decide(const int32_t* hist, const int32_t* pos_n, const int32_t* x, LookupState* lk, int32_t* draft, float* probs,
+                   int32_t* deff, int D, int min_match, float thr, float alpha, cudaStream_t st) {
+    q4d_launch(k_lookup_decide, 1, 32, 0, st, hist, pos_n, x, lk, draft, probs, deff, D, min_match, thr, alpha);
 }
 
 }  // namespace q4d
