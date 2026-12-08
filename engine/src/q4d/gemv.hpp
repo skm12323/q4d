@@ -61,6 +61,7 @@ struct Gemv2Args {
     // 以 float 为单位，0 表示各列共享。HC 的 x3 每列是 HC * 8 个平方和分片。
     size_t x3_stride = 0, y_scale_stride = 0;
     int block0 = 0;  // 批量时，本 job 前所有 job 的 gemv2_blocks 之和
+    int mblock0 = 0; // 批量时，本 job 前所有 job 的 gemv2_mma_blocks 之和（深验证 int8 mma kernel 的块前缀）
     int skip_neg = 0;  // 1: mat_ids[mat_slot] < 0 时整个 job 跳过（M3 MoE 并集表）
     // 融合 swiglu（专家 down）：输入 = silu(sg)*su（列 t 在 +t*in），在 kernel 内量化，不读 qx
     const float* sg = nullptr; const float* su = nullptr;
@@ -73,7 +74,15 @@ int gemv2_blocks(const Gemv2Args& j);
 void gemv2(const Gemv2Args& j, int tokens, cudaStream_t st);
 // d_jobs 按 block0 排列，total_blocks 为所有 job 的块数之和。单次发射，支持混合权重格式。
 // job 表、输入与输出均由调用方持有，可在同一 stream 上量化后直接发射或捕获进 graph。
-void gemv2_batch(const Gemv2Args* d_jobs, int n_jobs, int total_blocks, int tokens, cudaStream_t st);
+// mma_total > 0（= 各 job gemv2_mma_blocks 之和，且 mblock0 已填好）时，T >= Q4D_MMA_MIN_T 走 int8 mma kernel。
+void gemv2_batch(const Gemv2Args* d_jobs, int n_jobs, int total_blocks, int tokens, cudaStream_t st, int mma_total = 0);
+
+// P4 深验证 int8 mma（Q4D_MMA）：0 = 旧算术与旧 kernel；1（默认）= 统一块整数算术 + T >= Q4D_MMA_MIN_T（默认 5）用 mma；
+// 2 = 统一块整数算术但不用 mma（A/B 用）。统一算术：Q8_0（XM_PLAIN）每个 32 值块先求精确整数点积，再乘一次 d_w*d_x，
+// 块间浮点累加顺序在 T=1 / 浅验证 / 深验证 / mma 中完全相同 -> 各行与 T=1 逐位相同。
+int gemv2_mma_mode();
+// 该 job 在 mma kernel 里占的块数（不适用 mma 的 job 与 gemv2_blocks 相同）
+int gemv2_mma_blocks(const Gemv2Args& j);
 
 // 默认在捕图前建 plan（Q4D_EXPERT_GEMV=0 关闭）。表中先放 K-quant，再放共享 Q8，最后可放单行 F32。
 struct ExpertGemvPlan {

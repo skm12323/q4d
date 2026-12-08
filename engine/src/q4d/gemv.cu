@@ -654,20 +654,206 @@ __device__ __forceinline__ void dp_q6_K(const uint8_t* row, const Q8_1Block* x, 
     }
 }
 
+// ---- P4：统一块整数算术（Q4D_MMA != 0；Q4D_MMA=0 时 Q8_0 仍走上面的 dp_q8_0）----
+// 规范运算顺序（Q8_0、XM_PLAIN；nx = in/32 个块，wpr = gemv2_wpr）：
+//   I(b)  = 第 b 块 32 个 int8 乘积之和（精确整数，与求和顺序无关）
+//   叶 (p, L)（p < wpr，L < 32）= 链 acc = fmaf(d_w(b) * d_x(b), (float) I(b), acc)，acc 初值 0，
+//          b = 32 * (i * wpr + p) + L，i = 0, 1, ...（b < nx）
+//   N(32, L) = 叶 L；N(s, w) = N(2s, w) + N(2s, w + s)；分区 p 的和 T_p = N(1, 0)（即 warp 内 xor 16/8/4/2/1 蝶形归约）
+//   行和 = ((T_0 + T_1) + T_2) + ...，再按需乘 y_scale。
+// dp4a 版（所有 T）与 mma 版（深验证）都严格按这个顺序算 -> 任一 T 的每行与 T=1 逐位相同。
+// dp4a 版：每 8 lane 一组处理 8 个相邻块，lane k 读每块第 k 个字；组内 reduce-scatter（7 次整数 shfl）后 lane L 恰好持有块 base+L 的 I。
+// 指令数与旧版相当（每 32 块每列：8 dp4a + 7 shfl + 7 add + 14 sel + 3 浮点，旧版 8×(dp4a+i2f+mul+fma)+8 次 d 读），权重读更少。
+__device__ __forceinline__ int q8_rs8(const int (&v)[8], int k) {
+    const bool b2 = k & 4, b1 = k & 2, b0 = k & 1;
+    int u[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int snd = b2 ? v[i] : v[i + 4], keep = b2 ? v[i + 4] : v[i];
+        u[i] = keep + __shfl_xor_sync(FULL_WARP, snd, 4);
+    }
+    int w[2];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int snd = b1 ? u[i] : u[i + 2], keep = b1 ? u[i + 2] : u[i];
+        w[i] = keep + __shfl_xor_sync(FULL_WARP, snd, 2);
+    }
+    const int snd = b0 ? w[0] : w[1], keep = b0 ? w[1] : w[0];
+    return keep + __shfl_xor_sync(FULL_WARP, snd, 1);
+}
+
+template <int T>
+__device__ __forceinline__ void dp_q8_0_canon(const uint8_t* row, const Q8_1Block* x, int nx,
+                                             int lane, int part, int wpr, float (&sum)[T]) {
+    const int g = lane >> 3, k = lane & 7;
+    for (int base = 32 * part; base < nx; base += 32 * wpr) {
+        int w[8];
+#pragma unroll
+        for (int kk = 0; kk < 8; ++kk) {
+            const int b = base + 8 * g + kk;
+            w[kk] = b < nx ? (int) load_word_u16(row + b * 34 + 2 + 4 * k) : 0;
+        }
+        const int bo = base + lane;
+        const bool own = bo < nx;
+        const float dw = own ? h2f(*(const uint16_t*) (row + bo * 34)) : 0.f;
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            const Q8_1Block* xt = x + t * nx;
+            int v[8];
+#pragma unroll
+            for (int kk = 0; kk < 8; ++kk) {
+                const int b = base + 8 * g + kk;
+                v[kk] = b < nx ? __dp4a(w[kk], xt[b].qs[k], 0) : 0;
+            }
+            const int dot = q8_rs8(v, k);
+            if (own) sum[t] = __fmaf_rn(__fmul_rn(dw, xt[bo].d), (float) dot, sum[t]);
+        }
+    }
+}
+
+// ---- int8 tensor core（mma.m16n8k32.s8）版，深验证 Q8_0 稠密 GEMV ----
+// 一个 CTA = 16 个输出行 × 全部 T 列（T > 8 用两个 n8 片）；8 个 warp = wpr 个分区 × KS = 8/wpr 个子树。
+// warp (p, j) 用 mma 算分区 p 中 L ≡ j (mod KS) 的叶，按 N(·) 的配对在寄存器里加成 N(KS, j)，
+// 写 SMEM 后由一个线程按 N(s<KS) 与分区顺序加完。只接 nx == 32*wpr（in = 2048 / 4096）的矩阵，此时每个叶恰好一个块。
+// 块内 k 的排列可任意（A、B 同一排列即可）：lane (g, tig) 的 a0/a2 = 第 g 行块内字节 [8tig, 8tig+8)，b0/b1 = 激活 qs 的第 2tig/2tig+1 个字。
+template <int NT> struct MmaAcc { float v[NT][4]; };
+
+__device__ __forceinline__ void mma_s8_16832(int (&c)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                                             uint32_t b0, uint32_t b1) {
+    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+// 2B 对齐地址 p 起的 8 字节：从 4B 对齐处读 3 个字再拼（p 未 4B 对齐时多读到 p+9，仍在下一块内）
+__device__ __forceinline__ uint2 ld8_a2(const uint8_t* p) {
+    const uintptr_t u = (uintptr_t) p;
+    const uint32_t* q = (const uint32_t*) (u & ~(uintptr_t) 3);
+    const unsigned sh = (unsigned) (u & 3) * 8;   // 0 或 16
+    const uint32_t x0 = __ldg(q), x1 = __ldg(q + 1), x2 = __ldg(q + (sh ? 2 : 1));
+    return make_uint2(__funnelshift_r(x0, x1, sh), __funnelshift_r(x1, x2, sh));
+}
+
+template <int T>
+__device__ __forceinline__ MmaAcc<(T + 7) / 8> mma_q8_leaf(const uint8_t* ra, const uint8_t* rb, const Q8_1Block* qx,
+                                                          int nx, int L, int lane) {
+    constexpr int NT = (T + 7) / 8;
+    const int g = lane >> 2, tig = lane & 3;
+    const uint8_t* ba = ra + L * 34;
+    const uint8_t* bb = rb + L * 34;
+    const uint2 wa = ld8_a2(ba + 2 + 8 * tig), wb = ld8_a2(bb + 2 + 8 * tig);
+    const float da = h2f(__ldg((const unsigned short*) ba)), db = h2f(__ldg((const unsigned short*) bb));
+    MmaAcc<NT> r;
+#pragma unroll
+    for (int nt = 0; nt < NT; ++nt) {
+        const int n = nt * 8 + g, c0 = nt * 8 + 2 * tig, c1 = c0 + 1;
+        int2 xq = make_int2(0, 0);
+        if (n < T) xq = __ldg(reinterpret_cast<const int2*>(qx[(size_t) n * nx + L].qs + 2 * tig));
+        const float x0 = c0 < T ? __ldg(&qx[(size_t) c0 * nx + L].d) : 0.f;
+        const float x1 = c1 < T ? __ldg(&qx[(size_t) c1 * nx + L].d) : 0.f;
+        int c[4] = {0, 0, 0, 0};
+        mma_s8_16832(c, wa.x, wb.x, wa.y, wb.y, (uint32_t) xq.x, (uint32_t) xq.y);
+        r.v[nt][0] = __fmaf_rn(__fmul_rn(da, x0), (float) c[0], 0.f);
+        r.v[nt][1] = __fmaf_rn(__fmul_rn(da, x1), (float) c[1], 0.f);
+        r.v[nt][2] = __fmaf_rn(__fmul_rn(db, x0), (float) c[2], 0.f);
+        r.v[nt][3] = __fmaf_rn(__fmul_rn(db, x1), (float) c[3], 0.f);
+    }
+    return r;
+}
+
+// N(S, w)：S == 32 为叶；否则 N(2S, w) + N(2S, w + S)
+template <int S, int T>
+__device__ __forceinline__ MmaAcc<(T + 7) / 8> mma_q8_node(const uint8_t* ra, const uint8_t* rb, const Q8_1Block* qx,
+                                                          int nx, int w, int lane) {
+    if constexpr (S == 32) {
+        return mma_q8_leaf<T>(ra, rb, qx, nx, w, lane);
+    } else {
+        auto l = mma_q8_node<2 * S, T>(ra, rb, qx, nx, w, lane);
+        const auto r = mma_q8_node<2 * S, T>(ra, rb, qx, nx, w + S, lane);
+#pragma unroll
+        for (int nt = 0; nt < (T + 7) / 8; ++nt)
+#pragma unroll
+            for (int e = 0; e < 4; ++e) l.v[nt][e] = __fadd_rn(l.v[nt][e], r.v[nt][e]);
+        return l;
+    }
+}
+
+// SMEM 上的 N(S, w)，S < KS；S == KS 时读 warp (p, w) 的结果
+template <int S, int KS, int LD>
+__device__ __forceinline__ float mma_q8_xnode(const float* m, int p, int w, int row, int col) {
+    if constexpr (S == KS) return m[((p * KS + w) * 16 + row) * LD + col];
+    else return __fadd_rn(mma_q8_xnode<2 * S, KS, LD>(m, p, w, row, col), mma_q8_xnode<2 * S, KS, LD>(m, p, w + S, row, col));
+}
+
+// mma kernel 只接这样的 job（主机端 gemv2_mma_blocks 用同一判定排块前缀）
+__host__ __device__ inline bool gemv2_mma_ok(const Gemv2Args& j) {
+    const GemvArgs& a = j.a;
+    const WView& w = a.w;
+    return w.type == WType::Q8_0 && a.xmode == XM_PLAIN && !a.mat_ids && !j.sg && j.qx && a.y &&
+           (w.in == 2048 || w.in == 4096) && w.row_bytes == (size_t) (w.in / 32 * 34) &&
+           ((uintptr_t) w.p & 15) == 0 && (w.mat_bytes & 15) == 0 && ((uintptr_t) j.qx & 7) == 0;
+}
+
+template <int T, int KS>
+__device__ __forceinline__ void gemv2_mma_q8(const Gemv2Args& j, int tile) {
+    constexpr int NT = (T + 7) / 8, WPR = 8 / KS, LD = NT * 8 + 1;
+    __shared__ float mred[GEMV_WARPS * 16 * LD];
+    const GemvArgs& a = j.a;
+    const int nrows = a.nrows < 0 ? a.w.out - a.r0 : a.nrows;
+    const int r0 = tile * 16;
+    const int nx = a.w.in / 32;
+    const uint8_t* wbase = a.w.p + (size_t) a.mat * a.w.mat_bytes + (size_t) a.r0 * a.w.row_bytes;
+    if (r0 < nrows) {   // PDL：权重是静态的，等上游之前预取本块 16 行
+        const int n = min(16, nrows - r0);
+        const char* p = (const char*) (wbase + (size_t) r0 * a.w.row_bytes);
+        const size_t bytes = (size_t) n * a.w.row_bytes;
+        for (size_t o = (size_t) threadIdx.x * 128; o < bytes; o += (size_t) blockDim.x * 128)
+            asm volatile("prefetch.global.L2 [%0];" :: "l"(p + o));
+    }
+    pdl_sync();
+    if (r0 >= nrows) return;
+    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    const int p = warp / KS, jw = warp % KS;
+    const int g = lane >> 2, tig = lane & 3;
+    const int ia = min(r0 + g, nrows - 1), ib = min(r0 + g + 8, nrows - 1);
+    const uint8_t* ra = wbase + (size_t) ia * a.w.row_bytes + p * 32 * 34;
+    const uint8_t* rb = wbase + (size_t) ib * a.w.row_bytes + p * 32 * 34;
+    const MmaAcc<NT> acc = mma_q8_node<KS, T>(ra, rb, j.qx + p * 32, nx, jw, lane);
+#pragma unroll
+    for (int nt = 0; nt < NT; ++nt)
+#pragma unroll
+        for (int e = 0; e < 4; ++e)
+            mred[(warp * 16 + g + 8 * (e >> 1)) * LD + nt * 8 + 2 * tig + (e & 1)] = acc.v[nt][e];
+    __syncthreads();
+    const int tid = threadIdx.x;
+    if (tid >= 16 * T) return;
+    const int row = tid & 15, col = tid >> 4, r = r0 + row;
+    if (r >= nrows) return;
+    float s = 0.f;
+#pragma unroll
+    for (int pp = 0; pp < WPR; ++pp) {
+        const float tp = mma_q8_xnode<1, KS, LD>(mred, pp, 0, row, col);
+        s = pp ? __fadd_rn(s, tp) : tp;
+    }
+    if (a.y_scale) s = __fmul_rn(s, a.y_scale[col * j.y_scale_stride + a.y_scale_idx]);
+    const size_t stride = j.y_stride ? j.y_stride : nrows;
+    float& y = a.y[col * stride + r];
+    if (a.mode == 0) y = s; else y += s;
+}
+
 #ifndef Q4D_GEMV2_MINB
 #define Q4D_GEMV2_MINB 8   // 压寄存器提高驻留 warp 数（sm_120 上实测 56–64 寄存器）；实测比不加快 2–4%
 #endif
-template <int T>
-__global__ void __launch_bounds__(32 * GEMV_WARPS, T <= 8 ? Q4D_GEMV2_MINB : 4) k_gemv2(const __grid_constant__ Gemv2Args single,
-                                                         const Gemv2Args* jobs, int n_jobs) {
-    int block = blockIdx.x;
+
+// 用 job 的块前缀定位 CTA，大小相差很大时也没有空网格。
+// job 不多时先并行把各 job 的 block0 读进 smem 再二分，避免一串相互依赖的全局读。MMA = 用 mblock0。
+template <bool MMA>
+__device__ __forceinline__ int gemv2_find_job(const Gemv2Args* jobs, int n_jobs, int block) {
     int job = 0;
-    // 用 job 的块前缀定位 CTA，大小相差很大时也没有空网格。
-    // job 不多时先并行把各 job 的 block0 读进 smem 再二分，避免一串相互依赖的全局读。
     constexpr int SJ = 128;
     __shared__ int sb0[SJ];
-    if (jobs && n_jobs <= SJ) {
-        for (int i = threadIdx.x; i < n_jobs; i += blockDim.x) sb0[i] = jobs[i].block0;
+    if (n_jobs <= SJ) {
+        for (int i = threadIdx.x; i < n_jobs; i += blockDim.x) sb0[i] = MMA ? jobs[i].mblock0 : jobs[i].block0;
         __syncthreads();
         for (int end = n_jobs; job + 1 < end;) {
             const int mid = job + (end - job) / 2;
@@ -677,12 +863,16 @@ __global__ void __launch_bounds__(32 * GEMV_WARPS, T <= 8 ? Q4D_GEMV2_MINB : 4) 
     } else {
         for (int end = n_jobs; job + 1 < end;) {
             const int mid = job + (end - job) / 2;
-            if (jobs[mid].block0 <= block) job = mid;
+            if ((MMA ? jobs[mid].mblock0 : jobs[mid].block0) <= block) job = mid;
             else end = mid;
         }
     }
-    const Gemv2Args& j = jobs ? jobs[job] : single;
-    if (jobs) block -= j.block0;
+    return job;
+}
+
+// 一个 job 的一个块（原 k_gemv2 的主体）。canon = 统一块整数算术（Q8_0 XM_PLAIN 用 dp_q8_0_canon）
+template <int T>
+__device__ __forceinline__ void gemv2_job(const Gemv2Args& j, int block, int canon) {
     const GemvArgs& a = j.a;
     // PDL：job 表与稠密权重是静态的，等上游之前先把本块要读的权重行预取进 L2；mat_ids / qx / y / y_scale 都在 wait 之后读
     if (!a.mat_ids) {
@@ -760,6 +950,7 @@ __global__ void __launch_bounds__(32 * GEMV_WARPS, T <= 8 ? Q4D_GEMV2_MINB : 4) 
         switch (a.w.type) {
         case WType::Q8_0:
             if (hcnorm) dp_q8_0<T, true>(row, j.qx, nx, lane, part, wpr, hc, sum);
+            else if (canon) dp_q8_0_canon<T>(row, j.qx, nx, lane, part, wpr, sum);
             else dp_q8_0<T, false>(row, j.qx, nx, lane, part, wpr, hc, sum);
             break;
         case WType::Q4_K: dp_q45_K<T, false>(row, j.qx, nx, lane, part, wpr, sum); break;
@@ -794,6 +985,35 @@ __global__ void __launch_bounds__(32 * GEMV_WARPS, T <= 8 ? Q4D_GEMV2_MINB : 4) 
         if (a.y_scale) s = __fmul_rn(s, a.y_scale[t * j.y_scale_stride + a.y_scale_idx]);
         float& y = a.y[t * stride + r];
         if (a.mode == 0) y = s; else y += s;
+    }
+}
+
+template <int T>
+__global__ void __launch_bounds__(32 * GEMV_WARPS, T <= 8 ? Q4D_GEMV2_MINB : 4) k_gemv2(const __grid_constant__ Gemv2Args single,
+                                                         const Gemv2Args* jobs, int n_jobs, int canon) {
+    int block = blockIdx.x;
+    const int job = jobs ? gemv2_find_job<false>(jobs, n_jobs, block) : 0;
+    const Gemv2Args& j = jobs ? jobs[job] : single;
+    if (jobs) block -= j.block0;
+    gemv2_job<T>(j, block, canon);
+}
+
+#ifndef Q4D_MMA_MINB
+#define Q4D_MMA_MINB 2
+#endif
+// 深验证：适用的 Q8_0 job 每 16 行一个 CTA 走 mma；其他 job（K-quant、F32 等）按原块划分走 gemv2_job（统一算术）
+template <int T>
+__global__ void __launch_bounds__(32 * GEMV_WARPS, Q4D_MMA_MINB) k_gemv2_mma(const __grid_constant__ Gemv2Args single,
+                                                                           const Gemv2Args* jobs, int n_jobs) {
+    int block = blockIdx.x;
+    const int job = jobs ? gemv2_find_job<true>(jobs, n_jobs, block) : 0;
+    const Gemv2Args& j = jobs ? jobs[job] : single;
+    if (jobs) block -= j.mblock0;
+    if (gemv2_mma_ok(j)) {
+        if (j.a.w.in == 2048) gemv2_mma_q8<T, 4>(j, block);
+        else gemv2_mma_q8<T, 2>(j, block);
+    } else {
+        gemv2_job<T>(j, block, 1);
     }
 }
 
@@ -1537,24 +1757,33 @@ k_expert_gemv_deep(ExpertGemvPlan p, const Gemv2Args* jobs, int tokens) {
 }
 
 void launch_gemv2(const Gemv2Args& single, const Gemv2Args* jobs, int n_jobs, int blocks,
-                  int tokens, cudaStream_t st) {
+                  int tokens, cudaStream_t st, int canon) {
     if (blocks <= 0) return;
     const int threads = 32 * GEMV_WARPS;
     switch (tokens) {
-    case 1: q4d_launch(k_gemv2<1>, blocks, threads, 0, st, single, jobs, n_jobs); break;
-    case 2: q4d_launch(k_gemv2<2>, blocks, threads, 0, st, single, jobs, n_jobs); break;
-    case 3: q4d_launch(k_gemv2<3>, blocks, threads, 0, st, single, jobs, n_jobs); break;
-    case 4: q4d_launch(k_gemv2<4>, blocks, threads, 0, st, single, jobs, n_jobs); break;
-    case 5: q4d_launch(k_gemv2<5>, blocks, threads, 0, st, single, jobs, n_jobs); break;
-    case 6: q4d_launch(k_gemv2<6>, blocks, threads, 0, st, single, jobs, n_jobs); break;
-    case 7: q4d_launch(k_gemv2<7>, blocks, threads, 0, st, single, jobs, n_jobs); break;
-    case 8: q4d_launch(k_gemv2<8>, blocks, threads, 0, st, single, jobs, n_jobs); break;
-    case 9: q4d_launch(k_gemv2<9>, blocks, threads, 0, st, single, jobs, n_jobs); break;
-    case 10: q4d_launch(k_gemv2<10>, blocks, threads, 0, st, single, jobs, n_jobs); break;
-    case 11: q4d_launch(k_gemv2<11>, blocks, threads, 0, st, single, jobs, n_jobs); break;
-    case 12: q4d_launch(k_gemv2<12>, blocks, threads, 0, st, single, jobs, n_jobs); break;
-    case 13: q4d_launch(k_gemv2<13>, blocks, threads, 0, st, single, jobs, n_jobs); break;
+#define Q4D_G2(T) case T: q4d_launch(k_gemv2<T>, blocks, threads, 0, st, single, jobs, n_jobs, canon); break;
+    Q4D_G2(1) Q4D_G2(2) Q4D_G2(3) Q4D_G2(4) Q4D_G2(5) Q4D_G2(6) Q4D_G2(7)
+    Q4D_G2(8) Q4D_G2(9) Q4D_G2(10) Q4D_G2(11) Q4D_G2(12) Q4D_G2(13)
+#undef Q4D_G2
     }
+}
+
+void launch_gemv2_mma(const Gemv2Args& single, const Gemv2Args* jobs, int n_jobs, int blocks,
+                      int tokens, cudaStream_t st) {
+    if (blocks <= 0) return;
+    const int threads = 32 * GEMV_WARPS;
+    switch (tokens) {
+#define Q4D_G2M(T) case T: q4d_launch(k_gemv2_mma<T>, blocks, threads, 0, st, single, jobs, n_jobs); break;
+    Q4D_G2M(2) Q4D_G2M(3) Q4D_G2M(4) Q4D_G2M(5) Q4D_G2M(6) Q4D_G2M(7)
+    Q4D_G2M(8) Q4D_G2M(9) Q4D_G2M(10) Q4D_G2M(11) Q4D_G2M(12) Q4D_G2M(13)
+#undef Q4D_G2M
+    }
+}
+
+// T >= 该值时（且 Q4D_MMA=1）稠密 Q8_0 走 mma kernel
+int gemv2_mma_min_t() {
+    static const int v = [] { const char* e = std::getenv("Q4D_MMA_MIN_T"); const int t = e ? std::atoi(e) : 5; return t < 2 ? 2 : t; }();
+    return v;
 }
 
 }  // namespace
@@ -1711,7 +1940,9 @@ void gemv2_expert_batch(ExpertGemvPlan plan, const Gemv2Args* jobs, int n_jobs, 
             break;
         }
     }
-    gemv2_batch(jobs, n_jobs, blocks, tokens, st);
+    // 有 plan 时 T=1..4（及深验证 v3）的共享专家 Q8_0 在专家 kernel 里用旧算术（dp_q8_0 / dp_q8_0_deep），
+    // 回退到 gemv2 的 T 也必须用旧算术才与之逐位一致；无 plan 时所有 T 都走 gemv2，用统一算术。
+    if (n_jobs > 0) launch_gemv2({}, jobs, n_jobs, blocks, tokens, st, plan.stripes ? 0 : (gemv2_mma_mode() ? 1 : 0));
 }
 
 void gemv2_quantize(const float* x, Q8_1Block* qx, int in, int tokens, cudaStream_t st) {
@@ -1719,6 +1950,17 @@ void gemv2_quantize(const float* x, Q8_1Block* qx, int in, int tokens, cudaStrea
     const int blocks = in / 32;
     const dim3 grid((blocks + GEMV_WARPS - 1) / GEMV_WARPS, tokens);
     q4d_launch(k_quantize_q8_1, grid, 32 * GEMV_WARPS, 0, st, x, qx, blocks);
+}
+
+int gemv2_mma_mode() {
+    static const int m = [] { const char* e = std::getenv("Q4D_MMA"); return e ? std::atoi(e) : 1; }();
+    return m;
+}
+
+int gemv2_mma_blocks(const Gemv2Args& j) {
+    if (!gemv2_mma_ok(j)) return gemv2_blocks(j);
+    const int rows = j.a.nrows < 0 ? j.a.w.out - j.a.r0 : j.a.nrows;
+    return rows > 0 ? (rows + 15) / 16 : 0;
 }
 
 int gemv2_blocks(const Gemv2Args& j) {
@@ -1729,11 +1971,18 @@ int gemv2_blocks(const Gemv2Args& j) {
 }
 
 void gemv2(const Gemv2Args& j, int tokens, cudaStream_t st) {
-    launch_gemv2(j, nullptr, 0, gemv2_blocks(j), tokens, st);
+    const int mode = gemv2_mma_mode();
+    if (mode == 1 && tokens >= gemv2_mma_min_t() && tokens <= VMAX_DEEP && gemv2_mma_ok(j))
+        return launch_gemv2_mma(j, nullptr, 0, gemv2_mma_blocks(j), tokens, st);
+    launch_gemv2(j, nullptr, 0, gemv2_blocks(j), tokens, st, mode ? 1 : 0);
 }
 
-void gemv2_batch(const Gemv2Args* d_jobs, int n_jobs, int total_blocks, int tokens, cudaStream_t st) {
-    if (n_jobs > 0) launch_gemv2({}, d_jobs, n_jobs, total_blocks, tokens, st);
+void gemv2_batch(const Gemv2Args* d_jobs, int n_jobs, int total_blocks, int tokens, cudaStream_t st, int mma_total) {
+    if (n_jobs <= 0) return;
+    const int mode = gemv2_mma_mode();
+    if (mode == 1 && mma_total > 0 && tokens >= gemv2_mma_min_t() && tokens <= VMAX_DEEP)
+        return launch_gemv2_mma({}, d_jobs, n_jobs, mma_total, tokens, st);
+    launch_gemv2({}, d_jobs, n_jobs, total_blocks, tokens, st, mode ? 1 : 0);
 }
 
 }  // namespace q4d

@@ -209,7 +209,7 @@ void Decoder::verify_forward(int T) {
         }
         hc_mix_v(L.hc_attn, false, 2 * il, T);
         if (!deep_old) {
-            gemv2_batch(bv_attn_[il].d, (int) bv_attn_[il].h.size(), bv_attn_[il].total, T, st_);
+            gemv2_batch(bv_attn_[il].d, (int) bv_attn_[il].h.size(), bv_attn_[il].total, T, st_, bv_attn_[il].mtotal);
         } else {
             gemv2_batch(bv_attn_[il].d, (int) bv_attn_[il].h.size(), bv_attn_[il].total, std::min(T, 8), st_);
             if (T > 8) {
