@@ -1748,59 +1748,65 @@ __global__ void __launch_bounds__(NT) k_gate_router2(const uint8_t* W, size_t ro
     if (!last) return;
     __threadfence();
     const int TT = MR ? T : 1;
-    __shared__ __align__(16) float p[6][N_EXPERT];
-    __shared__ float sh[6][8];
-    __shared__ float cv[6][64]; __shared__ int ci[6][64];
+    // 尾部：每行一个 warp（T ≤ 6 ≤ NW）。lane 持有 8 组各一个值，8 条 shuffle 链互相独立（指令级并行），不需要块级同步。
+    // 归约序列与 gate_tail 相同：组内 xor 蝶形 -> 按组号 0..7 依次合并。
+    __shared__ float cpv[6][64]; __shared__ int cpi[6][64];
     __shared__ int sid[6][TOPK]; __shared__ float sw[6][TOPK];
-    // 1) 每 (行, 组) 由一个 warp：组 max（xor 蝶形）
-    for (int q = warp; q < TT * 8; q += NW) {
-        const int rr = q / 8, g = q % 8;
-        const float v0 = __ldcg(l + (size_t) rr * N_EXPERT + g * 32 + lane);
-        p[rr][g * 32 + lane] = v0;
-        float v = v0;
+    if (warp < TT) {
+        const int rr = warp;
+        float v[8];
 #pragma unroll
-        for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
-        if (lane == 0) sh[rr][g] = v;
-    }
-    __syncthreads();
-    // 2) 组 sum（warp_sum），ex 暂存在 p
-    for (int q = warp; q < TT * 8; q += NW) {
-        const int rr = q / 8, g = q % 8;
+        for (int g = 0; g < 8; ++g) v[g] = __ldcg(l + (size_t) rr * N_EXPERT + g * 32 + lane);
+        float gm[8];
+#pragma unroll
+        for (int g = 0; g < 8; ++g) gm[g] = v[g];
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1)
+#pragma unroll
+            for (int g = 0; g < 8; ++g) gm[g] = fmaxf(gm[g], __shfl_xor_sync(0xffffffffu, gm[g], o));
         float mx = -INFINITY;
-        for (int i = 0; i < 8; ++i) mx = fmaxf(mx, sh[rr][i]);
-        const float ex = expf(p[rr][g * 32 + lane] - mx);
-        p[rr][g * 32 + lane] = ex;
-        const float v = warp_sum(ex);
-        __syncwarp();
-        if (lane == 0) cv[rr][g] = v;   // 借 cv 存组和
-    }
-    __syncthreads();
-    // 3) 概率 + 组内双调排序（降序），前 8 个进候选
-    for (int q = warp; q < TT * 8; q += NW) {
-        const int rr = q / 8, g = q % 8;
+#pragma unroll
+        for (int g = 0; g < 8; ++g) mx = fmaxf(mx, gm[g]);
+        float ex[8], gs[8];
+#pragma unroll
+        for (int g = 0; g < 8; ++g) { ex[g] = expf(v[g] - mx); gs[g] = ex[g]; }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1)
+#pragma unroll
+            for (int g = 0; g < 8; ++g) gs[g] += __shfl_xor_sync(0xffffffffu, gs[g], o);
         float sum = 0.f;
-        for (int i = 0; i < 8; ++i) sum += cv[rr][i];
-        float v = p[rr][g * 32 + lane] / sum; int iv = g * 32 + lane;
-        p[rr][iv] = v;
+#pragma unroll
+        for (int g = 0; g < 8; ++g) sum += gs[g];
+        float pv[8]; int pi[8];
+#pragma unroll
+        for (int g = 0; g < 8; ++g) { pv[g] = ex[g] / sum; pi[g] = g * 32 + lane; }
+        // 8 组各自在 warp 内双调排序（概率降序、编号升序）
 #pragma unroll
         for (int k = 2; k <= 32; k <<= 1) {
 #pragma unroll
             for (int j = k >> 1; j > 0; j >>= 1) {
-                const float o = __shfl_xor_sync(0xffffffffu, v, j); const int oi = __shfl_xor_sync(0xffffffffu, iv, j);
-                const bool keep_better = ((lane & j) == 0) == ((lane & k) == 0);   // 该段降序时低位 lane 留较优者
-                if (keep_better == gr_better(o, oi, v, iv)) { v = o; iv = oi; }
+                const bool keep_better = ((lane & j) == 0) == ((lane & k) == 0);
+#pragma unroll
+                for (int g = 0; g < 8; ++g) {
+                    const float o = __shfl_xor_sync(0xffffffffu, pv[g], j); const int oi = __shfl_xor_sync(0xffffffffu, pi[g], j);
+                    if (keep_better == gr_better(o, oi, pv[g], pi[g])) { pv[g] = o; pi[g] = oi; }
+                }
             }
         }
-        if (lane < 8) { ci[rr][g * 8 + lane] = iv; }
-    }
-    __syncthreads();
-    // 4) 每行 64 个候选里排名（同样的全序）
-    for (int t = threadIdx.x; t < TT * 64; t += NT) {
-        const int rr = t / 64, c = t % 64;
-        const int e = ci[rr][c]; const float pe = p[rr][e];
-        int rank = 0;
-        for (int j = 0; j < 64; ++j) { const int f = ci[rr][j]; rank += gr_better(p[rr][f], f, pe, e); }
-        if (rank < TOPK) { sid[rr][rank] = e; sw[rr][rank] = pe; }
+        if (lane < 8) {
+#pragma unroll
+            for (int g = 0; g < 8; ++g) { cpv[rr][g * 8 + lane] = pv[g]; cpi[rr][g * 8 + lane] = pi[g]; }
+        }
+        __syncwarp();
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int c = lane + 32 * h;
+            const float pe = cpv[rr][c]; const int e = cpi[rr][c];
+            int rank = 0;
+#pragma unroll 16
+            for (int j = 0; j < 64; ++j) rank += gr_better(cpv[rr][j], cpi[rr][j], pe, e);
+            if (rank < TOPK) { sid[rr][rank] = e; sw[rr][rank] = pe; }
+        }
     }
     __syncthreads();
     // 5) 归一化（同 gate_tail）
@@ -1867,10 +1873,10 @@ void gate_router(const WView& w, const float* x, size_t xs, float* logits, int32
     if (dbg_v && !dbg_done) { cudaStreamCaptureStatus cs; Q4D_CK(cudaStreamIsCapturing(st, &cs)); if (cs == cudaStreamCaptureStatusNone) { Q4D_CK(cudaMemcpyToSymbolAsync(g_gate_dbg, &dbg_v, sizeof dbg_v, 0, cudaMemcpyHostToDevice, st)); dbg_done = true; } }
 #define Q4D_GR(R)     if (T == 1) q4d_launch(k_gate_router<false, R>, dim3(N_EXPERT / R, 1), R * 64, 0, st, w.p, w.row_bytes, x, xs, logits, ids, rw,                            1, vmax, umax, uids, umap, uw);     else q4d_launch(k_gate_router<true, R>, dim3(N_EXPERT / R, T), R * 64, 0, st, w.p, w.row_bytes, x, xs, logits, ids, rw,                     T, vmax, umax, uids, umap, uw);
     static const bool use_old = std::getenv("Q4D_GATE_OLD") != nullptr;   // 回退 M4 P2a 版
-    static const int nt = [] { const char* v = std::getenv("Q4D_GATE_NT"); return v ? std::atoi(v) : 128; }();
+    static const int nt = [] { const char* v = std::getenv("Q4D_GATE_NT"); return v ? std::atoi(v) : 256; }();   // 尾部每行一个 warp：需 NT/32 ≥ T
     if (!use_old) {
 #define Q4D_GR2(N)     if (T == 1) q4d_launch(k_gate_router2<N, false>, dim3(N_EXPERT / (N / 64), 1), N, 0, st, w.p, w.row_bytes, x, xs, logits, ids, rw, 1, vmax, umax, uids, umap, uw);     else q4d_launch(k_gate_router2<N, true>, dim3(N_EXPERT / (N / 64), T), N, 0, st, w.p, w.row_bytes, x, xs, logits, ids, rw, T, vmax, umax, uids, umap, uw);
-        if (nt == 256) { Q4D_GR2(256) } else if (nt == 64) { Q4D_GR2(64) } else { Q4D_GR2(128) }
+        if (nt == 128 && T <= 4) { Q4D_GR2(128) } else if (nt == 512) { Q4D_GR2(512) } else { Q4D_GR2(256) }
 #undef Q4D_GR2
         return;
     }
