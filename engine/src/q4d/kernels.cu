@@ -1207,6 +1207,7 @@ __global__ void __launch_bounds__(1024) k_router_union(const float* l, int32_t* 
 // 门控 GEMV + 路由（+ T 行并集）合一（M4 P2a）。块 (x, 行)：每块 4 个专家 logit，与 gemv_kernel（F32、in=2048、wpr=2）
 // 同样的 lane 分工与累加 -> logit 逐位相同。每行最后完成的块（计数器）做该行 softmax/top-8（与 k_router 同序列）；
 // 多行时最后完成的行再求并集（与 k_router_union 同顺序）。计数器由最后一个块清零，可被 graph 反复重放。
+__device__ int g_gate_dbg;   // 微基准拆分用：1 = 跳过尾部（top-8 与并集），2 = 连计数器一起跳过；正常为 0
 __device__ int g_gate_cnt[8];   // [0..6]：各行计数；[7]：行间计数（T ≤ 6）
 // 尾部（每行最后完成的块）：NT 个线程处理 256 个专家，按"虚拟 warp"（专家 32 个一组）复现 256 线程的 block_max / block_sum
 // 归约序列（组内 xor 蝶形，再按组号依次合并）-> 与 k_router 逐位相同。
@@ -1280,12 +1281,15 @@ __global__ void __launch_bounds__(RPB * 64) k_gate_router(const uint8_t* W, size
     __syncthreads();
     if (part == 0 && lane == 0) lr[r] = s + red[warp + 1];
     __syncthreads();
+    const int dbg = g_gate_dbg;
+    if (dbg == 2) return;
     if (threadIdx.x == 0) {
         __threadfence();
         last = atomicAdd(&g_gate_cnt[row], 1) == (int) gridDim.x - 1;
     }
     __syncthreads();
     if (!last) return;
+    if (dbg == 1) { if (threadIdx.x == 0) g_gate_cnt[row] = 0; return; }
     __threadfence();
     gate_tail<RPB * 64>(lr, ids + row * 8, wout + row * 8);
     if (threadIdx.x == 0) g_gate_cnt[row] = 0;
@@ -1721,6 +1725,8 @@ void router_union(const float* logits, int32_t* ids, float* w, int T, int vmax, 
 void gate_router(const WView& w, const float* x, size_t xs, float* logits, int32_t* ids, float* rw, int T, int vmax, int umax,
                  int32_t* uids, int32_t* umap, float* uw, cudaStream_t st) {
     static const int rpb = [] { const char* v = std::getenv("Q4D_GATE_RPB"); return v ? std::atoi(v) : 4; }();
+    static const bool dbg_set = [] { const char* v = std::getenv("Q4D_GATE_DBG"); if (v) { const int d = std::atoi(v); Q4D_CK(cudaMemcpyToSymbol(g_gate_dbg, &d, sizeof d)); } return true; }();
+    (void) dbg_set;
 #define Q4D_GR(R)     if (T == 1) q4d_launch(k_gate_router<false, R>, dim3(N_EXPERT / R, 1), R * 64, 0, st, w.p, w.row_bytes, x, xs, logits, ids, rw,                            1, vmax, umax, uids, umap, uw);     else q4d_launch(k_gate_router<true, R>, dim3(N_EXPERT / R, T), R * 64, 0, st, w.p, w.row_bytes, x, xs, logits, ids, rw,                     T, vmax, umax, uids, umap, uw);
     switch (rpb) {
     case 1: Q4D_GR(1) break;
