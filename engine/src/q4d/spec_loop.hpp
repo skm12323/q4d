@@ -47,7 +47,7 @@ private:
     float tau_[4] = {0.f, 0.9f, 0.9f, 0.9f};
     int32_t* d_deff_ = nullptr;
     // P4 查找草稿（Q4D_LOOKUP=0 关；Q4D_LOOKUP_P=min_match,thr,kmax,alpha）
-    bool lookup_ = false; int lk_min_ = 4, lk_kmax_ = 12; float lk_thr_ = 0.7f, lk_alpha_ = 0.3f;
+    bool lookup_ = false; int lk_min_ = 6, lk_kmax_ = 12; float lk_thr_ = 0.8f, lk_alpha_ = 0.3f;   // 循环内实测：匹配 ≥ 6、EMA ≥ 0.8 时全新生成不退化
     LookupState* d_lk_ = nullptr;
     // 在当前捕获流 st 上加一个 IF 节点，并把 body() 捕获进它的子图（在 st2_ 上）
     template <class F> void add_if(cudaStream_t st, cudaGraphConditionalHandle h, F&& body);
