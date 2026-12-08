@@ -40,7 +40,8 @@ int main(int argc, char** argv) {
         Q4D_CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
         for (int i = 0; i < N; ++i) {
             // 每个 kernel 读不同区域，避免 L2 命中（两份缓冲交替作依赖）
-            const float* bp = big + (size_t) ((i * (size_t) g * kb * 256) % (BIG / 4 - (size_t) g * kb * 256 + 1));
+            const size_t span = (size_t) g * kb * 256, slots = span ? (BIG / 4) / span : 1;   // 以 float 计；区域按 span 对齐
+            const float* bp = big + (span ? (size_t) (i % slots) * span : 0);
             q4d_launch(k_chain, g, th, 0, st, (i & 1) ? b : a, (i & 1) ? a : b, bp, kb * 1024);
         }
         Q4D_CK(cudaStreamEndCapture(st, &gr)); Q4D_CK(cudaGraphInstantiate(&ge, gr, 0));
