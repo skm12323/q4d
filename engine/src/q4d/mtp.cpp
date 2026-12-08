@@ -21,7 +21,7 @@ Mtp::Mtp(const ModelW& w, int max_ctx) : w_(w), m_(w.mtp), max_ctx_(max_ctx) {
     Q4D_CK(cudaMalloc(&d_posn_, 8)); set_pos(0);
     Q4D_CK(cudaMallocHost(&h_e_, N_EMBD * 4)); Q4D_CK(cudaMallocHost(&h_tok_, 4));
     d_e_ = dz(N_EMBD); d_h_ = dz(HC * N_EMBD); d_X_ = dz(HC * 2 * N_EMBD); d_R_ = dz(HC * N_EMBD); d_xw_ = dz(HC * N_EMBD);
-    d_xn_ = dz(HC * N_EMBD); d_ss_ = dz(3 * 32); d_v_ = dz(512); d_lo_ = dz(HC_LR); d_gate_ = dz(HC * N_EMBD);
+    d_xn_ = dz(HC * N_EMBD); d_P_ = dz(HC * 512); d_ss_ = dz(3 * 32); d_v_ = dz(512); d_lo_ = dz(HC_LR); d_gate_ = dz(HC * N_EMBD);
     d_mixed_ = dz(N_EMBD); d_y_ = dz(N_EMBD);
     d_qg_ = dz(2 * N_HEAD * HEAD_DIM); d_k_ = dz(512); d_vv_ = dz(512); d_kraw_ = dz(IDX_DIM); d_qraw_ = dz(IDX_HEADS * IDX_DIM);
     d_qi_ = dz(IDX_HEADS * IDX_DIM); d_score_ = dz(IDX_MAX_POOLS); d_qn_ = dz(N_HEAD * HEAD_DIM); d_agate_ = dz(N_HEAD * HEAD_DIM);
@@ -107,13 +107,23 @@ void Mtp::set_pos(int pos) {
 }
 
 // 通用 HC_MIX：xw/ss 已由上一步写好；head 时用独立的 down（无 inject）
-void Mtp::hc_mix(const HcW& hw, bool head, int slot) {
+bool Mtp::hc_mix(const HcW& hw, bool head, int slot) {
     float* ss = d_ss_ + slot * 32;
+    const WView& dn = head ? hw.down : hw.down_inject;
+    static const bool old = std::getenv("Q4D_MTP_HC_OLD") != nullptr;
+    if (!old && dn.type == WType::Q8_0 && hw.up.type == WType::Q8_0) {
+        // P3a：与主模型相同的两段路径（split 内按路乘 RMS 缩放 -> up_mix 算 lo/up/混合并直接量化成 q8_1）
+        GemvArgs a; a.w = dn; a.x = d_xw_; a.x3 = ss; a.xmode = XM_HCNORM; a.y = d_v_;
+        gemv_hc_split(a, d_P_, st_);
+        hc_up_mix(hw.up, d_P_, dn.out, ss, d_xw_, d_mixed_, d_v_, st_, q_mix_);
+        return true;   // q_mix_ 已写好
+    }
     hc_xn(d_xw_, ss, d_xn_, st_);
     GemvArgs a; a.w = head ? hw.down : hw.down_inject; a.x = d_xn_; a.y = d_v_; gemv(a, st_);
     hc_lo(d_v_, HC_LR, d_lo_, nullptr, st_);
     GemvArgs b; b.w = hw.up; b.x = d_lo_; b.y = d_gate_; gemv(b, st_);
     hc_mix_out_ss(d_xw_, ss, d_gate_, d_mixed_, st_);
+    return false;
 }
 
 void Mtp::forward(bool with_head) {
@@ -128,9 +138,8 @@ void Mtp::forward(bool with_head) {
     gemv2_quantize(d_X_, q_X_, 2 * N_EMBD, HC, st_);
     run_b2(b_eh_, HC);   // eh_proj 逐路：4096 -> 2048，4 路当 4 列
     hc_ss(d_R_, d_ss_, L.hc_attn.norm, d_xw_, st_);
-    hc_mix(L.hc_attn, false, 0);
     // QSA（base 为空，全部在自有缓存里）
-    gemv2_quantize(d_mixed_, q_mix_, N_EMBD, 1, st_);
+    if (!hc_mix(L.hc_attn, false, 0)) gemv2_quantize(d_mixed_, q_mix_, N_EMBD, 1, st_);
     run_b2(b_attn_, 1);
     idx_prep(d_kraw_, d_qraw_, L.idx_q_norm, L.idx_k_norm, d_posn_, nullptr, 0, idx_, d_qi_, st_);
     idx_score(d_qi_, d_posn_, nullptr, 0, idx_, max_ctx_ / KPOOL, d_score_, st_);
@@ -139,19 +148,18 @@ void Mtp::forward(bool with_head) {
     qsa_attn(d_qn_, nullptr, nullptr, 0, kv_k_, kv_v_, d_cells_, d_ncells_, d_agate_, d_o_, st_, nullptr, q_o_);
     run_b2(b_out_, 1);
     hc_combine_ss(d_R_, d_y_, nullptr, nullptr, d_v_, d_ss_ + 32, L.hc_ffn.norm, d_xw_, st_);
-    hc_mix(L.hc_ffn, false, 1);
+    const bool qm_ffn = hc_mix(L.hc_ffn, false, 1);
     // MoE
     { GemvArgs a; a.w = L.gate_inp; a.x = d_mixed_; a.y = d_rl_; gemv(a, st_); }
     if (!b_gu_.plan.rl) router_top8(d_rl_, d_ids_, d_rw_, st_);   // 融合时在 gate/up 专家 kernel 里做
-    gemv2_quantize(d_mixed_, q_mix_, N_EMBD, 1, st_);
+    if (!qm_ffn) gemv2_quantize(d_mixed_, q_mix_, N_EMBD, 1, st_);
     run_b2(b_gu_, 1);
     if (!b_down_.plan.fuse_swiglu) swiglu(d_ge_, d_ue_, d_he_, (TOPK + 1) * FF_EXP, st_, q_he_);
     run_b2(b_down_, 1);
     hc_combine_ss(d_R_, nullptr, d_ye_, d_shg_, d_v_, d_ss_ + 64, m_.head_norm, d_xw_, st_);
     if (with_head) {
         HcW hh; hh.norm = m_.head_norm; hh.down = m_.head_down; hh.up = m_.head_up;
-        hc_mix(hh, true, 2);
-        gemv2_quantize(d_mixed_, q_mix_, N_EMBD, 1, st_);
+        if (!hc_mix(hh, true, 2)) gemv2_quantize(d_mixed_, q_mix_, N_EMBD, 1, st_);
         run_b2(b_head_, 1);
         if (dev_mode_ && !std::getenv("Q4D_MTP_OLD_ARGMAX")) {   // argmax + 映射 + 写出 + 概率合成两个 kernel
             argmax_prob(d_logits_, n_head_, d_tv_, d_ti_, d_ts_, d_subids_, d_tok_, dev_tok_out_, dev_prob_out_, st_);

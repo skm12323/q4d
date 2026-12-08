@@ -33,7 +33,7 @@ private:
     const int32_t* dev_tok_in_ = nullptr; const float* dev_h_in_ = nullptr; int32_t* dev_tok_out_ = nullptr;
     float* dev_prob_out_ = nullptr;   // 非空时写草稿 top-1 概率（测量用）
     void forward(bool with_head);
-    void hc_mix(const HcW& hw, bool head, int slot);
+    bool hc_mix(const HcW& hw, bool head, int slot);   // 返回 true 表示 q_mix_ 已由 up_mix 写好
     const ModelW& w_;
     const MtpW& m_;
     int max_ctx_;
@@ -43,7 +43,7 @@ private:
     uint16_t *kv_k_ = nullptr, *kv_v_ = nullptr, *idx_ = nullptr;
     int32_t* d_posn_ = nullptr;
     float *h_e_ = nullptr; int32_t* h_tok_ = nullptr;           // pinned
-    float *d_e_, *d_h_, *d_X_, *d_R_, *d_xw_, *d_xn_, *d_ss_, *d_v_, *d_lo_, *d_gate_, *d_mixed_, *d_y_;
+    float *d_e_, *d_h_, *d_X_, *d_R_, *d_xw_, *d_xn_, *d_ss_, *d_v_, *d_lo_, *d_gate_, *d_mixed_, *d_y_, *d_P_ = nullptr;
     float *d_qg_, *d_k_, *d_vv_, *d_kraw_, *d_qraw_, *d_qi_, *d_score_, *d_qn_, *d_agate_, *d_o_;
     float *d_rl_, *d_rw_, *d_ge_, *d_ue_, *d_he_, *d_ye_, *d_shg_, *d_logits_, *d_tv_, *d_ts_ = nullptr;
     int32_t *d_ids_, *d_cells_, *d_ncells_, *d_ti_, *d_tok_;
