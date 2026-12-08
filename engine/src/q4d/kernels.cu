@@ -1751,6 +1751,7 @@ __global__ void __launch_bounds__(NT) k_gate_router2(const uint8_t* W, size_t ro
         if (part == 0 && lane == 0)
             for (int rr = 0; rr < TT; ++rr) l[(size_t) rr * N_EXPERT + r] = red[rr][warp] + red[rr][warp + 1];
     }
+    if (g_gate_dbg == 2) return;
     __shared__ int last;
     __syncthreads();
     if (threadIdx.x == 0) {
@@ -1759,6 +1760,7 @@ __global__ void __launch_bounds__(NT) k_gate_router2(const uint8_t* W, size_t ro
     }
     __syncthreads();
     if (!last) return;
+    if (g_gate_dbg == 1) { if (threadIdx.x == 0) g_gate2_cnt = 0; return; }
     __threadfence();
     // 尾部：每行一个 warp（T ≤ 6 ≤ NW）。lane 持有 8 组各一个值，8 条 shuffle 链互相独立（指令级并行），不需要块级同步。
     // 归约序列与 gate_tail 相同：组内 xor 蝶形 -> 按组号 0..7 依次合并。
@@ -1832,6 +1834,7 @@ __global__ void __launch_bounds__(NT) k_gate_router2(const uint8_t* W, size_t ro
     }
     if (threadIdx.x == 0) g_gate2_cnt = 0;
     if constexpr (!MR) return;
+    if (g_gate_dbg == 3) return;
     __syncthreads();
     // 6) 并集（首次出现顺序，同 k_gate_router）
     __shared__ int sfirst[48], sm[48], su[48], sn;
