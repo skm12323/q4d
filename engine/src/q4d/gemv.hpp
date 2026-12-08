@@ -83,6 +83,8 @@ struct ExpertGemvPlan {
     bool fuse_swiglu = false;          // down：全部 job 都给了 sg/su
     bool v3 = false;                   // T=2..4，建计划时由 Q4D_EXPERT_V3 选择
     bool pf_shared = false;            // P3b：共享专家权重在 pdl_sync 前预取进 L2（Q4D_EXPERT_PF=0 关）
+    bool blk_dot = false;              // P4：统一整块精确整数点积算术（Q4D_MMA=0 关）
+    int mma_nh = 3;                    // P4：深验证路由专家走 mma 的命中行数阈值（Q4D_MMA_NH）
     int pipe_sms = 0;                  // T=1..4 四级流水的 SM 数，Q4D_EXPERT_PIPE=0 时为 0
     // 融合路由（gate/up，T=1）：每个路由 CTA 从 rl[256] 自算 top-8（与 k_router 相同），块 0 写回 ids/rw
     const float* rl = nullptr; int32_t* ids_out = nullptr; float* rw_out = nullptr;

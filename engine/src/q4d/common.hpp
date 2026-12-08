@@ -49,4 +49,24 @@ inline bool deep_chunk_old() {
     return old;
 }
 
+// P4: 深验证 int8 mma 与统一整块精确整数点积算术（默认开；Q4D_MMA=0 完整回退到原 dp4a 算术与实现）
+inline bool mma_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("Q4D_MMA");
+        return !e || e[0] == '\0' || e[0] != '0';
+    }();
+    return on;
+}
+
+// 深验证路由专家走 mma 的命中行数阈值（默认 3，可由 Q4D_MMA_NH=1..5 调优）
+inline int mma_expert_nh() {
+    static const int nh = [] {
+        const char* e = std::getenv("Q4D_MMA_NH");
+        if (!e || e[0] == '\0') return 3;
+        const int v = std::atoi(e);
+        return v < 1 ? 1 : (v > 5 ? 5 : v);
+    }();
+    return nh;
+}
+
 }  // namespace q4d
