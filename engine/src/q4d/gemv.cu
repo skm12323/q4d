@@ -663,57 +663,128 @@ __device__ __forceinline__ void dp_q6_K(const uint8_t* row, const Q8_1Block* x, 
 //          （即 warp 内 xor 1/2/4/8/16 的蝶形归约 warp_sum_rev；mma 版每个 warp 持有连续的叶）
 //   行和 = ((T_0 + T_1) + T_2) + ...，再按需乘 y_scale。
 // dp4a 版（所有 T）与 mma 版（深验证）都严格按这个顺序算 -> 任一 T 的每行与 T=1 逐位相同。
-// dp4a 版：每 8 lane 一组处理 8 个相邻块，lane k 读每块第 k 个字；组内 reduce-scatter（7 次整数 shfl）后 lane L 恰好持有块 base+L 的 I。
-// 指令数与旧版相当（每 32 块每列：8 dp4a + 7 shfl + 7 add + 14 sel + 3 浮点，旧版 8×(dp4a+i2f+mul+fma)+8 次 d 读），权重读更少。
 __device__ __forceinline__ float warp_sum_rev(float v) {
 #pragma unroll
     for (int o = 1; o < 32; o <<= 1) v += __shfl_xor_sync(FULL_WARP, v, o);
     return v;
 }
 
-__device__ __forceinline__ int q8_rs8(const int (&v)[8], int k) {
-    const bool b2 = k & 4, b1 = k & 2, b0 = k & 1;
-    int u[4];
+// dp4a 版（T=1、浅验证，以及不走 mma 的 job）：lane L 自己算块 base+L 的整数点积（8 次链式 dp4a，无 shfl），
+// 再 fmaf 进自己的累加器。行窗口（32 块 = 1088 B，对 Q6_K 为 4 个超块 = 840 B）先由整个 warp 合并读（8B 一次）进 SMEM，
+// 各 lane 再从 SMEM 读自己的块；激活由整个 CTA 一次拷进 SMEM（放得下时），各 lane 读自己的块。
+// 指令数（T=4，每 32 块每 lane）：权重约 25 条 + 每列 5 次 LDS + 8 dp4a + 3 浮点，约为旧版 dp_q8_0 的一半。
+constexpr int GEMV2_WST = 1104;   // 每 warp 的行窗口缓冲（1088 B + 余量，16B 对齐）
+// 激活 SMEM 容量（q8_1 块数，T*nx 不超过才拷）。T <= 2 直接从 L1 读（扇区量够用，省一次 __syncthreads 的延迟）
+template <int T> constexpr int gemv2_xst_blocks = T <= 2 ? 1 : 256;
+// 行窗口能否用 8B 合并读进 SMEM（预取与计算两处用同一判定）
+__device__ __forceinline__ bool q8_win_stage(const uint8_t* row, int nb) { return (((uintptr_t) row) & 7) == 0 && (nb & 3) == 0; }
+__device__ __forceinline__ bool q6_win_stage(const uint8_t* row, int nb) { return (((uintptr_t) row) & 7) == 0 && nb == 32; }
+
+// 2B 对齐地址 P 起的 8 个 32 位字（读 [P & ~3, P + 32)，不越过 P+32）：无分支，8 次 32 位读 + 1 次 16 位读 + 8 次 funnel
+// 要求 (P & ~3) 可读：P ≡ 2 (mod 4) 时会读 P-2、P-1。
+__device__ __forceinline__ void ld_words8(const uint8_t* P, uint32_t (&w)[8]) {
+    const uintptr_t u = (uintptr_t) P;
+    const uint32_t* z = (const uint32_t*) (u & ~(uintptr_t) 3);
+    const unsigned s = (unsigned) (u & 2) * 8;   // 0 或 16
+    uint32_t zz[8];
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const int snd = b2 ? v[i] : v[i + 4], keep = b2 ? v[i + 4] : v[i];
-        u[i] = keep + __shfl_xor_sync(FULL_WARP, snd, 4);
-    }
-    int w[2];
+    for (int m = 0; m < 8; ++m) zz[m] = z[m];
+    const uint32_t tail = *(const uint16_t*) (P + 30);   // s == 16 时用到低 16 位（P+30, P+31）
 #pragma unroll
-    for (int i = 0; i < 2; ++i) {
-        const int snd = b1 ? u[i] : u[i + 2], keep = b1 ? u[i + 2] : u[i];
-        w[i] = keep + __shfl_xor_sync(FULL_WARP, snd, 2);
+    for (int m = 0; m < 7; ++m) w[m] = __funnelshift_r(zz[m], zz[m + 1], s);
+    w[7] = __funnelshift_r(zz[7], tail, s);
+}
+
+// warp 把 [src, src + bytes) 拷到 dst（src、dst 8B 对齐，bytes % 8 == 0）
+__device__ __forceinline__ void warp_stage8(uint8_t* dst, const uint8_t* src, int bytes, int lane) {
+    __syncwarp();
+    for (int i = lane; i < bytes / 8; i += 32) reinterpret_cast<uint2*>(dst)[i] = __ldg(reinterpret_cast<const uint2*>(src) + i);
+    __syncwarp();
+}
+
+// x：激活（SMEM 或全局，通用指针），块 b 的 qs 8B 对齐
+__device__ __forceinline__ int dot8_x(const uint32_t (&w)[8], const Q8_1Block& xb, int lo, int hi) {
+    const int2* q = reinterpret_cast<const int2*>(xb.qs);
+    int s = 0;
+#pragma unroll
+    for (int m = 0; m < 4; ++m) {
+        if (2 * m < lo || 2 * m >= hi) continue;
+        const int2 v = q[m];
+        s = __dp4a((int) w[2 * m], v.x, s);
+        s = __dp4a((int) w[2 * m + 1], v.y, s);
     }
-    const int snd = b0 ? w[0] : w[1], keep = b0 ? w[1] : w[0];
-    return keep + __shfl_xor_sync(FULL_WARP, snd, 1);
+    return s;
 }
 
 template <int T>
 __device__ __forceinline__ void dp_q8_0_canon(const uint8_t* row, const Q8_1Block* x, int nx,
-                                             int lane, int part, int wpr, float (&sum)[T]) {
-    const int g = lane >> 3, k = lane & 7;
+                                             int lane, int part, int wpr, uint8_t* wbuf, bool pre, float (&sum)[T]) {
+    // pre：第一个窗口已在 pdl_sync 之前读进 wbuf
     for (int base = 32 * part; base < nx; base += 32 * wpr) {
-        int w[8];
-#pragma unroll
-        for (int kk = 0; kk < 8; ++kk) {
-            const int b = base + 8 * g + kk;
-            w[kk] = b < nx ? (int) load_word_u16(row + b * 34 + 2 + 4 * k) : 0;
+        const int nb = min(32, nx - base);
+        const uint8_t* wb = row + base * 34;
+        if (q8_win_stage(row, nb)) {   // 窗口起点 = row + 1088k
+            if (!(pre && base == 32 * part)) warp_stage8(wbuf, wb, nb * 34, lane);
+            wb = wbuf;
         }
-        const int bo = base + lane;
-        const bool own = bo < nx;
-        const float dw = own ? h2f(*(const uint16_t*) (row + bo * 34)) : 0.f;
+        if (lane < nb) {
+            const uint8_t* P = wb + lane * 34;
+            uint32_t w[8];
+            ld_words8(P + 2, w);   // (P+2) & ~3 >= P：总在块内
+            const float dw = h2f(*(const uint16_t*) P);
+            const int b = base + lane;
 #pragma unroll
-        for (int t = 0; t < T; ++t) {
-            const Q8_1Block* xt = x + t * nx;
-            int v[8];
-#pragma unroll
-            for (int kk = 0; kk < 8; ++kk) {
-                const int b = base + 8 * g + kk;
-                v[kk] = b < nx ? __dp4a(w[kk], xt[b].qs[k], 0) : 0;
+            for (int t = 0; t < T; ++t) {
+                const Q8_1Block& xb = x[t * nx + b];
+                const int dot = dot8_x(w, xb, 0, 8);
+                sum[t] = __fmaf_rn(__fmul_rn(dw, xb.d), (float) dot, sum[t]);
             }
-            const int dot = q8_rs8(v, k);
-            if (own) sum[t] = __fmaf_rn(__fmul_rn(dw, xt[bo].d), (float) dot, sum[t]);
+        }
+    }
+}
+
+// Q6_K：q8_1 块 b 的 I = s_lo * Σ(前 16 值) + s_hi * Σ(后 16 值)（精确整数），再 acc = fmaf(d * d_x, (float) I, acc)。
+// 布局同 ggml dequantize_row_q6_K：y[128h + 32q + l] = ql[64h + 32(q&1) + l] 的第 (q>>1) 个半字节 | qh[32h + l] 的第 q 个 2 位。
+// al4：行起点 4B 对齐（ld_words8 在超块未 4B 对齐时会读前一超块的末 2 字节；否则退回 16 位读）。
+template <int T>
+__device__ __forceinline__ void dp_q6_K_canon(const uint8_t* row, const Q8_1Block* x, int nx,
+                                             int lane, int part, int wpr, uint8_t* wbuf, bool pre, float (&sum)[T]) {
+    const bool al4 = (((uintptr_t) row) & 3) == 0;
+    for (int base = 32 * part; base < nx; base += 32 * wpr) {
+        const int nb = min(32, nx - base);   // nx % 8 == 0
+        const uint8_t* wb = row + (base / 8) * 210;
+        if (q6_win_stage(row, nb)) {
+            if (!(pre && base == 32 * part)) warp_stage8(wbuf, wb, 840, lane);
+            wb = wbuf;
+        }
+        if (lane < nb) {
+            const uint8_t* S = wb + (lane >> 3) * 210;
+            const int c = lane & 7, h = c >> 2, q = c & 3;
+            uint32_t ql[8], qh[8];
+            if (al4) {
+                ld_words8(S + 64 * h + 32 * (q & 1), ql);
+                ld_words8(S + 128 + 32 * h, qh);
+            } else {
+#pragma unroll
+                for (int m = 0; m < 8; ++m) {
+                    ql[m] = load_word_u16(S + 64 * h + 32 * (q & 1) + 4 * m);
+                    qh[m] = load_word_u16(S + 128 + 32 * h + 4 * m);
+                }
+            }
+            uint32_t w[8];
+#pragma unroll
+            for (int m = 0; m < 8; ++m)
+                w[m] = __vsub4(((ql[m] >> (4 * (q >> 1))) & 0x0f0f0f0fu) | (((qh[m] >> (2 * q)) & 0x03030303u) << 4), 0x20202020u);
+            const unsigned scw = *(const uint16_t*) (S + 192 + 8 * h + 2 * q);
+            const int sl = (int8_t) (scw & 0xff), sh = (int8_t) (scw >> 8);
+            const float d = h2f(*(const uint16_t*) (S + 208));
+            const int b = base + lane;
+#pragma unroll
+            for (int t = 0; t < T; ++t) {
+                const Q8_1Block& xb = x[t * nx + b];
+                const int dot = sl * dot8_x(w, xb, 0, 4) + sh * dot8_x(w, xb, 4, 8);
+                sum[t] = __fmaf_rn(__fmul_rn(d, xb.d), (float) dot, sum[t]);
+            }
         }
     }
 }
@@ -739,49 +810,6 @@ __device__ __forceinline__ void mma_s8_16816(int (&c)[4], uint32_t a0, uint32_t 
     asm("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
         : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
         : "r"(a0), "r"(a1), "r"(b0));
-}
-
-// Q6_K 第 c 个 q8_1 块（c = 0..7，32 值）的第 kw 个字（4 个有符号 6 位值，减 32 后）与该字所属 16 值子块的尺度下标。
-// 布局同 ggml dequantize_row_q6_K：y[128h + 32q + l] = ql[64h + 32(q&1) + l] 的第 (q>>1) 个半字节 | qh[32h + l] 的第 q 个 2 位。
-__device__ __forceinline__ int q6k_word(const uint8_t* blk, int c, int kw) {
-    const int h = c >> 2, q = c & 3;
-    const uint32_t ql = load_word_u16(blk + 64 * h + 32 * (q & 1) + 4 * kw);
-    const uint32_t qh = load_word_u16(blk + 128 + 32 * h + 4 * kw);
-    const uint32_t v = ((ql >> (4 * (q >> 1))) & 0x0f0f0f0fu) | (((qh >> (2 * q)) & 0x03030303u) << 4);
-    return (int) __vsub4(v, 0x20202020u);
-}
-__device__ __forceinline__ int q6k_scale(const uint8_t* blk, int c, int hi) {
-    return ((const int8_t*) (blk + 192))[8 * (c >> 2) + 2 * (c & 3) + hi];
-}
-
-// Q6_K 统一算术（dp4a 版）：q8_1 块 c 的 I = s_lo * Σ(前 16 值) + s_hi * Σ(后 16 值)（精确整数），
-// 再 acc = fmaf(d * d_x, (float) I, acc)；叶/树/分区顺序与 Q8_0 完全相同（见上）。8 lane 一组正好一个超块。
-template <int T>
-__device__ __forceinline__ void dp_q6_K_canon(const uint8_t* row, const Q8_1Block* x, int nx,
-                                             int lane, int part, int wpr, float (&sum)[T]) {
-    const int g = lane >> 3, k = lane & 7;
-    for (int base = 32 * part; base < nx; base += 32 * wpr) {
-        const int sb = base / 8 + g;
-        const bool vs = sb < nx / 8;   // 本组的超块存在（lane 自己的块 base + lane 也在这个超块里）
-        const uint8_t* blk = row + (vs ? sb : 0) * 210;
-        int w[8], sc[8];
-#pragma unroll
-        for (int c = 0; c < 8; ++c) {
-            w[c] = vs ? q6k_word(blk, c, k) : 0;
-            sc[c] = q6k_scale(blk, c, k >> 2);
-        }
-        const int bo = base + lane;
-        const float d = vs ? h2f(*(const uint16_t*) (blk + 208)) : 0.f;
-#pragma unroll
-        for (int t = 0; t < T; ++t) {
-            const Q8_1Block* xt = x + t * nx;
-            int v[8];
-#pragma unroll
-            for (int c = 0; c < 8; ++c) v[c] = vs ? sc[c] * __dp4a(w[c], xt[base + 8 * g + c].qs[k], 0) : 0;
-            const int dot = q8_rs8(v, k);
-            if (vs) sum[t] = __fmaf_rn(__fmul_rn(d, xt[bo].d), (float) dot, sum[t]);
-        }
-    }
 }
 
 // ---- int8 tensor core 版（深验证稠密 GEMV：Q8_0 与 Q6_K LM head）----
@@ -1042,6 +1070,24 @@ __device__ __forceinline__ int gemv2_find_job(const Gemv2Args* jobs, int n_jobs,
 template <int T>
 __device__ __forceinline__ void gemv2_job(const Gemv2Args& j, int block, int canon) {
     const GemvArgs& a = j.a;
+    __shared__ __align__(16) Q8_1Block xst[gemv2_xst_blocks<T>];
+    __shared__ __align__(16) uint8_t wst[GEMV_WARPS][GEMV2_WST];
+    // 统一算术的稠密 Q8_0 / Q6_K：权重是静态的，pdl_sync 之前就把本 warp 的第一个行窗口读进 SMEM
+    const bool cq = canon && a.xmode == XM_PLAIN && (a.w.type == WType::Q8_0 || a.w.type == WType::Q6_K);
+    bool pre = false;
+    if (cq && !a.mat_ids) {
+        const int wpr0 = gemv2_wpr(a.w.type, a.w.in);
+        const int r = block * (GEMV_WARPS / wpr0) + (threadIdx.x / 32) / wpr0, part = (threadIdx.x / 32) % wpr0;
+        const int nr0 = a.nrows < 0 ? a.w.out - a.r0 : a.nrows, nx0 = a.w.in / 32, base = 32 * part;
+        if (r < nr0 && base < nx0) {
+            const uint8_t* row = a.w.p + (size_t) a.mat * a.w.mat_bytes + (size_t) (a.r0 + r) * a.w.row_bytes;
+            const int nb = min(32, nx0 - base);
+            uint8_t* wb = wst[threadIdx.x / 32];
+            if (a.w.type == WType::Q8_0) {
+                if (q8_win_stage(row, nb)) { warp_stage8(wb, row + base * 34, nb * 34, threadIdx.x % 32); pre = true; }
+            } else if (q6_win_stage(row, nb)) { warp_stage8(wb, row + (base / 8) * 210, 840, threadIdx.x % 32); pre = true; }
+        }
+    }
     // PDL：job 表与稠密权重是静态的，等上游之前先把本块要读的权重行预取进 L2；mat_ids / qx / y / y_scale 都在 wait 之后读
     if (!a.mat_ids) {
         const int wpr0 = gemv2_wpr(a.w.type, a.w.in), rpw0 = gemv2_rpw(a.w.type, a.w.in);
@@ -1111,6 +1157,16 @@ __device__ __forceinline__ void gemv2_job(const Gemv2Args& j, int block, int can
         __syncthreads();
     }
 
+    // 统一算术：激活整块拷进 SMEM（整个 CTA 同一 job、同一 qx），各 lane 读自己的块
+    const Q8_1Block* xq = j.qx;
+    if (cq && T * nx <= gemv2_xst_blocks<T>) {
+        const uint2* src = reinterpret_cast<const uint2*>(j.qx);
+        uint2* dst = reinterpret_cast<uint2*>(xst);
+        for (int i = threadIdx.x; i < T * nx * 5; i += blockDim.x) dst[i] = src[i];
+        __syncthreads();
+        xq = xst;
+    }
+
     float sum[T] = {};
     if (r < nrows) {
         const int mat = a.mat_ids ? a.mat_ids[a.mat_slot] : a.mat;
@@ -1118,13 +1174,13 @@ __device__ __forceinline__ void gemv2_job(const Gemv2Args& j, int block, int can
         switch (a.w.type) {
         case WType::Q8_0:
             if (hcnorm) dp_q8_0<T, true>(row, j.qx, nx, lane, part, wpr, hc, sum);
-            else if (canon) dp_q8_0_canon<T>(row, j.qx, nx, lane, part, wpr, sum);
+            else if (canon) dp_q8_0_canon<T>(row, xq, nx, lane, part, wpr, wst[warp], pre, sum);
             else dp_q8_0<T, false>(row, j.qx, nx, lane, part, wpr, hc, sum);
             break;
         case WType::Q4_K: dp_q45_K<T, false>(row, j.qx, nx, lane, part, wpr, sum); break;
         case WType::Q5_K: dp_q45_K<T, true>(row, j.qx, nx, lane, part, wpr, sum); break;
         case WType::Q6_K:
-            if (canon) dp_q6_K_canon<T>(row, j.qx, nx, lane, part, wpr, sum);
+            if (canon) dp_q6_K_canon<T>(row, xq, nx, lane, part, wpr, wst[warp], pre, sum);
             else dp_q6_K(row, j.qx, nx, lane, part, wpr, sum);
             break;
         default:
