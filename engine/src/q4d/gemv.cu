@@ -1297,7 +1297,10 @@ template <int T>
 static void launch_expert(ExpertGemvPlan p, const Gemv2Args* jobs, cudaStream_t st) {
     if constexpr (T <= 4) {
         // The fused router uses one thread per expert and needs the 256-thread CTA.
-        if (p.pipe_sms && !p.rl) return launch_expert_impl<T, true>(p, jobs, st);
+        // 实测（expert_bench，µs/层）只有 T=2 明显变快（gate/up Q4_K 19.5 -> 15.8），T=1 变慢、T=3/4 持平 -> 默认只对 T=2 启用。
+        // Q4D_EXPERT_PIPE_T = 启用的 T 列表（如 "2" 或 "1234"）
+        static const unsigned tmask = [] { const char* e = std::getenv("Q4D_EXPERT_PIPE_T"); unsigned m = 0; if (!e) return 1u << 2; for (; *e; ++e) if (*e >= '1' && *e <= '6') m |= 1u << (*e - '0'); return m; }();
+        if (p.pipe_sms && !p.rl && ((tmask >> T) & 1u)) return launch_expert_impl<T, true>(p, jobs, st);
     }
     launch_expert_impl<T, false>(p, jobs, st);
 }
