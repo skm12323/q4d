@@ -1730,8 +1730,14 @@ __global__ void __launch_bounds__(NT) k_gate_router2(const uint8_t* W, size_t ro
 #pragma unroll
         for (int k = 0; k < 8; ++k) a[k] = *(const float4*) (wr + 4 * (lane + 32 * part) + k * 256);
         __shared__ float red[6][NW];
+        extern __shared__ __align__(16) float xsm[];   // TT 行输入，一次性搬入（读取同时在途）
+        for (int i = threadIdx.x * 4; i < TT * N_EMBD; i += NT * 4) {
+            const int rr = i / N_EMBD, c = i % N_EMBD;
+            *(float4*) (xsm + i) = *(const float4*) (x + rr * xs + c);
+        }
+        __syncthreads();
         for (int rr = 0; rr < TT; ++rr) {
-            const float* xr = x + rr * xs;
+            const float* xr = xsm + rr * N_EMBD;
             float4 b[8];
 #pragma unroll
             for (int k = 0; k < 8; ++k) b[k] = *(const float4*) (xr + 4 * (lane + 32 * part) + k * 256);
@@ -1881,7 +1887,7 @@ void gate_router(const WView& w, const float* x, size_t xs, float* logits, int32
     static const bool use_old = std::getenv("Q4D_GATE_OLD") != nullptr;   // 回退 M4 P2a 版
     static const int nt = [] { const char* v = std::getenv("Q4D_GATE_NT"); return v ? std::atoi(v) : 256; }();   // 尾部每行一个 warp：需 NT/32 ≥ T
     if (!use_old) {
-#define Q4D_GR2(N)     if (T == 1) q4d_launch(k_gate_router2<N, false>, dim3(N_EXPERT / (N / 64), 1), N, 0, st, w.p, w.row_bytes, x, xs, logits, ids, rw, 1, vmax, umax, uids, umap, uw);     else q4d_launch(k_gate_router2<N, true>, dim3(N_EXPERT / (N / 64), 1), N, 0, st, w.p, w.row_bytes, x, xs, logits, ids, rw, T, vmax, umax, uids, umap, uw);
+#define Q4D_GR2(N)     if (T == 1) q4d_launch(k_gate_router2<N, false>, dim3(N_EXPERT / (N / 64), 1), N, N_EMBD * 4, st, w.p, w.row_bytes, x, xs, logits, ids, rw, 1, vmax, umax, uids, umap, uw);     else q4d_launch(k_gate_router2<N, true>, dim3(N_EXPERT / (N / 64), 1), N, (size_t) T * N_EMBD * 4, st, w.p, w.row_bytes, x, xs, logits, ids, rw, T, vmax, umax, uids, umap, uw);
         if (nt == 128 && T <= 4) { Q4D_GR2(128) } else if (nt == 512) { Q4D_GR2(512) } else { Q4D_GR2(256) }
 #undef Q4D_GR2
         return;
