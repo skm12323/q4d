@@ -174,6 +174,94 @@ template <bool MR, int DPW = 1, bool ST = false> __global__ void __launch_bounds
         if (warp == 0) quant_warp_q8_1(mo[lane], qm + blockIdx.x);
     }
 }
+// P3b（Claude）：up_mix 提前读取版。与 k_hc_up_mix 逐位相同的算术，只改读取时机：
+// - 本 warp 的 up 权重（DPW 个 d × 4 路 × 8 块：int8 与 f16 尺度）在 pdl_sync 之前读进寄存器（打包），与上一个 kernel 重叠；
+// - pdl_sync 之后 ss、P、xw 同时发出读取，不再串成 ss -> sc -> P -> lo -> 权重 -> xw 的依赖链。
+template <bool MR, int DPW>
+__global__ void __launch_bounds__(1024 / DPW) k_hc_up_mix_el(const uint8_t* W, size_t row_bytes, const float* P, int rows,
+                                                             const float* ss, const float* xw, float* mixed, float* v, Q8_1Block* qm,
+                                                             HcRows ro) {
+    if constexpr (MR) {
+        const size_t y = blockIdx.y;
+        P += y * ro.P; ss += y * ro.ss; xw += y * ro.xw; mixed += y * ro.mixed; v += y * ro.v;
+        if (qm) qm += y * ro.qm;
+    }
+    const int d0 = blockIdx.x * 32;
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    uint32_t wq[DPW][HC][2];     // 8 块的 int8（每 4 块打包一个寄存器）
+    uint32_t wd[DPW][HC][4];     // 8 块的 f16 尺度（每 2 个打包）
+#pragma unroll
+    for (int jd = 0; jd < DPW; ++jd) {
+        const int d = d0 + warp + jd * (32 / DPW);
+#pragma unroll
+        for (int s = 0; s < HC; ++s) {
+            const uint8_t* row = W + (size_t) (s * N_EMBD + d) * row_bytes;
+            uint32_t q0 = 0, q1 = 0, h[4] = {0, 0, 0, 0};
+#pragma unroll
+            for (int b = 0; b < 8; ++b) {
+                const uint8_t* blk = row + b * 34;
+                const uint32_t qb = (uint8_t) ((const int8_t*) (blk + 2))[lane];
+                const uint32_t hb = *(const uint16_t*) blk;
+                if (b < 4) q0 |= qb << (8 * b); else q1 |= qb << (8 * (b - 4));
+                h[b / 2] |= hb << (16 * (b & 1));
+            }
+            wq[jd][s][0] = q0; wq[jd][s][1] = q1;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) wd[jd][s][i] = h[i];
+        }
+    }
+    pdl_sync();
+    __shared__ float sc[HC];
+    __shared__ float lo[HC_LR];
+    __shared__ float mo[32];
+    // 同时发出：ss（前 4 线程）、P（前 256 线程）、xw（每 warp 的前 4×DPW 个 lane）
+    float pv[HC];
+    if (threadIdx.x < HC_LR) {
+#pragma unroll
+        for (int s = 0; s < HC; ++s) pv[s] = P[s * rows + threadIdx.x];
+    }
+    float xv = 0.f;
+    if (lane < HC * DPW) { const int jd = lane / HC, s = lane % HC; xv = xw[s * N_EMBD + d0 + warp + jd * (32 / DPW)]; }
+    if (threadIdx.x < HC) {
+        float t = 0.f;
+        for (int p = 0; p < 8; ++p) t += ss[threadIdx.x * 8 + p];
+        sc[threadIdx.x] = 1.f / sqrtf(t / N_EMBD + RMS_EPS);
+    }
+    __syncthreads();
+    if (threadIdx.x < HC_LR) {
+        const int i = threadIdx.x;
+        float x = 0.f;
+#pragma unroll
+        for (int s = 0; s < HC; ++s) x += sc[s] * pv[s];
+        lo[i] = silu(x * (1.f / HC));
+        if (blockIdx.x == 0) { v[i] = x; if (i < rows - HC_LR) { float y = 0.f; for (int s = 0; s < HC; ++s) y += sc[s] * P[s * rows + HC_LR + i]; v[HC_LR + i] = y; } }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int jd = 0; jd < DPW; ++jd) {
+        const int dl = warp + jd * (32 / DPW), d = d0 + dl;
+        float m = 0.f;
+#pragma unroll
+        for (int s = 0; s < HC; ++s) {
+            float g = 0.f;
+#pragma unroll
+            for (int b = 0; b < 8; ++b) {
+                const int8_t q = (int8_t) ((wq[jd][s][b / 4] >> (8 * (b % 4))) & 0xffu);
+                const uint16_t hb = (uint16_t) (wd[jd][s][b / 2] >> (16 * (b & 1)));
+                g += __half2float(__ushort_as_half(hb)) * (float) q * lo[b * 32 + lane];
+            }
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) g += __shfl_xor_sync(0xffffffffu, g, o);
+            const float xs = __shfl_sync(0xffffffffu, xv, jd * HC + s);
+            m += xs * sc[s] * sigm(g);
+        }
+        if (lane == 0) { mixed[d] = m * (1.f / HC); mo[dl] = m * (1.f / HC); }
+    }
+    if (qm) {
+        __syncthreads();
+        if (warp == 0) quant_warp_q8_1(mo[lane], qm + blockIdx.x);
+    }
+}
 constexpr int UPMIX_GROUP = 32;
 constexpr int UPMIX_BLOCK_BYTES = 34;
 constexpr int UPMIX_ROW_BYTES = HC_LR / 32 * UPMIX_BLOCK_BYTES;
@@ -1613,6 +1701,13 @@ void hc_up_mix(const WView& up, const float* P, int rows, const float* ss, const
         if (e && std::strcmp(e, "pair") == 0) return 2;
         return 1;
     }();
+    static const int el = [] { const char* e = std::getenv("Q4D_UPMIX_EL"); return e ? std::atoi(e) : 0; }();   // P3b 提前读取版：1 = DPW1（1024 线程），2 = DPW2（512 线程）
+    if (el && ro.n <= 4) {
+        const dim3 g(N_EMBD / 32, ro.n);
+        if (el == 2) q4d_launch(ro.n > 1 ? k_hc_up_mix_el<true, 2> : k_hc_up_mix_el<false, 2>, g, 512, 0, st, up.p, up.row_bytes, P, rows, ss, xw, mixed, v, qm, ro);
+        else q4d_launch(ro.n > 1 ? k_hc_up_mix_el<true, 1> : k_hc_up_mix_el<false, 1>, g, 1024, 0, st, up.p, up.row_bytes, P, rows, ss, xw, mixed, v, qm, ro);
+        return;
+    }
     // 循环内实测（验证 µs，旧 → Codex）：T=3 5714 → 5730、T=4 6904 → 7037、T=6 9348 → 9251 -> 只在 T=6 用新版
     if (ro.n < 6) return hc_up_mix_legacy(up, P, rows, ss, xw, mixed, v, st, qm, ro);
     if (tokens_per_cta == 2) return launch_up_mix_async<2, 1024, true>(up, P, rows, ss, xw, mixed, v, st, qm, ro);
