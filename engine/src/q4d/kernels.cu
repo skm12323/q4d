@@ -271,6 +271,112 @@ __global__ void __launch_bounds__(1024 / DPW) k_hc_up_mix_el(const uint8_t* W, s
         if (warp == 0) quant_warp_q8_1(mo[lane], qm + blockIdx.x);
     }
 }
+// P3c 原型（Claude）：HC split + up_mix 融合成一个 kernel（T=1）。逐位与 gemv_hc_split_kernel<1> + k_hc_up_mix<false> 相同：
+// 阶段 1 = split 原样（块 (x, 路)，4 warp 各一行，权重 cp.async 先搬）；全网格屏障（计数 + 代号翻转，可重放）；
+// 阶段 2 = up_mix，2048 个 d 分给 260 个块（每块 8 个 d，每 warp 2 个 d，每个 d 一个 warp、lane 分工与原版相同），
+// 每块按原版公式自算 lo；每 32 个 d 的 q8_1 量化由该组最后完成的块从全局读回 mixed 后做（同一个 quant_warp_q8_1）。
+__device__ unsigned g_hcf_cnt, g_hcf_gen;
+__device__ int g_hcf_grp[N_EMBD / 32];
+constexpr int HCF_RPB = 4, HCF_BYTES = (N_EMBD / 32) * 34;
+__global__ void __launch_bounds__(128) k_hc_split_upmix(WView dn, const uint8_t* W, size_t up_rb, const float* xw, const float* ss,
+                                                        float* P, float* mixed, float* v, Q8_1Block* qm) {
+    const int route = blockIdx.y, warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int r = blockIdx.x * HCF_RPB + warp;
+    const int nb = gridDim.x * gridDim.y, bid = blockIdx.y * gridDim.x + blockIdx.x;
+    __shared__ __align__(16) uint8_t tile[HCF_RPB][HCF_BYTES];
+    if (r < dn.out) {   // 阶段 1 的权重先搬（同 hc_split_load）
+        const unsigned smb = (unsigned) __cvta_generic_to_shared(tile[warp] + lane * 16);
+        const uint8_t* src = dn.p + (size_t) r * dn.row_bytes + route * HCF_BYTES + lane * 16;
+#pragma unroll
+        for (int i = 0; i < HCF_BYTES / 512; ++i) asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(smb + i * 512), "l"(src + i * 512) : "memory");
+        constexpr int TAIL = HCF_BYTES / 512 * 512;
+        if (lane < (HCF_BYTES - TAIL) / 16) asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(smb + TAIL), "l"(src + TAIL) : "memory");
+    }
+    asm volatile("cp.async.commit_group;" ::: "memory");
+    // 阶段 2 的 up 权重也预取进 L2（不依赖上游）：本块 8 个 d × 4 路
+    const int dbase = bid * 8;
+    if (threadIdx.x < 32 && dbase < N_EMBD) {
+        const int s = threadIdx.x / 8, d = dbase + threadIdx.x % 8;
+        const char* p = (const char*) (W + (size_t) (s * N_EMBD + d) * up_rb);
+        asm volatile("prefetch.global.L2 [%0];" :: "l"(p)); asm volatile("prefetch.global.L2 [%0];" :: "l"(p + 128)); asm volatile("prefetch.global.L2 [%0];" :: "l"(p + 256));
+    }
+    pdl_sync();
+    unsigned gen0 = 0;   // 必须在等上游之后读：上一次融合 kernel 的末块要先完成代号递增
+    if (threadIdx.x == 0) gen0 = *(volatile unsigned*) &g_hcf_gen;
+    asm volatile("cp.async.wait_group 0;" ::: "memory");
+    __syncwarp();
+    if (r < dn.out) {   // = gemv_hc_split_kernel<1, false>
+        const float* x = xw + route * N_EMBD + lane;
+        const uint8_t* weights = tile[warp];
+        float acc0 = 0.f, acc1 = 0.f;
+#pragma unroll 8
+        for (int b = 0; b < N_EMBD / 32; b += 2) {
+            const uint8_t* even = weights + b * 34; const uint8_t* odd = even + 34;
+            acc0 += __half2float(__ushort_as_half(*(const uint16_t*) even)) * (float) ((const int8_t*) (even + 2))[lane] * x[b * 32];
+            acc1 += __half2float(__ushort_as_half(*(const uint16_t*) odd)) * (float) ((const int8_t*) (odd + 2))[lane] * x[(b + 1) * 32];
+        }
+        acc0 = warp_sum(acc0); acc1 = warp_sum(acc1);
+        if (lane == 0) P[route * dn.out + r] = acc0 + acc1;
+    }
+    // 全网格屏障
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        __threadfence();
+        if (atomicAdd(&g_hcf_cnt, 1u) == (unsigned) nb - 1) { g_hcf_cnt = 0; __threadfence(); atomicAdd(&g_hcf_gen, 1u); }
+        else while (*(volatile unsigned*) &g_hcf_gen == gen0) { __nanosleep(32); }
+        __threadfence();
+    }
+    __syncthreads();
+    if (dbase >= N_EMBD) return;
+    // 阶段 2 = k_hc_up_mix<false> 的每个 d
+    const int rows = dn.out;
+    __shared__ float sc[HC], lo[HC_LR];
+    if (threadIdx.x < HC) {
+        float t = 0.f;
+        for (int p = 0; p < 8; ++p) t += ss[threadIdx.x * 8 + p];
+        sc[threadIdx.x] = 1.f / sqrtf(t / N_EMBD + RMS_EPS);
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < HC_LR; i += 128) {
+        float xx = 0.f;
+#pragma unroll
+        for (int s = 0; s < HC; ++s) xx += sc[s] * __ldcg(P + s * rows + i);
+        lo[i] = silu(xx * (1.f / HC));
+        if (bid == 0) { v[i] = xx; if (i < rows - HC_LR) { float y = 0.f; for (int s = 0; s < HC; ++s) y += sc[s] * __ldcg(P + s * rows + HC_LR + i); v[HC_LR + i] = y; } }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int jd = 0; jd < 2; ++jd) {
+        const int d = dbase + warp * 2 + jd;
+        float m = 0.f;
+#pragma unroll
+        for (int s = 0; s < HC; ++s) {
+            const uint8_t* row = W + (size_t) (s * N_EMBD + d) * up_rb;
+            float g = 0.f;
+#pragma unroll
+            for (int b = 0; b < HC_LR / 32; ++b) {
+                const uint8_t* blk = row + b * 34;
+                g += __half2float(__ushort_as_half(*(const uint16_t*) blk)) * (float) ((const int8_t*) (blk + 2))[lane] * lo[b * 32 + lane];
+            }
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) g += __shfl_xor_sync(0xffffffffu, g, o);
+            m += xw[s * N_EMBD + d] * sc[s] * sigm(g);
+        }
+        if (lane == 0) mixed[d] = m * (1.f / HC);
+    }
+    if (!qm) return;
+    // 每 32 个 d 一组（4 个块）：该组最后完成的块量化
+    __shared__ int lastg;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        __threadfence();
+        const int grp = dbase / 32;
+        lastg = atomicAdd(&g_hcf_grp[grp], 1) == 3;
+        if (lastg) g_hcf_grp[grp] = 0;
+    }
+    __syncthreads();
+    if (lastg && warp == 0) { __threadfence(); quant_warp_q8_1(__ldcg(mixed + (dbase / 32) * 32 + lane), qm + dbase / 32); }
+}
 constexpr int UPMIX_GROUP = 32;
 constexpr int UPMIX_BLOCK_BYTES = 34;
 constexpr int UPMIX_ROW_BYTES = HC_LR / 32 * UPMIX_BLOCK_BYTES;
@@ -1726,6 +1832,10 @@ void hc_up_mix(const WView& up, const float* P, int rows, const float* ss, const
     if (ro.n < 6) return hc_up_mix_legacy(up, P, rows, ss, xw, mixed, v, st, qm, ro);
     if (tokens_per_cta == 2) return launch_up_mix_async<2, 1024, true>(up, P, rows, ss, xw, mixed, v, st, qm, ro);
     launch_up_mix_async<1, 512, true>(up, P, rows, ss, xw, mixed, v, st, qm, ro);
+}
+void hc_split_upmix(const WView& down, const WView& up, const float* xw, const float* ss, float* P, float* mixed, float* v,
+                    cudaStream_t st, Q8_1Block* qm) {
+    q4d_launch(k_hc_split_upmix, dim3((down.out + HCF_RPB - 1) / HCF_RPB, HC), 128, 0, st, down, up.p, up.row_bytes, xw, ss, P, mixed, v, qm);
 }
 void hc_mix_out(const float* xn, const float* gate, float* mixed, cudaStream_t st) {
     q4d_launch(k_hc_mix_out, N_EMBD / 256, 256, 0, st, xn, gate, mixed);

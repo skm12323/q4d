@@ -258,8 +258,12 @@ void Decoder::hc_mix(const HcW& hw, bool head, int slot, int il) {
         GemvArgs b; b.w = hw.up; b.x = d_lo_; b.y = d_gate_; gemv(b, st_);
         hc_mix_out_ss(d_xn_, ss(slot), d_gate_, d_mixed_, st_);
     } else {
-        gemv_hc_split(a, d_P_, st_);
-        hc_up_mix(hw.up, d_P_, a.w.out, ss(slot), d_xn_, d_mixed_, d_v_, st_, qx_mixed_);
+        static const bool fuse = std::getenv("Q4D_HC_FUSE") != nullptr;   // P3c 原型
+        if (fuse) hc_split_upmix(a.w, hw.up, d_xn_, ss(slot), d_P_, d_mixed_, d_v_, st_, qx_mixed_);
+        else {
+            gemv_hc_split(a, d_P_, st_);
+            hc_up_mix(hw.up, d_P_, a.w.out, ss(slot), d_xn_, d_mixed_, d_v_, st_, qx_mixed_);
+        }
     }
     if (!head) emit("hc_mixed-" + std::to_string(il), d_mixed_, N_EMBD);
 }

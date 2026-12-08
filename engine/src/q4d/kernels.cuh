@@ -33,6 +33,9 @@ void hc_ss(const float* R, float* ss, const float* w_next, float* xw, cudaStream
 // 每块覆盖每行的 32 个 d；块 0 顺带写出 v[0..rows)；qmixed 非空时块内量化成 q8_1
 void hc_up_mix(const WView& up, const float* P, int rows, const float* ss, const float* xw, float* mixed, float* v, cudaStream_t st,
                Q8_1Block* qmixed = nullptr, HcRows ro = HcRows());
+// P3c 原型：split + up_mix 融合（T=1，全网格屏障），逐位与 gemv_hc_split + hc_up_mix 相同
+void hc_split_upmix(const WView& down, const WView& up, const float* xw, const float* ss, float* P, float* mixed, float* v,
+                    cudaStream_t st, Q8_1Block* qm);
 // 保留原调度供开关回退和微基准对拍。
 void hc_up_mix_legacy(const WView& up, const float* P, int rows, const float* ss, const float* xw, float* mixed, float* v, cudaStream_t st,
                       Q8_1Block* qmixed, HcRows ro);
