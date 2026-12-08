@@ -92,8 +92,7 @@ int main(int argc, char** argv) {
             }
             std::fclose(f);
         }
-        std::printf("dumped %s_T1..4.bin
-", argv[2]);
+        std::printf("dumped %s_T1..4.bin\n", argv[2]);
     }
     return 0;
 }
