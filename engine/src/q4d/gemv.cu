@@ -1092,7 +1092,7 @@ k_expert_gemv(ExpertGemvPlan p, const Gemv2Args* jobs) {
     __syncthreads();
     // P3b：共享专家的权重不依赖路由结果 -> 在等上游之前把本块条带预取进 L2（只发请求，不占资源）
     static constexpr bool kPrefetchShared = true;
-    if (kPrefetchShared && !routed && job < p.routed + p.shared && p.pf_shared) {
+    if (kPrefetchShared && !DOWN && T == 1 && !routed && job < p.routed + p.shared && p.pf_shared) {   // 实测只对 T=1 gate/up 有利（11.9 → 11.3 µs/层），T≥2 与 down 略慢
         constexpr int NXs = DOWN ? 16 : 64, ROWSs = DOWN ? 2048 : 512, WPRs = !DOWN ? 2 : 1, TILEs = 8 / WPRs;
         constexpr int BYTESs = TILEs * NXs * 34;
         const int stripe = (block - kblocks) % dense_stripes;
