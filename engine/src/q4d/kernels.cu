@@ -498,6 +498,109 @@ void launch_up_mix_async(const WView& up, const float* P, int rows, const float*
     q4d_launch(k_hc_up_mix_async<TOKENS, THREADS, MR>, grid, THREADS, 0, st, up.p, P, rows, ss, xw, mixed, v, qm, ro);
 }
 
+// P4: Deep verify (T >= 6) multi-token HC up_mix sharing one 34.8 KiB SMEM weight tile across TOKENS rows
+// in a 512-thread CTA (2 CTAs/SM = 340 CTAs/wave on SM120). Exact same Q8_0 dequant and b=0..7 order as k_hc_up_mix -> bitwise identical.
+template <int TOKENS>
+__global__ void __launch_bounds__(512, 2)
+k_hc_up_mix_deep(const uint8_t* W, const float* P, int rows, const float* ss,
+                 const float* xw, float* mixed, float* v, Q8_1Block* qm, HcRows ro) {
+    constexpr int THREADS = 512, WARPS = 16, WARPS_PER_ROUTE = 4, DPW = UPMIX_GROUP / WARPS_PER_ROUTE;
+    constexpr int COPY_BYTES = 16;
+    constexpr int CHUNKS_PER_ROUTE = UPMIX_ROUTE_BYTES / COPY_BYTES;
+    constexpr int CHUNKS = HC * CHUNKS_PER_ROUTE;
+    __shared__ __align__(16) uint8_t tile[HC * UPMIX_ROUTE_BYTES];
+    __shared__ float sc[TOKENS][HC], lo[TOKENS][HC_LR];
+    __shared__ float gate[TOKENS][HC][UPMIX_GROUP];
+
+    const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
+    const int d0 = blockIdx.x * UPMIX_GROUP;
+    const uint8_t* src = W + (size_t) d0 * UPMIX_ROW_BYTES;
+    const unsigned dst = static_cast<unsigned>(__cvta_generic_to_shared(tile));
+#pragma unroll
+    for (int base = 0; base < CHUNKS; base += THREADS) {
+        const int chunk = base + tid;
+        if (base + THREADS <= CHUNKS || chunk < CHUNKS) {
+            const int route = chunk / CHUNKS_PER_ROUTE;
+            const int offset = (chunk % CHUNKS_PER_ROUTE) * COPY_BYTES;
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
+                         :: "r"(dst + chunk * COPY_BYTES),
+                            "l"(src + (size_t) route * N_EMBD * UPMIX_ROW_BYTES + offset) : "memory");
+        }
+    }
+    asm volatile("cp.async.commit_group;" ::: "memory");
+    pdl_sync();
+
+    const int t0 = static_cast<int>(blockIdx.y) * TOKENS;
+    const int nt = min(TOKENS, ro.n - t0);
+    if (tid < nt * HC) {
+        const int k = tid / HC, s = tid % HC;
+        const float* sst = ss + (size_t) (t0 + k) * ro.ss;
+        float sum = 0.f;
+        for (int p = 0; p < 8; ++p) sum += sst[s * 8 + p];
+        sc[k][s] = 1.f / sqrtf(sum / N_EMBD + RMS_EPS);
+    }
+    __syncthreads();
+    for (int idx = tid; idx < nt * HC_LR; idx += THREADS) {
+        const int k = idx / HC_LR, i = idx % HC_LR;
+        const float* Pt = P + (size_t) (t0 + k) * ro.P;
+        float x = 0.f;
+#pragma unroll
+        for (int s = 0; s < HC; ++s) x += sc[k][s] * Pt[s * rows + i];
+        lo[k][i] = silu(x * (1.f / HC));
+        if (blockIdx.x == 0) {
+            float* vt = v + (size_t) (t0 + k) * ro.v;
+            vt[i] = x;
+            if (i < rows - HC_LR) {
+                float y = 0.f;
+                for (int s = 0; s < HC; ++s) y += sc[k][s] * Pt[s * rows + HC_LR + i];
+                vt[HC_LR + i] = y;
+            }
+        }
+    }
+    asm volatile("cp.async.wait_group 0;" ::: "memory");
+    __syncthreads();
+
+    const int s = warp / WARPS_PER_ROUTE;
+    const int dl = warp % WARPS_PER_ROUTE;
+    const uint8_t* weight = tile + s * UPMIX_ROUTE_BYTES + dl * UPMIX_ROW_BYTES;
+    float g[TOKENS][DPW] = {};
+#pragma unroll
+    for (int b = 0; b < HC_LR / 32; ++b) {
+        float lx[TOKENS];
+#pragma unroll
+        for (int k = 0; k < TOKENS; ++k) lx[k] = k < nt ? lo[k][b * 32 + lane] : 0.f;
+#pragma unroll
+        for (int j = 0; j < DPW; ++j) {
+            const uint8_t* blk = weight + j * WARPS_PER_ROUTE * UPMIX_ROW_BYTES + b * UPMIX_BLOCK_BYTES;
+            const float wv = __half2float(__ushort_as_half(*(const uint16_t*) blk)) *
+                             (float) ((const int8_t*) (blk + 2))[lane];
+#pragma unroll
+            for (int k = 0; k < TOKENS; ++k) g[k][j] += wv * lx[k];
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < TOKENS; ++k) {
+        if (k >= nt) break;
+#pragma unroll
+        for (int j = 0; j < DPW; ++j) {
+            const float sum = warp_sum(g[k][j]);
+            if (lane == 0) gate[k][s][dl + j * WARPS_PER_ROUTE] = sum;
+        }
+    }
+    __syncthreads();
+
+    if (warp < nt) {
+        const int k = warp, t = t0 + k, d = d0 + lane;
+        const float* xwk = xw + (size_t) t * ro.xw;
+        float m = 0.f;
+#pragma unroll
+        for (int sr = 0; sr < HC; ++sr) m += xwk[sr * N_EMBD + d] * sc[k][sr] * sigm(gate[k][sr][lane]);
+        const float value = m * (1.f / HC);
+        mixed[(size_t) t * ro.mixed + d] = value;
+        if (qm) quant_warp_q8_1(value, qm + (size_t) t * ro.qm + blockIdx.x);
+    }
+}
+
 // M4 P1：T 行共享权重读的 HC 升维 + 混合。每行各自的 sc / lo / 门控 / 量化次序与 k_hc_up_mix 相同，
 // up 权重每个 (s, d) 行只读一次、对 T 个 lo 做点积（g += d*q*lo 同一表达式）-> 每行逐位一致。
 template <int T>
@@ -597,7 +700,13 @@ __global__ void k_hc_init(float* R, const float* x0) {
 
 // ---------------------------------------------------------------- HC 融合版
 // grid 32 x 256：块 b 覆盖元素 [256b, 256b+256)，属于第 b/8 路的第 b%8 片
-__global__ void k_hc_init_ss(float* R, const float* x0, float* ss, const float* wn, float* xw) {
+template <bool MR>
+__global__ void k_hc_init_ss(float* R, const float* x0, float* ss, const float* wn, float* xw,
+                             size_t sr, size_t sx0, size_t sss) {
+    if constexpr (MR) {
+        const size_t r = blockIdx.y;
+        R += r * sr; x0 += r * sx0; ss += r * sss; xw += r * sr;
+    }
     pdl_sync();
     const int i = blockIdx.x * 256 + threadIdx.x;
     const float v = x0[i % N_EMBD];
@@ -1191,7 +1300,7 @@ __global__ void __launch_bounds__(256) k_qsa_attn(const float* qn, const uint16_
 // 分段只取决于该行的 cell 列表 -> T=1 与验证第 r 行逐位相同（投机 == 贪心）。与旧 kernel 求和顺序不同（不逐位）。
 constexpr int QCH = 32, QNCH = (QSA_MAXC + QCH - 1) / QCH, QGQ = N_HEAD / N_HEAD_KV;
 constexpr int QPART = HEAD_DIM + 2;   // acc[256], m, l
-__device__ float g_qsa_part[6 * QNCH * N_HEAD * QPART];   // 最多 6 行
+__device__ float g_qsa_part[VMAX_DEEP * QNCH * N_HEAD * QPART];   // 最多 VMAX_DEEP 行（13.95 MiB）
 template <bool MultiRow>
 __global__ void __launch_bounds__(256) k_qsa_part(const float* qn, const uint16_t* kb, const uint16_t* vb, int n_base,
                                                   const uint16_t* kt, const uint16_t* vt, const int32_t* cells,
@@ -1587,6 +1696,18 @@ __global__ void k_swiglu(const float* g, const float* u, float* h, int n, Q8_1Bl
     h[i] = v;
     if (q) quant_warp_q8_1(v, q + i / 32);
 }
+// P4: MoE 并集稀疏 SwiGLU + q8_1 量化：只处理 umap 命中的 (u, r) 与共享专家槽 (umax, r)，与 k_swiglu 逐位相同。
+__global__ void k_swiglu_umap(const float* g, const float* u_in, float* h, const int32_t* umap,
+                              int vmax, int umax, Q8_1Block* q) {
+    pdl_sync();
+    const int idx = blockIdx.y;
+    const int r = idx / (TOPK + 1), k = idx % (TOPK + 1);
+    const int slot = k < TOPK ? umap[r * TOPK + k] : umax;
+    const size_t i = ((size_t) slot * vmax + r) * FF_EXP + blockIdx.x * 256 + threadIdx.x;
+    const float v = silu(g[i]) * u_in[i];
+    h[i] = v;
+    if (q) quant_warp_q8_1(v, q + i / 32);
+}
 __global__ void k_moe_combine(const float* ye, const float* ysh, const float* shg, float* y) {
     pdl_sync();
     const int d = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1830,10 +1951,20 @@ void hc_up_mix(const WView& up, const float* P, int rows, const float* ss, const
         else q4d_launch(ro.n > 1 ? k_hc_up_mix_el<true, 1> : k_hc_up_mix_el<false, 1>, g, 1024, 0, st, up.p, up.row_bytes, P, rows, ss, xw, mixed, v, qm, ro);
         return;
     }
-    // 循环内实测（验证 µs，旧 → Codex）：T=3 5714 → 5730、T=4 6904 → 7037、T=6 9348 → 9251 -> 只在 T=6 用新版
-    if (ro.n < 6) return hc_up_mix_legacy(up, P, rows, ss, xw, mixed, v, st, qm, ro);
+    // 循环内实测（验证 µs，旧 → Codex）：T=3 5714 → 5730、T=4 6904 → 7037、T=6 9348 → 9251 -> T <= 4 维持原路径
+    if (ro.n <= 4) return hc_up_mix_legacy(up, P, rows, ss, xw, mixed, v, st, qm, ro);
+    if (deep_chunk_old()) {
+        if (ro.n < 6) return hc_up_mix_legacy(up, P, rows, ss, xw, mixed, v, st, qm, ro);
+        if (tokens_per_cta == 2) return launch_up_mix_async<2, 1024, true>(up, P, rows, ss, xw, mixed, v, st, qm, ro);
+        return launch_up_mix_async<1, 512, true>(up, P, rows, ss, xw, mixed, v, st, qm, ro);
+    }
     if (tokens_per_cta == 2) return launch_up_mix_async<2, 1024, true>(up, P, rows, ss, xw, mixed, v, st, qm, ro);
-    launch_up_mix_async<1, 512, true>(up, P, rows, ss, xw, mixed, v, st, qm, ro);
+    if (ro.n == 5) return launch_up_mix_async<1, 512, true>(up, P, rows, ss, xw, mixed, v, st, qm, ro);
+    if (ro.n <= 10) {
+        q4d_launch(k_hc_up_mix_deep<2>, dim3(N_EMBD / UPMIX_GROUP, (ro.n + 1) / 2), 512, 0, st, up.p, P, rows, ss, xw, mixed, v, qm, ro);
+        return;
+    }
+    q4d_launch(k_hc_up_mix_deep<3>, dim3(N_EMBD / UPMIX_GROUP, (ro.n + 2) / 3), 512, 0, st, up.p, P, rows, ss, xw, mixed, v, qm, ro);
 }
 void hc_split_upmix(const WView& down, const WView& up, const float* xw, const float* ss, float* P, float* mixed, float* v,
                     cudaStream_t st, Q8_1Block* qm) {
@@ -1846,7 +1977,11 @@ void hc_combine(float* R, const float* y, const float* inj, cudaStream_t st) {
     q4d_launch(k_hc_combine, HC * N_EMBD / 256, 256, 0, st, R, y, inj);
 }
 void hc_init(float* R, const float* x0, cudaStream_t st) { q4d_launch(k_hc_init, HC * N_EMBD / 256, 256, 0, st, R, x0); }
-void hc_init_ss(float* R, const float* x0, float* ss, const float* wn, float* xw, cudaStream_t st) { q4d_launch(k_hc_init_ss, 32, 256, 0, st, R, x0, ss, wn, xw); }
+void hc_init_ss(float* R, const float* x0, float* ss, const float* wn, float* xw, cudaStream_t st,
+                int rows, size_t sr, size_t sx0, size_t sss) {
+    if (rows > 1) q4d_launch(k_hc_init_ss<true>, dim3(32, rows), 256, 0, st, R, x0, ss, wn, xw, sr, sx0, sss);
+    else q4d_launch(k_hc_init_ss<false>, 32, 256, 0, st, R, x0, ss, wn, xw, (size_t) 0, (size_t) 0, (size_t) 0);
+}
 void hc_combine_ss(float* R, const float* y, const float* ye, const float* shg, const float* v, float* ss,
                    const float* wn, float* xw, cudaStream_t st, HcRows ro) {
     q4d_launch(ro.n > 1 || ro.umap ? k_hc_combine_ss<true> : k_hc_combine_ss<false>, dim3(32, ro.n), 256, 0, st, R, y, ye, shg, v, ss, wn, xw, ro);
@@ -1940,8 +2075,8 @@ void qsa_attn(const float* qn, const uint16_t* kb, const uint16_t* vb, int n_bas
               const int32_t* cells, const int32_t* n_cells, const float* gate, float* o, cudaStream_t st, float* opre,
               Q8_1Block* qo, int rows) {
     static const bool old = [] { const char* e = std::getenv("Q4D_QSA_OLD"); return e && e[0] == '1'; }();
-    // Keep the flash-decoding reduction order and reuse its six-row scratch.
-    if (!old && rows > 6) {
+    // P4: g_qsa_part holds VMAX_DEEP rows; only chunk by 6 when Q4D_DEEP_CHUNK_OLD=1 or rows > VMAX_DEEP.
+    if (!old && rows > 6 && (deep_chunk_old() || rows > VMAX_DEEP)) {
         constexpr int stride = N_HEAD * HEAD_DIM;
         for (int r = 0; r < rows; r += 6) {
             qsa_attn(qn + r * stride, kb, vb, n_base, kt, vt, cells + r * IDX_CELL_STRIDE,
@@ -2140,6 +2275,184 @@ __global__ void __launch_bounds__(NT) k_gate_router2(const uint8_t* W, size_t ro
     for (int i = threadIdx.x; i < n_in; i += NT) { umap[i] = sm[i]; uw[sm[i] * vmax + i / TOPK] = swn[i]; }
 }
 
+// P4: Deep verify gate_router v2 (T = 5..16). Preserves bitwise identical logits/softmax/top-8/union vs k_gate_router2,
+// stages x in <= 4-row chunks (32 KiB dyn SMEM), keeps 64 blocks (NT=256), loops tail warps over rows, and uses 4-warp ballot union.
+__global__ void __launch_bounds__(256)
+k_gate_router2_deep(const uint8_t* W, size_t row_bytes, const float* x, size_t xs, float* l,
+                    int32_t* ids, float* wout, int T, int vmax, int umax,
+                    int32_t* uids, int32_t* umap, float* uw) {
+    constexpr int NT = 256, RPB = NT / 64, NW = NT / 32;
+    constexpr int XCHUNK = 4, MAX_T = 16;
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int r = blockIdx.x * RPB + warp / 2, part = warp % 2;
+    const float* wr = (const float*) (W + (size_t) r * row_bytes);
+    for (int o = threadIdx.x * 128; o < RPB * 8192; o += NT * 128)
+        asm volatile("prefetch.global.L2 [%0];" :: "l"(W + (size_t) blockIdx.x * RPB * row_bytes + o));
+    pdl_sync();
+    {
+        float4 a[8];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) a[k] = *(const float4*) (wr + 4 * (lane + 32 * part) + k * 256);
+        __shared__ float red[XCHUNK][NW];
+        extern __shared__ __align__(16) float xsm[];
+        for (int r0 = 0; r0 < T; r0 += XCHUNK) {
+            const int nr = min(XCHUNK, T - r0);
+            for (int i = threadIdx.x * 4; i < nr * N_EMBD; i += NT * 4) {
+                const int dr = i / N_EMBD, c = i % N_EMBD;
+                *(float4*) (xsm + i) = *(const float4*) (x + (size_t) (r0 + dr) * xs + c);
+            }
+            __syncthreads();
+            for (int dr = 0; dr < nr; ++dr) {
+                const float* xr = xsm + dr * N_EMBD;
+                float4 b[8];
+#pragma unroll
+                for (int k = 0; k < 8; ++k) b[k] = *(const float4*) (xr + 4 * (lane + 32 * part) + k * 256);
+                float s = 0.f;
+#pragma unroll
+                for (int k = 0; k < 8; ++k) s += a[k].x * b[k].x + a[k].y * b[k].y + a[k].z * b[k].z + a[k].w * b[k].w;
+                s = warp_sum(s);
+                if (lane == 0) red[dr][warp] = s;
+            }
+            __syncthreads();
+            if (part == 0 && lane == 0) {
+                for (int dr = 0; dr < nr; ++dr) l[(size_t) (r0 + dr) * N_EXPERT + r] = red[dr][warp] + red[dr][warp + 1];
+            }
+            if (r0 + XCHUNK < T) __syncthreads();
+        }
+    }
+    if (g_gate_dbg == 2) return;
+    __shared__ int last;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        __threadfence();
+        last = atomicAdd(&g_gate2_cnt, 1) == (int) gridDim.x - 1;
+    }
+    __syncthreads();
+    if (!last) return;
+    if (g_gate_dbg == 1) { if (threadIdx.x == 0) g_gate2_cnt = 0; return; }
+    __threadfence();
+
+    __shared__ float cpv[NW][64]; __shared__ int cpi[NW][64];
+    __shared__ int sid[MAX_T][TOPK]; __shared__ float sw[MAX_T][TOPK];
+    if (warp >= T) {
+        for (int i = (warp - T) * 32 + lane; i < umax * vmax; i += (NW - T) * 32) uw[i] = 0.f;
+    }
+    for (int rr = warp; rr < T; rr += NW) {
+        float v[8];
+#pragma unroll
+        for (int g = 0; g < 8; ++g) v[g] = __ldcg(l + (size_t) rr * N_EXPERT + g * 32 + lane);
+        float gm[8];
+#pragma unroll
+        for (int g = 0; g < 8; ++g) gm[g] = v[g];
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1)
+#pragma unroll
+            for (int g = 0; g < 8; ++g) gm[g] = fmaxf(gm[g], __shfl_xor_sync(0xffffffffu, gm[g], o));
+        float mx = -INFINITY;
+#pragma unroll
+        for (int g = 0; g < 8; ++g) mx = fmaxf(mx, gm[g]);
+        float ex[8], gs[8];
+#pragma unroll
+        for (int g = 0; g < 8; ++g) { ex[g] = expf(v[g] - mx); gs[g] = ex[g]; }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1)
+#pragma unroll
+            for (int g = 0; g < 8; ++g) gs[g] += __shfl_xor_sync(0xffffffffu, gs[g], o);
+        float sum = 0.f;
+#pragma unroll
+        for (int g = 0; g < 8; ++g) sum += gs[g];
+        float pv[8]; int pi[8];
+#pragma unroll
+        for (int g = 0; g < 8; ++g) { pv[g] = ex[g] / sum; pi[g] = g * 32 + lane; }
+#pragma unroll
+        for (int k = 2; k <= 32; k <<= 1) {
+#pragma unroll
+            for (int j = k >> 1; j > 0; j >>= 1) {
+                const bool keep_better = ((lane & j) == 0) == ((lane & k) == 0);
+#pragma unroll
+                for (int g = 0; g < 8; ++g) {
+                    const float o = __shfl_xor_sync(0xffffffffu, pv[g], j);
+                    const int oi = __shfl_xor_sync(0xffffffffu, pi[g], j);
+                    if (keep_better == gr_better(o, oi, pv[g], pi[g])) { pv[g] = o; pi[g] = oi; }
+                }
+            }
+        }
+        if (lane < 8) {
+#pragma unroll
+            for (int g = 0; g < 8; ++g) { cpv[warp][g * 8 + lane] = pv[g]; cpi[warp][g * 8 + lane] = pi[g]; }
+        }
+        __syncwarp();
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int c = lane + 32 * h;
+            const float pe = cpv[warp][c]; const int e = cpi[warp][c];
+            int rank = 0;
+#pragma unroll 16
+            for (int j = 0; j < 64; ++j) rank += gr_better(cpv[warp][j], cpi[warp][j], pe, e);
+            if (rank < TOPK) { sid[rr][rank] = e; sw[rr][rank] = pe; }
+        }
+        __syncwarp();
+    }
+    __syncthreads();
+    __shared__ float swn[MAX_T * TOPK];
+    const int n_in = T * TOPK;
+    if (threadIdx.x < n_in) {
+        const int rr = threadIdx.x / TOPK, k = threadIdx.x % TOPK;
+        float ws = 0.f;
+        for (int j = 0; j < TOPK; ++j) ws += sw[rr][j];
+        const float sc = fmaxf(ws, 6.103515625e-05f);
+        const float wn = sw[rr][k] / sc;
+        ids[rr * 8 + k] = sid[rr][k];
+        wout[rr * 8 + k] = wn;
+        swn[rr * 8 + k] = wn;
+    }
+    if (threadIdx.x == 0) g_gate2_cnt = 0;
+    if (g_gate_dbg == 3) return;
+    __syncthreads();
+    __shared__ int sfirst[MAX_T * TOPK], sm[MAX_T * TOPK], su[MAX_T * TOPK];
+    __shared__ unsigned wfm[4];
+    __shared__ int woff[4], sn;
+    if (threadIdx.x < n_in) {
+        const int i = threadIdx.x, my = sid[i / TOPK][i % TOPK];
+        int first = i;
+        for (int j = 0; j < i; ++j) {
+            if (sid[j / TOPK][j % TOPK] == my) { first = j; break; }
+        }
+        sfirst[i] = first;
+    }
+    __syncthreads();
+    if (warp < 4) {
+        const int i = threadIdx.x;
+        const unsigned fm = __ballot_sync(0xffffffffu, i < n_in && sfirst[i] == i);
+        if (lane == 0) wfm[warp] = fm;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        int acc = 0;
+        for (int w = 0; w < 4; ++w) { woff[w] = acc; acc += __popc(wfm[w]); }
+        sn = acc;
+    }
+    __syncthreads();
+    if (threadIdx.x < n_in) {
+        const int i = threadIdx.x, first = sfirst[i];
+        const int fw = first >> 5, fl = first & 31;
+        const int slot = woff[fw] + __popc(wfm[fw] & ((1u << fl) - 1u));
+        sm[i] = slot;
+        if (first == i) su[slot] = sid[i / TOPK][i % TOPK];
+    }
+    __syncthreads();
+    for (int u = threadIdx.x; u < umax; u += NT) uids[u] = u < sn ? su[u] : -1;
+    if (NW <= T) {
+        for (int i = threadIdx.x; i < umax * vmax; i += NT) uw[i] = 0.f;
+    }
+    __syncthreads();
+    if (threadIdx.x < n_in) {
+        const int i = threadIdx.x;
+        umap[i] = sm[i];
+        uw[sm[i] * vmax + i / TOPK] = swn[i];
+    }
+}
+
 template <bool CommitState> __global__ void k_advance(int32_t* p, int rows) {
     pdl_sync();
     p[0] += rows; p[1] += rows;
@@ -2169,6 +2482,11 @@ void gate_router(const WView& w, const float* x, size_t xs, float* logits, int32
     static const bool use_old = std::getenv("Q4D_GATE_OLD") != nullptr;   // 回退 M4 P2a 版
     static const int nt = [] { const char* v = std::getenv("Q4D_GATE_NT"); return v ? std::atoi(v) : 256; }();   // 尾部每行一个 warp：需 NT/32 ≥ T
     if (!use_old) {
+        if (T > 4) {
+            q4d_launch(k_gate_router2_deep, dim3(N_EXPERT / 4, 1), 256, (size_t) std::min(T, 4) * N_EMBD * 4, st,
+                       w.p, w.row_bytes, x, xs, logits, ids, rw, T, vmax, umax, uids, umap, uw);
+            return;
+        }
 #define Q4D_GR2(N)     if (T == 1) q4d_launch(k_gate_router2<N, false>, dim3(N_EXPERT / (N / 64), 1), N, N_EMBD * 4, st, w.p, w.row_bytes, x, xs, logits, ids, rw, 1, vmax, umax, uids, umap, uw);     else q4d_launch(k_gate_router2<N, true>, dim3(N_EXPERT / (N / 64), 1), N, (size_t) T * N_EMBD * 4, st, w.p, w.row_bytes, x, xs, logits, ids, rw, T, vmax, umax, uids, umap, uw);
         if (nt == 128 && T <= 4) { Q4D_GR2(128) } else if (nt == 512) { Q4D_GR2(512) } else { Q4D_GR2(256) }
 #undef Q4D_GR2
@@ -2186,6 +2504,9 @@ void moe_gather(const float* yd, const int32_t* umap, int T, int vmax, float* ye
 }
 void swiglu(const float* g, const float* u, float* h, int n, cudaStream_t st, Q8_1Block* q) {
     q4d_launch(k_swiglu, (n + 255) / 256, 256, 0, st, g, u, h, n, q);
+}
+void swiglu_umap(const float* g, const float* u, float* h, const int32_t* umap, int T, int vmax, int umax, cudaStream_t st, Q8_1Block* q) {
+    q4d_launch(k_swiglu_umap, dim3(FF_EXP / 256, T * (TOPK + 1)), 256, 0, st, g, u, h, umap, vmax, umax, q);
 }
 void moe_combine(const float* ye, const float* ysh, const float* shg, float* y, cudaStream_t st) {
     q4d_launch(k_moe_combine, N_EMBD / 256, 256, 0, st, ye, ysh, shg, y);

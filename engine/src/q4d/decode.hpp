@@ -81,11 +81,12 @@ private:
     Gemv2Args j2_out_[N_LAYER], j2_head_;
     // M3 verify 批量表：稠密投影/输出投影/LM head 按 T 列；专家按行
     Batch2 bv_attn_[N_LAYER];
-    // One union workspace, reused by consecutive four-row tiles. The tables
-    // point directly at each tile's mixed activations.
+    // One union workspace, reused by consecutive four-row tiles (shallow / Q4D_DEEP_CHUNK_OLD=1).
     struct ExpertTile { Batch2 gu[VMAX + 1], down[VMAX + 1]; };
     std::vector<ExpertTile> expert_tiles_[N_LAYER];
-    Batch2 bv_attn_tail_[N_LAYER];  // rows starting at 8
+    // P4: single-tile expert tables for deep verify (T = VMAX+1..VMAX_DEEP), with vmax = T, umax = T*TOPK.
+    Batch2 deep_gu_[N_LAYER][VMAX_DEEP + 1], deep_down_[N_LAYER][VMAX_DEEP + 1];
+    Batch2 bv_attn_tail_[N_LAYER];  // rows starting at 8 (Q4D_DEEP_CHUNK_OLD=1)
     // MoE 并集：槽 u（0..UMAX-1 路由专家，UMAX = 共享专家），每槽 VMAX 列
     static constexpr int UMAX = VMAX * TOPK;
     float *u_ge_ = nullptr, *u_ue_ = nullptr, *u_he_ = nullptr, *u_yd_ = nullptr, *u_w_ = nullptr;

@@ -30,6 +30,10 @@ Gemv2Args dense_offset(Gemv2Args j, int row) {
 }
 
 void verify_dense(const Gemv2Args& j, int rows, cudaStream_t st) {
+    if (!deep_chunk_old() && rows <= VMAX_DEEP) {
+        gemv2(j, rows, st);
+        return;
+    }
     gemv2(j, std::min(rows, 8), st);
     if (rows > 8) gemv2(dense_offset(j, 8), rows - 8, st);
 }
@@ -67,10 +71,12 @@ void Decoder::alloc_verify() {
     alloc(&v_qo_, V * QO * sizeof(Q8_1Block)); alloc(&v_qhe_, V * QHE * sizeof(Q8_1Block));
     d_vhrow_ = vz(V * SR);
     {
-        const size_t nu = (size_t) (UMAX + 1) * VMAX;
+        const int uv_max = std::max(V, VMAX);
+        const int uu_max = uv_max * TOPK;
+        const size_t nu = (size_t) (uu_max + 1) * uv_max;
         u_ge_ = vz(nu * FF_EXP); u_ue_ = vz(nu * FF_EXP); u_he_ = vz(nu * FF_EXP); u_yd_ = vz(nu * N_EMBD); u_w_ = vz(nu);
         alloc(&u_qhe_, nu * (FF_EXP / 32) * sizeof(Q8_1Block));
-        u_ids_ = vzi(UMAX + 1); u_map_ = vzi(VMAX * TOPK);
+        u_ids_ = vzi(uu_max + 1); u_map_ = vzi(uv_max * TOPK);
     }
     Q4D_CK(cudaMallocHost(&h_vx0_, V * SM * 4)); Q4D_CK(cudaMallocHost(&h_vpemb_, V * SM * 4)); Q4D_CK(cudaMallocHost(&h_vtok_, V * 4));
 
@@ -128,6 +134,38 @@ void Decoder::alloc_verify() {
                 batch(tile.down[t], std::move(dn));
             }
         }
+        if (V > VMAX) {
+            constexpr int FQ = FF_EXP / 32;
+            const bool all_rows = std::getenv("Q4D_EXPERT_ALLROWS") != nullptr;
+            for (int t = VMAX + 1; t <= V; ++t) {
+                const int ut = t * TOPK;
+                std::vector<Gemv2Args> gu, dn;
+                gu.reserve(2 * (ut + 1) + 1);
+                dn.reserve(ut + 1);
+                for (int u = 0; u <= ut; ++u) {
+                    float* ge = u_ge_ + (size_t) u * t * FF_EXP;
+                    float* ue = u_ue_ + (size_t) u * t * FF_EXP;
+                    Gemv2Args g = J2(u < ut ? L.gate_exps : L.gate_sh, v_mixed_, v_qmixed_, ge, FF_EXP);
+                    Gemv2Args up = J2(u < ut ? L.up_exps : L.up_sh, v_mixed_, v_qmixed_, ue, FF_EXP);
+                    const Q8_1Block* qh = u_qhe_ + (size_t) u * t * FQ;
+                    Gemv2Args d;
+                    if (u < ut) {
+                        g.a.mat_ids = up.a.mat_ids = u_ids_; g.a.mat_slot = up.a.mat_slot = u; g.skip_neg = up.skip_neg = 1;
+                        d = J2(L.down_exps, nullptr, qh, u_yd_ + (size_t) u * t * N_EMBD, N_EMBD);
+                        d.skip_neg = 1; d.a.mat_ids = u_ids_; d.a.mat_slot = u;
+                        d.a.y_scale = u_w_ + (size_t) u * t; d.a.y_scale_idx = 0; d.y_scale_stride = 1;
+                        if (!all_rows) g.umap = up.umap = d.umap = u_map_;
+                    } else {
+                        d = J2(L.down_sh, nullptr, qh, v_ye_ + TOPK * N_EMBD, SYE);
+                    }
+                    if (moe_fuse_enabled()) { d.sg = ge; d.su = ue; }
+                    gu.push_back(g); gu.push_back(up); dn.push_back(d);
+                }
+                gu.push_back(J2(L.gate_inp_sh, v_mixed_, v_qmixed_, v_shg_, 8));
+                batch(deep_gu_[il][t], std::move(gu));
+                batch(deep_down_[il][t], std::move(dn));
+            }
+        }
     }
     jv_head_ = J2(w_.output, v_mixed_, v_qmixed_, v_logits_, N_VOCAB);
 }
@@ -151,7 +189,12 @@ void Decoder::verify_forward(int T) {
         Q4D_CK(cudaMemcpyAsync(v_x0_, h_vx0_, (size_t) T * SM * 4, cudaMemcpyHostToDevice, st_));
         Q4D_CK(cudaMemcpyAsync(v_pemb_, h_vpemb_, (size_t) T * SM * 4, cudaMemcpyHostToDevice, st_));
     }
-    for (int r = 0; r < T; ++r) hc_init_ss(v_R_ + r * SR, v_x0_ + r * SM, SS(r, 0), w_.L[0].hc_attn.norm, v_xw_ + r * SR, st_);
+    const bool deep_old = deep_chunk_old();
+    if (!deep_old && T > VMAX) {
+        hc_init_ss(v_R_, v_x0_, SS(0, 0), w_.L[0].hc_attn.norm, v_xw_, st_, T, SR, SM, SSS);
+    } else {
+        for (int r = 0; r < T; ++r) hc_init_ss(v_R_ + r * SR, v_x0_ + r * SM, SS(r, 0), w_.L[0].hc_attn.norm, v_xw_ + r * SR, st_);
+    }
     for (int il = 0; il < N_LAYER; ++il) {
         const LayerW& L = w_.L[il];
         if (il == 1) {   // PLE 的两个投影 T 行一次发射（每行与单行逐位相同）；ple_apply 有行间卷积历史依赖，仍按行
@@ -165,10 +208,14 @@ void Decoder::verify_forward(int T) {
             }
         }
         hc_mix_v(L.hc_attn, false, 2 * il, T);
-        gemv2_batch(bv_attn_[il].d, (int) bv_attn_[il].h.size(), bv_attn_[il].total, std::min(T, 8), st_);
-        if (T > 8) {
-            const auto& b = bv_attn_tail_[il];
-            gemv2_batch(b.d, (int)b.h.size(), b.total, T - 8, st_);
+        if (!deep_old) {
+            gemv2_batch(bv_attn_[il].d, (int) bv_attn_[il].h.size(), bv_attn_[il].total, T, st_);
+        } else {
+            gemv2_batch(bv_attn_[il].d, (int) bv_attn_[il].h.size(), bv_attn_[il].total, std::min(T, 8), st_);
+            if (T > 8) {
+                const auto& b = bv_attn_tail_[il];
+                gemv2_batch(b.d, (int)b.h.size(), b.total, T - 8, st_);
+            }
         }
         if (!is_qsa(il)) {
             if (fused) {
@@ -192,26 +239,48 @@ void Decoder::verify_forward(int T) {
         HcRows rc; rc.n = T; rc.R = SR; rc.y = SY; rc.ye = SYE; rc.shg = 8; rc.v = SV; rc.ss = SSS; rc.xw = SR;
         hc_combine_ss(v_R_, v_y_, nullptr, nullptr, v_v_, SS(0, 2 * il + 1), L.hc_ffn.norm, v_xw_, st_, rc);
         hc_mix_v(L.hc_ffn, false, 2 * il + 1, T);
-        // Finish a tile before reusing the union, expert outputs and routing weights.
-        for (int first = 0; first < T; first += VMAX) {
-            const int rows = std::min(VMAX, T - first);
-            const auto& tile = expert_tiles_[il][first / VMAX];
-            const float* mixed = v_mixed_ + first * SM;
-            if (rows > 1 && L.gate_inp.type == WType::F32 && SRL == N_EXPERT && !std::getenv("Q4D_NO_GATE_ROUTER"))
-                gate_router(L.gate_inp, mixed, SM, v_rl_, v_ids_, v_rw_, rows, VMAX, UMAX, u_ids_, u_map_, u_w_, st_);   // 门控 + 路由 + 并集一个 kernel
-            else {
-                { GemvArgs a; a.w = L.gate_inp; a.x = mixed; a.y = v_rl_; gemv_rows(a, rows, SM, SRL, st_); }
-                router_union(v_rl_, v_ids_, v_rw_, rows, VMAX, UMAX, u_ids_, u_map_, u_w_, st_);   // 路由 + 并集一个 kernel
+        const bool deep_moe = !deep_old && T > VMAX && L.gate_inp.type == WType::F32 && SRL == N_EXPERT
+                              && !std::getenv("Q4D_NO_GATE_ROUTER") && !std::getenv("Q4D_GATE_OLD");
+        if (deep_moe) {
+            const int ut = T * TOPK;
+            const auto& gu = deep_gu_[il][T];
+            const auto& dn = deep_down_[il][T];
+            gate_router(L.gate_inp, v_mixed_, SM, v_rl_, v_ids_, v_rw_, T, T, ut, u_ids_, u_map_, u_w_, st_);
+            run2(gu, T);
+            if (std::getenv("Q4D_DBG_EXPERT_TWICE")) run2(gu, T);
+            if (!dn.plan.fuse_swiglu) {
+                if (gu.plan.stripes && dn.plan.stripes && dn.plan.v3 && !std::getenv("Q4D_EXPERT_ALLROWS"))
+                    swiglu_umap(u_ge_, u_ue_, u_he_, u_map_, T, T, ut, st_, u_qhe_);
+                else
+                    swiglu(u_ge_, u_ue_, u_he_, (ut + 1) * T * FF_EXP, st_, u_qhe_);
             }
-            run2(tile.gu[rows], rows);
-            if (std::getenv("Q4D_DBG_EXPERT_TWICE")) run2(tile.gu[rows], rows);   // 调试：第二遍权重已在 L2，测 L2 命中时的上限（结果幂等）
-            if (!tile.down[rows].plan.fuse_swiglu) swiglu(u_ge_, u_ue_, u_he_, (UMAX + 1) * VMAX * FF_EXP, st_, u_qhe_);
-            run2(tile.down[rows], rows);
-            if (std::getenv("Q4D_DBG_EXPERT_TWICE")) run2(tile.down[rows], rows);
-            {   // MoE 汇总直接按 umap 读并集输出（省掉 moe_gather）
-                HcRows rm = rc; rm.n = rows; rm.umap = u_map_; rm.yd = u_yd_; rm.vmax = VMAX;
-                hc_combine_ss(v_R_ + first * SR, nullptr, v_ye_, v_shg_, v_v_ + first * SV, SS(first, 2 * il + 2),
-                              il + 1 < N_LAYER ? w_.L[il + 1].hc_attn.norm : w_.hc_head.norm, v_xw_ + first * SR, st_, rm);
+            run2(dn, T);
+            if (std::getenv("Q4D_DBG_EXPERT_TWICE")) run2(dn, T);
+            HcRows rm = rc; rm.n = T; rm.umap = u_map_; rm.yd = u_yd_; rm.vmax = T;
+            hc_combine_ss(v_R_, nullptr, v_ye_, v_shg_, v_v_, SS(0, 2 * il + 2),
+                          il + 1 < N_LAYER ? w_.L[il + 1].hc_attn.norm : w_.hc_head.norm, v_xw_, st_, rm);
+        } else {
+            // Finish a tile before reusing the union, expert outputs and routing weights.
+            for (int first = 0; first < T; first += VMAX) {
+                const int rows = std::min(VMAX, T - first);
+                const auto& tile = expert_tiles_[il][first / VMAX];
+                const float* mixed = v_mixed_ + first * SM;
+                if (rows > 1 && L.gate_inp.type == WType::F32 && SRL == N_EXPERT && !std::getenv("Q4D_NO_GATE_ROUTER"))
+                    gate_router(L.gate_inp, mixed, SM, v_rl_, v_ids_, v_rw_, rows, VMAX, UMAX, u_ids_, u_map_, u_w_, st_);   // 门控 + 路由 + 并集一个 kernel
+                else {
+                    { GemvArgs a; a.w = L.gate_inp; a.x = mixed; a.y = v_rl_; gemv_rows(a, rows, SM, SRL, st_); }
+                    router_union(v_rl_, v_ids_, v_rw_, rows, VMAX, UMAX, u_ids_, u_map_, u_w_, st_);   // 路由 + 并集一个 kernel
+                }
+                run2(tile.gu[rows], rows);
+                if (std::getenv("Q4D_DBG_EXPERT_TWICE")) run2(tile.gu[rows], rows);   // 调试：第二遍权重已在 L2，测 L2 命中时的上限（结果幂等）
+                if (!tile.down[rows].plan.fuse_swiglu) swiglu(u_ge_, u_ue_, u_he_, (UMAX + 1) * VMAX * FF_EXP, st_, u_qhe_);
+                run2(tile.down[rows], rows);
+                if (std::getenv("Q4D_DBG_EXPERT_TWICE")) run2(tile.down[rows], rows);
+                {   // MoE 汇总直接按 umap 读并集输出（省掉 moe_gather）
+                    HcRows rm = rc; rm.n = rows; rm.umap = u_map_; rm.yd = u_yd_; rm.vmax = VMAX;
+                    hc_combine_ss(v_R_ + first * SR, nullptr, v_ye_, v_shg_, v_v_ + first * SV, SS(first, 2 * il + 2),
+                                  il + 1 < N_LAYER ? w_.L[il + 1].hc_attn.norm : w_.hc_head.norm, v_xw_ + first * SR, st_, rm);
+                }
             }
         }
     }

@@ -50,7 +50,7 @@ struct alignas(8) Q8_1Block {
 };
 static_assert(sizeof(Q8_1Block) == 40);
 
-// in 是 32 的倍数，1 <= tokens <= 8。qx 布局为 [tokens][in / 32]。
+// in 是 32 的倍数，1 <= tokens <= VMAX_DEEP。qx 布局为 [tokens][in / 32]。
 void gemv2_quantize(const float* x, Q8_1Block* qx, int in, int tokens, cudaStream_t st);
 
 struct Gemv2Args {
@@ -91,7 +91,7 @@ void expert_plan_set_router(ExpertGemvPlan& p, const float* rl, int32_t* ids, fl
 // MoE 融合（路由进 gate/up、swiglu 进 down）。实测（Claude 与 Codex 两版）在 PDL 下无收益，默认关；Q4D_FUSE=1 打开
 bool moe_fuse_enabled();
 ExpertGemvPlan make_expert_gemv_plan(const Gemv2Args* jobs, int n_jobs);
-// 空 plan 或 T 超出 1..6 自动走 gemv2_batch；plan 必须与 d_jobs 对应。
+// 空 plan 或 T 超出 1..VMAX_DEEP 自动走 gemv2_batch；plan 必须与 d_jobs 对应。
 void gemv2_expert_batch(ExpertGemvPlan plan, const Gemv2Args* d_jobs, int n_jobs,
                         int total_blocks, int tokens, cudaStream_t st);
 

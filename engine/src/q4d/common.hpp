@@ -40,4 +40,13 @@ constexpr int IDX_CELL_STRIDE = IDX_TOPK + 8, IDX_COUNT_STRIDE = 8;
 constexpr float RMS_EPS = 1e-6f, ROPE_BASE = 1e7f;
 inline bool is_qsa(int il) { return il % 4 == 3; }
 
+// P4: 回退到旧的深验证分批路径（稠密 ≤ 8、QSA ≤ 6、专家 ≤ 4、未共享 HC split/up_mix）
+inline bool deep_chunk_old() {
+    static const bool old = [] {
+        const char* e = std::getenv("Q4D_DEEP_CHUNK_OLD");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
+    return old;
+}
+
 }  // namespace q4d
