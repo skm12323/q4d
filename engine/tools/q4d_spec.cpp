@@ -86,6 +86,15 @@ int main(int argc, char** argv) {
     auto t0 = std::chrono::steady_clock::now();
     for (int i = 0; i < n_gen; ++i) { ref.push_back(x); if (llama_vocab_is_eog(vocab, x)) break; x = dec.step(x); }
     const double t_ref = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    if (const char* dp = std::getenv("Q4D_DUMP_TOKENS")) {   // 离线回放用：第 1 行提示 token id，第 2 行贪心输出 token id（空格分隔）
+        if (FILE* f = std::fopen(dp, "w")) {
+            for (int t : toks) std::fprintf(f, "%d ", t);
+            std::fprintf(f, "\n");
+            for (int t : ref) std::fprintf(f, "%d ", t);
+            std::fprintf(f, "\n");
+            std::fclose(f);
+        }
+    }
 
     // ---- 投机
     dec.attach(ctx, N, hist);
