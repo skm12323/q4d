@@ -67,7 +67,7 @@ int main(int argc, char** argv) {
     // 当前：位置 P = N 的 token 是 next，h_{N-1} 为提示最后一行
     Q4D_CK(cudaMemcpy(dh, hrows.data() + (size_t) (N - 1) * HW, (size_t) HW * 4, cudaMemcpyHostToDevice));
 
-    q4d::Decoder dec(w, 4096);
+    q4d::Decoder dec(w, 4096, q4d::Decoder::VMAX);
     dec.attach(ctx, N, std::vector<int32_t>(toks.begin(), toks.end()));
     std::vector<int> actual;               // actual[i] = 位置 N+i 的 token
     std::vector<std::vector<int>> drafts;  // drafts[i][k] = 在位置 N+i 草稿的第 k+1 个（预测位置 N+i+1+k）

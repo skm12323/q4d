@@ -302,9 +302,24 @@ void Mtp::forward(bool with_head) {
 }
 
 void Mtp::forward_merge(int rows, const int32_t* draft, const int32_t* next, const float* h) {
+    // Fill every accepted cache position. Only the last chunk contributes a
+    // hidden state / head to the next draft. Chunk inputs are main-model h.
+    constexpr int tile = RECUR_SLOTS - 1;
+    while (rows > tile) {
+        forward_merge(tile, draft, nullptr, h);
+        draft += tile;
+        h += tile * SR;
+        rows -= tile;
+    }
+    if (rows == 1) {
+        dev_tok_in_ = next;
+        dev_h_in_ = h;
+        forward(true);
+        return;
+    }
     auto& b = *merge_;
     const LayerW& L = m_.L;
-    // Read all old draft tokens before forward_head writes draft[0] for the next round.
+    // next == nullptr selects a prefix chunk: consume only accepted tokens and fill KV.
     embed_iq4nl_rows(tok_embd_dev_, tok_row_bytes_, draft, rows, N_EMBD, b.e, st_, next);
     mtp_input(b.e, h, m_.enorm, m_.hnorm, b.X, st_, rows);
     // eh_proj treats each HC route as a column. GEMV2 can take up to eight columns per launch.
@@ -326,6 +341,11 @@ void Mtp::forward_merge(int rows, const int32_t* draft, const int32_t* next, con
 
     // Empty base. Each row selects cells using pos + r, including earlier writes from this batch.
     idx_prep(b.kraw, b.qraw, L.idx_q_norm, L.idx_k_norm, d_posn_, nullptr, 0, idx_, b.qi, st_, rows);
+    if (!next) {
+        qsa_prep(b.qg, b.k, b.vv, L.q_norm, L.k_norm, d_posn_, b.qn, b.agate, kv_k_, kv_v_, st_, nullptr, rows);
+        advance_pos(d_posn_, st_, false, rows);
+        return;
+    }
     idx_score(b.qi, d_posn_, nullptr, 0, idx_, max_ctx_ / KPOOL, b.score, st_, rows);
     idx_select(b.score, d_posn_, b.cells, b.ncells, st_, rows);
     qsa_prep(b.qg, b.k, b.vv, L.q_norm, L.k_norm, d_posn_, b.qn, b.agate, kv_k_, kv_v_, st_, nullptr, rows);

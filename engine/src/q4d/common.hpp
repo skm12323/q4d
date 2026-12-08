@@ -29,8 +29,11 @@ constexpr int N_HEAD = 16, N_HEAD_KV = 2, HEAD_DIM = 256, ROPE_DIMS = 64;
 constexpr int GDN_HK = 16, GDN_HV = 32, GDN_S = 128, GDN_CONV = 4, GDN_QKV = 8192, GDN_INNER = 4096;
 constexpr size_t GDN_STATE_SIZE = GDN_HV * GDN_S * GDN_S, GDN_CONV_HISTORY_SIZE = GDN_QKV * (GDN_CONV - 1);
 constexpr size_t PLE_HISTORY_SIZE = HC * N_EMBD * 9;
-// One committed slot and up to four speculative rows, shared by GDN and PLE.
-constexpr int RECUR_SLOTS = 5;   // 验证最多 RECUR_SLOTS-1 = 4 行（投机深度 ≤ 3）。设 7 可到深度 5（已支持），但实测无收益且 T=4 慢约 150 µs
+// Shallow verifies always write into the original five-slot ring. A deep
+// verify may start in either ring and uses the full allocation.
+constexpr int MTP_MAX_DRAFT = 3;
+constexpr int RECUR_SLOTS = MTP_MAX_DRAFT + 2;
+constexpr int VMAX_DEEP = 13, DEEP_SLOTS = VMAX_DEEP + 1;
 constexpr int N_EXPERT = 256, TOPK = 8, FF_EXP = 512;
 constexpr int IDX_HEADS = 4, IDX_DIM = 128, IDX_TOPK = 2048, KPOOL = 4;
 constexpr int IDX_CELL_STRIDE = IDX_TOPK + 8, IDX_COUNT_STRIDE = 8;

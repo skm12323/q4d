@@ -1,4 +1,5 @@
 #include "launch.cuh"
+#include <algorithm>
 #include "kernels.cuh"
 #include <cuda_fp16.h>
 #include <cooperative_groups.h>
@@ -748,7 +749,7 @@ __device__ __forceinline__ float gdn_decay(float x, float dt, float a) {
     return sp * a;
 }
 
-template <bool MultiRow>
+template <bool MultiRow, int Slots = RECUR_SLOTS>
 __global__ void k_gdn_pre_rows(const float* qkvz, float* cs, const float* w, float* c, const float* ba,
                                const float* dt, const float* a, float* beta, float* g,
                                const int32_t* current, int rows) {
@@ -760,7 +761,7 @@ __global__ void k_gdn_pre_rows(const float* qkvz, float* cs, const float* w, flo
     const int count = MultiRow ? rows : 1;
     for (int r = 0; r < count; ++r) {
         const float o = gdn_conv_step(hist, ww, qkvz[r * GDN_QKVZ + ch]);
-        const int out = (slot + r + 1) % RECUR_SLOTS;
+        const int out = (slot + r + 1) % Slots;
         gdn_store_history(cs + out * GDN_CONV_HISTORY_SIZE, ch, hist);
         if (b < 2 * GDN_HK) {
             const float ssq = block_sum(o * o);
@@ -833,7 +834,7 @@ __global__ void __launch_bounds__(256) k_gdn_recur(const float* S, const float* 
     (void) part;
 }
 // 多行版（M3 verify）：状态片只读一次，按行顺序推进，每行都把状态写到自己的快照槽。每步运算与单行 kernel 相同 -> 逐位一致。
-template <bool MultiRow>
+template <bool MultiRow, int Slots = RECUR_SLOTS>
 __global__ void __launch_bounds__(256) k_gdn_recur_rows(float* S, const float* cc, const float* beta,
                                                        const float* g, float* o, const int32_t* current, int rows) {
     pdl_sync();
@@ -862,7 +863,7 @@ __global__ void __launch_bounds__(256) k_gdn_recur_rows(float* S, const float* c
         acc += __shfl_xor_sync(0xffffffffu, acc, 1); acc += __shfl_xor_sync(0xffffffffu, acc, 2); acc += __shfl_xor_sync(0xffffffffu, acc, 4);
         if (pt == 0) o[r * GDN_INNER + h * GDN_S + j] = acc * (1.f / sqrtf((float) GDN_S));
         __syncthreads();
-        float* obase = tile + ((slot + r + 1) % RECUR_SLOTS) * GDN_STATE_SIZE;
+        float* obase = tile + ((slot + r + 1) % Slots) * GDN_STATE_SIZE;
         for (int i = t; i < GDN_ROWS * GDN_S; i += 256) obase[i] = M[i / GDN_S][i % GDN_S];
     }
 }
@@ -880,7 +881,7 @@ template <bool MR> __global__ void k_gdn_out_norm(const float* o, const float* z
 
 // One CTA owns the 128 output channels of a value head. S stays in registers
 // across rows. Heads h and h+GDN_HK recompute q/k locally; only h owns their conv snapshots.
-template <bool MultiRow>
+template <bool MultiRow, int Slots = RECUR_SLOTS>
 __global__ void __launch_bounds__(GDN_S * 8) k_gdn_fused(float* S, float* cs, const float* qkvz, const float* convw,
                                                         const float* ba, const float* dt, const float* a, const float* norm,
                                                         float* o, float* on, Q8_1Block* qo, const int32_t* current, int rows) {
@@ -908,7 +909,7 @@ __global__ void __launch_bounds__(GDN_S * 8) k_gdn_fused(float* S, float* cs, co
     __shared__ float q[GDN_S], k[GDN_S], v[GDN_S], out[GDN_S];
     __shared__ float qsum[Warps], ksum[Warps], osum[Warps], beta, decay;
     for (int r = 0; r < count; ++r) {
-        const int dst = (slot + r + 1) % RECUR_SLOTS;
+        const int dst = (slot + r + 1) % Slots;
         const float* x = qkvz + r * GDN_QKVZ;
         float* cnext = cs + dst * GDN_CONV_HISTORY_SIZE;
         float qc = 0.f, kc = 0.f;
@@ -980,7 +981,7 @@ __global__ void __launch_bounds__(GDN_S * 8) k_gdn_fused(float* S, float* cs, co
 // j ∈ [c*J, (c+1)*J)（J = 128/NS），对应的状态行留在寄存器。q/k 的卷积与 L2 范数各 CTA 自算（与原版同一算术、同样的
 // 4 个 warp 归约）；v 只算本段。输出 RMSNorm 的 4 个 warp 分片 osum[w] 正好按 CTA 划分（每 CTA J/32 个 warp），
 // 经 DSMEM 汇总、按 w=0..3 依次相加 -> 与原版逐位相同。q/k 卷积历史只由 c==0 且 h<GDN_HK 写，v 历史由本段线程写。
-template <bool MultiRow, int NS>
+template <bool MultiRow, int NS, int Slots = RECUR_SLOTS>
 __global__ void __launch_bounds__(GDN_S / NS * 8) k_gdn_fused_cl(float* S, float* cs, const float* qkvz, const float* convw,
                                                                 const float* ba, const float* dt, const float* a, const float* norm,
                                                                 float* o, float* on, Q8_1Block* qo, const int32_t* current, int rows) {
@@ -1011,7 +1012,7 @@ __global__ void __launch_bounds__(GDN_S / NS * 8) k_gdn_fused_cl(float* S, float
     __shared__ float out[2][J];
     __shared__ float qsum[4], ksum[4], osum[4], beta, decay;
     for (int r = 0; r < count; ++r) {
-        const int dst = (slot + r + 1) % RECUR_SLOTS, par = r & 1;
+        const int dst = (slot + r + 1) % Slots, par = r & 1;
         const float* x = qkvz + r * GDN_QKVZ;
         float* cnext = cs + dst * GDN_CONV_HISTORY_SIZE;
         float qc = 0.f, kc = 0.f;
@@ -1597,7 +1598,7 @@ __global__ void k_moe_combine(const float* ye, const float* ysh, const float* sh
 }
 
 // ---------------------------------------------------------------- PLE
-template <bool Snapshots>
+template <bool Snapshots, int Slots = RECUR_SLOTS>
 __global__ void k_ple(float* R, const float* key, const float* value, const float* nk, const float* nq, const float* nc,
                       const uint16_t* convw, float* hist_base, float* ss, const float* wn, float* xw,
                       const int32_t* current, int row) {
@@ -1605,9 +1606,10 @@ __global__ void k_ple(float* R, const float* key, const float* value, const floa
     const float* hist = hist_base;
     float* histo = hist_base;
     if constexpr (Snapshots) {
-        const int slot = (*current + row) % RECUR_SLOTS;
+        // A shallow window can follow a deep commit outside the five-slot ring.
+        const int slot = row == 0 ? *current : (*current + row) % Slots;
         hist += slot * PLE_HISTORY_SIZE;
-        histo += ((slot + 1) % RECUR_SLOTS) * PLE_HISTORY_SIZE;
+        histo += ((slot + 1) % Slots) * PLE_HISTORY_SIZE;
     }
     const int r = blockIdx.x;   // stream
     float* Rr = R + r * N_EMBD;
@@ -1847,7 +1849,7 @@ void hc_init(float* R, const float* x0, cudaStream_t st) { q4d_launch(k_hc_init,
 void hc_init_ss(float* R, const float* x0, float* ss, const float* wn, float* xw, cudaStream_t st) { q4d_launch(k_hc_init_ss, 32, 256, 0, st, R, x0, ss, wn, xw); }
 void hc_combine_ss(float* R, const float* y, const float* ye, const float* shg, const float* v, float* ss,
                    const float* wn, float* xw, cudaStream_t st, HcRows ro) {
-    q4d_launch(ro.n > 1 ? k_hc_combine_ss<true> : k_hc_combine_ss<false>, dim3(32, ro.n), 256, 0, st, R, y, ye, shg, v, ss, wn, xw, ro);
+    q4d_launch(ro.n > 1 || ro.umap ? k_hc_combine_ss<true> : k_hc_combine_ss<false>, dim3(32, ro.n), 256, 0, st, R, y, ye, shg, v, ss, wn, xw, ro);
 }
 void hc_xn(const float* xw, const float* ss, float* xn, cudaStream_t st) { q4d_launch(k_hc_xn, HC * N_EMBD / 256, 256, 0, st, xw, ss, xn); }
 void mtp_input(const float* e, const float* h, const float* enorm, const float* hnorm, float* X, cudaStream_t st, int rows) {
@@ -1863,9 +1865,17 @@ void gdn_pre(const float* qkv, float* cs, const float* convw, float* c, const fl
              float* beta, float* g, cudaStream_t st, float* cs_out) {
     q4d_launch(k_gdn_pre, GDN_QKV / GDN_S, GDN_S, 0, st, qkv, (const float*) cs, convw, c, ba, dt, a, beta, g, cs_out ? cs_out : cs);
 }
+// The ring modulus is a compile-time constant in each kernel.
+template <typename Kernel>
+static Kernel recur_kernel(int rows, Kernel single, Kernel shallow, Kernel deep) {
+    if (rows == 1) return single;
+    return rows < RECUR_SLOTS ? shallow : deep;
+}
+
 void gdn_pre_rows(const float* qkvz, float* cs, const float* convw, float* c, const float* ba, const float* dt,
                   const float* a, float* beta, float* g, const int32_t* current, int rows, cudaStream_t st) {
-    q4d_launch(rows > 1 ? k_gdn_pre_rows<true> : k_gdn_pre_rows<false>, GDN_QKV / GDN_S, GDN_S, 0,
+    auto kernel = recur_kernel(rows, k_gdn_pre_rows<false>, k_gdn_pre_rows<true>, k_gdn_pre_rows<true, DEEP_SLOTS>);
+    q4d_launch(kernel, GDN_QKV / GDN_S, GDN_S, 0,
                st, qkvz, cs, convw, c, ba, dt, a, beta, g, current, rows);
 }
 void gdn_conv(const float* qkv, float* cs, const float* w, float* c, cudaStream_t st) {
@@ -1884,7 +1894,8 @@ void gdn_out_norm(const float* o, const float* z, const float* w, float* on, cud
 }
 void gdn_recur_rows(float* S, const float* c, const float* beta, const float* g, float* o,
                     const int32_t* current, int rows, cudaStream_t st) {
-    q4d_launch(rows > 1 ? k_gdn_recur_rows<true> : k_gdn_recur_rows<false>, dim3(GDN_HV, GDN_S / GDN_ROWS), 256, 0,
+    auto kernel = recur_kernel(rows, k_gdn_recur_rows<false>, k_gdn_recur_rows<true>, k_gdn_recur_rows<true, DEEP_SLOTS>);
+    q4d_launch(kernel, dim3(GDN_HV, GDN_S / GDN_ROWS), 256, 0,
                st, S, c, beta, g, o, current, rows);
 }
 bool gdn_fused_enabled() {
@@ -1907,13 +1918,17 @@ void gdn_fused(float* S, float* cs, const float* qkvz, const float* convw, const
         at[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
         at[1].val.programmaticStreamSerializationAllowed = 1;
         cfg.attrs = at; cfg.numAttrs = pdl_enabled() ? 2 : 1;
-        auto kfn = ns == 8 ? (rows > 1 ? k_gdn_fused_cl<true, 8> : k_gdn_fused_cl<false, 8>)
-                 : ns == 4 ? (rows > 1 ? k_gdn_fused_cl<true, 4> : k_gdn_fused_cl<false, 4>)
-                           : (rows > 1 ? k_gdn_fused_cl<true, 2> : k_gdn_fused_cl<false, 2>);
+        auto cluster_kernel = [rows]<int NS>() {
+            return recur_kernel(rows, k_gdn_fused_cl<false, NS>, k_gdn_fused_cl<true, NS>,
+                                k_gdn_fused_cl<true, NS, DEEP_SLOTS>);
+        };
+        auto kfn = ns == 8 ? cluster_kernel.operator()<8>() : ns == 4 ? cluster_kernel.operator()<4>()
+                                                                       : cluster_kernel.operator()<2>();
         Q4D_CK(cudaLaunchKernelEx(&cfg, kfn, S, cs, qkvz, convw, ba, dt, a, norm, o, on, q, current, rows));
         return;
     }
-    q4d_launch(rows > 1 ? k_gdn_fused<true> : k_gdn_fused<false>, GDN_HV, GDN_S * 8, 0,
+    auto kernel = recur_kernel(rows, k_gdn_fused<false>, k_gdn_fused<true>, k_gdn_fused<true, DEEP_SLOTS>);
+    q4d_launch(kernel, GDN_HV, GDN_S * 8, 0,
                st, S, cs, qkvz, convw, ba, dt, a, norm, o, on, q, current, rows);
 }
 void qsa_prep(const float* qg, const float* k, const float* v, const float* qnw, const float* knw, const int32_t* pos_n,
@@ -1925,7 +1940,18 @@ void qsa_attn(const float* qn, const uint16_t* kb, const uint16_t* vb, int n_bas
               const int32_t* cells, const int32_t* n_cells, const float* gate, float* o, cudaStream_t st, float* opre,
               Q8_1Block* qo, int rows) {
     static const bool old = [] { const char* e = std::getenv("Q4D_QSA_OLD"); return e && e[0] == '1'; }();
-    if (!old && rows <= 6) {   // flash-decoding 版（默认）
+    // Keep the flash-decoding reduction order and reuse its six-row scratch.
+    if (!old && rows > 6) {
+        constexpr int stride = N_HEAD * HEAD_DIM;
+        for (int r = 0; r < rows; r += 6) {
+            qsa_attn(qn + r * stride, kb, vb, n_base, kt, vt, cells + r * IDX_CELL_STRIDE,
+                     n_cells + r * IDX_COUNT_STRIDE, gate + r * stride, o + r * stride, st,
+                     opre ? opre + r * stride : nullptr, qo ? qo + r * (stride / 32) : nullptr,
+                     std::min(6, rows - r));
+        }
+        return;
+    }
+    if (!old) {   // flash-decoding 版（默认）
         q4d_launch(rows > 1 ? k_qsa_part<true> : k_qsa_part<false>, dim3(QNCH, N_HEAD_KV, rows), 256, 0,
                    st, qn, kb, vb, n_base, kt, vt, cells, n_cells);
         q4d_launch(rows > 1 ? k_qsa_combine<true> : k_qsa_combine<false>, dim3(N_HEAD, rows), 256, 0,
@@ -2166,8 +2192,8 @@ void moe_combine(const float* ye, const float* ysh, const float* shg, float* y, 
 }
 void ple_apply(float* R, const float* key, const float* value, const float* nk, const float* nq, const float* nc,
                const uint16_t* convw, float* hist, cudaStream_t st, float* ss, const float* wn, float* xw,
-               const int32_t* current, int row) {
-    q4d_launch(current ? k_ple<true> : k_ple<false>, HC, 256, 0, st, R, key, value, nk, nq, nc, convw,
+               const int32_t* current, int row, bool deep) {
+    q4d_launch(deep ? k_ple<true, DEEP_SLOTS> : current ? k_ple<true> : k_ple<false>, HC, 256, 0, st, R, key, value, nk, nq, nc, convw,
                hist, ss, wn, xw, current, row);
 }
 namespace {

@@ -15,7 +15,7 @@ namespace q4d {
 
 class Decoder {
 public:
-    Decoder(const ModelW& w, int max_tail = 4096);
+    Decoder(const ModelW& w, int max_tail = 4096, int verify_rows = VMAX_DEEP);
     ~Decoder();
 
     // 从 llama.cpp 的 context 拷贝/引用状态。n_past = 已预填充的 token 数；hist = 全部历史 token（PLE 用）
@@ -33,11 +33,12 @@ public:
 
     int pos() const { return n_base_ + n_tail_; }
 
-    // ---- M3：T 行验证（T ≤ VMAX）。tokens 依次放在 pos()、pos()+1、…；返回每行 argmax（out_tok[r]），
+    // ---- M3：T 行验证（1..verify_rows）。tokens 依次放在 pos()、pos()+1、…；返回每行 argmax（out_tok[r]），
     // 每行最后一层残差在 hrow_dev(r)。不改变已提交状态，直到 commit(a)：接受前 a+1 行（a ≤ T-1）。
     static constexpr int VMAX = RECUR_SLOTS - 1;
     void verify(const int32_t* tokens, int T, int32_t* out_tok);
     void commit(int a);
+    const float* verify_logits_dev(int r) const { return v_logits_ + (size_t)r * N_VOCAB; }
     const float* hrow_dev(int r) const { return d_vhrow_ + (size_t) r * HC * N_EMBD; }
 
 private:
@@ -53,11 +54,12 @@ private:
     int32_t* recur_slot_dev() const { return d_posn_ + 2; }
     // ---- M3 验证路径
     void alloc_verify();
+    std::vector<void*> verify_allocations_;
     void verify_forward(int T);
     void hc_mix_v(const HcW& hw, bool head, int slot, int T);
     int vT_ = 0;                                     // 最近一次 verify 的 T
     std::vector<int32_t> vtok_;                      // 最近一次 verify 的 token
-    cudaGraphExec_t vgraph_[VMAX + 1] = {};
+    cudaGraphExec_t vgraph_[VMAX_DEEP + 1] = {};
     // 每行缓冲（行距固定，row r = base + r*stride）
     float *v_R_, *v_xw_, *v_P_, *v_v_, *v_mixed_, *v_ss_, *v_qkvz_, *v_ba_, *v_c_, *v_beta_, *v_g_, *v_o_, *v_on_;
     float *v_qg_, *v_k_, *v_vv_, *v_kraw_, *v_qraw_, *v_qi_, *v_score_, *v_qn_, *v_agate_, *v_y_, *v_rl_, *v_rw_;
@@ -79,7 +81,11 @@ private:
     Gemv2Args j2_out_[N_LAYER], j2_head_;
     // M3 verify 批量表：稠密投影/输出投影/LM head 按 T 列；专家按行
     Batch2 bv_attn_[N_LAYER];
-    Batch2 bvt_gu_[VMAX + 1][N_LAYER], bvt_down_[VMAX + 1][N_LAYER];   // MoE 并集表，按 T 各一份（只含槽 0..8T-1 + 共享）
+    // One union workspace, reused by consecutive four-row tiles. The tables
+    // point directly at each tile's mixed activations.
+    struct ExpertTile { Batch2 gu[VMAX + 1], down[VMAX + 1]; };
+    std::vector<ExpertTile> expert_tiles_[N_LAYER];
+    Batch2 bv_attn_tail_[N_LAYER];  // rows starting at 8
     // MoE 并集：槽 u（0..UMAX-1 路由专家，UMAX = 共享专家），每槽 VMAX 列
     static constexpr int UMAX = VMAX * TOPK;
     float *u_ge_ = nullptr, *u_ue_ = nullptr, *u_he_ = nullptr, *u_yd_ = nullptr, *u_w_ = nullptr;
@@ -93,8 +99,8 @@ private:
 
     const ModelW& w_;
     cudaStream_t st_ = nullptr;
-    int max_tail_;
-    // RECUR_SLOTS contiguous snapshots per allocation. The host mirror selects
+    int max_tail_, verify_rows_;
+    // Five or fourteen contiguous snapshots per allocation. The host mirror selects
     // the direct pointers for the ordinary T=1 graph.
     float* d_S_[N_LAYER] = {};
     float* d_cs_[N_LAYER] = {};
@@ -124,7 +130,7 @@ private:
     float* d_ss_ = nullptr;                     // HC 平方和分片：[81 个 HC_MIX][4 路][8 片]
     float *h_x0_ = nullptr, *h_pemb_ = nullptr; // pinned 输入
     int32_t* h_tok_ = nullptr;                  // pinned 输出
-    cudaGraphExec_t gexec_[RECUR_SLOTS] = {};
+    cudaGraphExec_t gexec_[DEEP_SLOTS] = {};
 };
 
 }  // namespace q4d

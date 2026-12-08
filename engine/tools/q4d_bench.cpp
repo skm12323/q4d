@@ -34,7 +34,7 @@ int main(int argc, char** argv) {
     int next = 0; for (int i = 1; i < q4d::N_VOCAB; ++i) if (lg[i] > lg[next]) next = i;
 
     q4d::ModelW w; q4d::load_model_views(model, w);
-    q4d::Decoder dec(w, 4096);
+    q4d::Decoder dec(w, 4096, q4d::Decoder::VMAX);
     dec.attach(ctx, nt, std::vector<int32_t>(toks.begin(), toks.end()));
     for (int i = 0; i < 3; ++i) { /* 预热：不推进外部状态，单独 attach 一次 */ }
     std::string text;
