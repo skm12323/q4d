@@ -711,13 +711,6 @@ __device__ __forceinline__ void dp_q8_0_canon(const uint8_t* row, const Q8_1Bloc
     }
 }
 
-// ---- int8 tensor core（mma.m16n8k32.s8）版，深验证 Q8_0 稠密 GEMV ----
-// 一个 CTA = 16 个输出行 × 全部 T 列（T > 8 用两个 n8 片）；8 个 warp = wpr 个分区 × KS = 8/wpr 个子树。
-// warp (p, j) 用 mma 算分区 p 中 L ≡ j (mod KS) 的叶，按 N(·) 的配对在寄存器里加成 N(KS, j)，
-// 写 SMEM 后由一个线程按 N(s<KS) 与分区顺序加完。只接 nx == 32*wpr（in = 2048 / 4096）的矩阵，此时每个叶恰好一个块。
-// 块内 k 的排列可任意（A、B 同一排列即可）：lane (g, tig) 的 a0/a2 = 第 g 行块内字节 [8tig, 8tig+8)，b0/b1 = 激活 qs 的第 2tig/2tig+1 个字。
-template <int NT> struct MmaAcc { float v[NT][4]; };
-
 __device__ __forceinline__ void mma_s8_16832(int (&c)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
                                              uint32_t b0, uint32_t b1) {
     asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
@@ -734,42 +727,158 @@ __device__ __forceinline__ uint2 ld8_a2(const uint8_t* p) {
     return make_uint2(__funnelshift_r(x0, x1, sh), __funnelshift_r(x1, x2, sh));
 }
 
+// m16n8k16（s8）：Q6_K 的 16 值子块各有尺度，按子块分别求整数和
+__device__ __forceinline__ void mma_s8_16816(int (&c)[4], uint32_t a0, uint32_t a1, uint32_t b0) {
+    asm("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
+        : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
+        : "r"(a0), "r"(a1), "r"(b0));
+}
+
+// Q6_K 第 c 个 q8_1 块（c = 0..7，32 值）的第 kw 个字（4 个有符号 6 位值，减 32 后）与该字所属 16 值子块的尺度下标。
+// 布局同 ggml dequantize_row_q6_K：y[128h + 32q + l] = ql[64h + 32(q&1) + l] 的第 (q>>1) 个半字节 | qh[32h + l] 的第 q 个 2 位。
+__device__ __forceinline__ int q6k_word(const uint8_t* blk, int c, int kw) {
+    const int h = c >> 2, q = c & 3;
+    const uint32_t ql = load_word_u16(blk + 64 * h + 32 * (q & 1) + 4 * kw);
+    const uint32_t qh = load_word_u16(blk + 128 + 32 * h + 4 * kw);
+    const uint32_t v = ((ql >> (4 * (q >> 1))) & 0x0f0f0f0fu) | (((qh >> (2 * q)) & 0x03030303u) << 4);
+    return (int) __vsub4(v, 0x20202020u);
+}
+__device__ __forceinline__ int q6k_scale(const uint8_t* blk, int c, int hi) {
+    return ((const int8_t*) (blk + 192))[8 * (c >> 2) + 2 * (c & 3) + hi];
+}
+
+// Q6_K 统一算术（dp4a 版）：q8_1 块 c 的 I = s_lo * Σ(前 16 值) + s_hi * Σ(后 16 值)（精确整数），
+// 再 acc = fmaf(d * d_x, (float) I, acc)；叶/树/分区顺序与 Q8_0 完全相同（见上）。8 lane 一组正好一个超块。
 template <int T>
-__device__ __forceinline__ MmaAcc<(T + 7) / 8> mma_q8_leaf(const uint8_t* ra, const uint8_t* rb, const Q8_1Block* qx,
-                                                          int nx, int L, int lane) {
+__device__ __forceinline__ void dp_q6_K_canon(const uint8_t* row, const Q8_1Block* x, int nx,
+                                             int lane, int part, int wpr, float (&sum)[T]) {
+    const int g = lane >> 3, k = lane & 7;
+    for (int base = 32 * part; base < nx; base += 32 * wpr) {
+        const int sb = base / 8 + g;
+        const bool vs = sb < nx / 8;   // 本组的超块存在（lane 自己的块 base + lane 也在这个超块里）
+        const uint8_t* blk = row + (vs ? sb : 0) * 210;
+        int w[8], sc[8];
+#pragma unroll
+        for (int c = 0; c < 8; ++c) {
+            w[c] = vs ? q6k_word(blk, c, k) : 0;
+            sc[c] = q6k_scale(blk, c, k >> 2);
+        }
+        const int bo = base + lane;
+        const float d = vs ? h2f(*(const uint16_t*) (blk + 208)) : 0.f;
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            const Q8_1Block* xt = x + t * nx;
+            int v[8];
+#pragma unroll
+            for (int c = 0; c < 8; ++c) v[c] = vs ? sc[c] * __dp4a(w[c], xt[base + 8 * g + c].qs[k], 0) : 0;
+            const int dot = q8_rs8(v, k);
+            if (vs) sum[t] = __fmaf_rn(__fmul_rn(d, xt[bo].d), (float) dot, sum[t]);
+        }
+    }
+}
+
+// ---- int8 tensor core 版（深验证稠密 GEMV：Q8_0 与 Q6_K LM head）----
+// 一个 CTA = 16 个输出行 × 全部 T 列（T > 8 用两个 n8 片）；8 个 warp = wpr 个分区 × KS = 8/wpr 个子树。
+// warp (p, j) 用 mma 算分区 p 中 L ≡ j (mod KS) 的叶（叶 = 对 i 的链，块 b = 32(i*wpr + p) + L），按 N(·) 的配对在寄存器里
+// 加成 N(KS, j)，写 SMEM 后由一个线程按 N(s<KS) 与分区顺序加完。每个运算与 dp4a 版一一对应 -> 逐位相同。
+// 块内 k 的排列可任意（A、B 同一排列即可）。Q8_0：lane (g, tig) 的 a0/a2 = 第 g 行块内字节 [8tig, 8tig+8)，b0/b1 = 激活第 2tig/2tig+1 个字；
+// Q6_K：两次 k16，lo 用第 tig 个字、hi 用第 4+tig 个字。
+template <int NT> struct MmaAcc { float v[NT][4]; };
+
+template <int T>
+__device__ __forceinline__ void mma_xcol(const Q8_1Block* qx, int nx, int b, int nt, int lane, float& x0, float& x1) {
+    const int c0 = nt * 8 + 2 * (lane & 3), c1 = c0 + 1;
+    x0 = c0 < T ? __ldg(&qx[(size_t) c0 * nx + b].d) : 0.f;
+    x1 = c1 < T ? __ldg(&qx[(size_t) c1 * nx + b].d) : 0.f;
+}
+
+// Q8_0 块 b（ra/rb/qx 已偏移到分区起点，b 为分区内块号）
+template <int T>
+__device__ __forceinline__ void mma_blk_q8(const uint8_t* ra, const uint8_t* rb, const Q8_1Block* qx, int nx, int b,
+                                           int lane, MmaAcc<(T + 7) / 8>& r) {
     constexpr int NT = (T + 7) / 8;
     const int g = lane >> 2, tig = lane & 3;
-    const uint8_t* ba = ra + L * 34;
-    const uint8_t* bb = rb + L * 34;
+    const uint8_t* ba = ra + b * 34;
+    const uint8_t* bb = rb + b * 34;
     const uint2 wa = ld8_a2(ba + 2 + 8 * tig), wb = ld8_a2(bb + 2 + 8 * tig);
     const float da = h2f(__ldg((const unsigned short*) ba)), db = h2f(__ldg((const unsigned short*) bb));
-    MmaAcc<NT> r;
 #pragma unroll
     for (int nt = 0; nt < NT; ++nt) {
-        const int n = nt * 8 + g, c0 = nt * 8 + 2 * tig, c1 = c0 + 1;
+        const int n = nt * 8 + g;
         int2 xq = make_int2(0, 0);
-        if (n < T) xq = __ldg(reinterpret_cast<const int2*>(qx[(size_t) n * nx + L].qs + 2 * tig));
-        const float x0 = c0 < T ? __ldg(&qx[(size_t) c0 * nx + L].d) : 0.f;
-        const float x1 = c1 < T ? __ldg(&qx[(size_t) c1 * nx + L].d) : 0.f;
+        if (n < T) xq = __ldg(reinterpret_cast<const int2*>(qx[(size_t) n * nx + b].qs + 2 * tig));
+        float x0, x1;
+        mma_xcol<T>(qx, nx, b, nt, lane, x0, x1);
         int c[4] = {0, 0, 0, 0};
         mma_s8_16832(c, wa.x, wb.x, wa.y, wb.y, (uint32_t) xq.x, (uint32_t) xq.y);
-        r.v[nt][0] = __fmaf_rn(__fmul_rn(da, x0), (float) c[0], 0.f);
-        r.v[nt][1] = __fmaf_rn(__fmul_rn(da, x1), (float) c[1], 0.f);
-        r.v[nt][2] = __fmaf_rn(__fmul_rn(db, x0), (float) c[2], 0.f);
-        r.v[nt][3] = __fmaf_rn(__fmul_rn(db, x1), (float) c[3], 0.f);
+        r.v[nt][0] = __fmaf_rn(__fmul_rn(da, x0), (float) c[0], r.v[nt][0]);
+        r.v[nt][1] = __fmaf_rn(__fmul_rn(da, x1), (float) c[1], r.v[nt][1]);
+        r.v[nt][2] = __fmaf_rn(__fmul_rn(db, x0), (float) c[2], r.v[nt][2]);
+        r.v[nt][3] = __fmaf_rn(__fmul_rn(db, x1), (float) c[3], r.v[nt][3]);
+    }
+}
+
+// Q6_K 的 q8_1 块 b
+template <int T>
+__device__ __forceinline__ void mma_blk_q6(const uint8_t* ra, const uint8_t* rb, const Q8_1Block* qx, int nx, int b,
+                                           int lane, MmaAcc<(T + 7) / 8>& r) {
+    constexpr int NT = (T + 7) / 8;
+    const int g = lane >> 2, tig = lane & 3, c = b & 7;
+    const uint8_t* ba = ra + (b >> 3) * 210;
+    const uint8_t* bb = rb + (b >> 3) * 210;
+    const uint32_t al = q6k_word(ba, c, tig), ah = q6k_word(ba, c, 4 + tig);
+    const uint32_t bl = q6k_word(bb, c, tig), bh = q6k_word(bb, c, 4 + tig);
+    const int sal = q6k_scale(ba, c, 0), sah = q6k_scale(ba, c, 1), sbl = q6k_scale(bb, c, 0), sbh = q6k_scale(bb, c, 1);
+    const float da = h2f(__ldg((const unsigned short*) (ba + 208))), db = h2f(__ldg((const unsigned short*) (bb + 208)));
+#pragma unroll
+    for (int nt = 0; nt < NT; ++nt) {
+        const int n = nt * 8 + g;
+        uint32_t xl = 0, xh = 0;
+        if (n < T) {
+            const Q8_1Block& xb = qx[(size_t) n * nx + b];
+            xl = (uint32_t) __ldg(&xb.qs[tig]);
+            xh = (uint32_t) __ldg(&xb.qs[4 + tig]);
+        }
+        float x0, x1;
+        mma_xcol<T>(qx, nx, b, nt, lane, x0, x1);
+        int cl[4] = {0, 0, 0, 0}, ch[4] = {0, 0, 0, 0};
+        mma_s8_16816(cl, al, bl, xl);
+        mma_s8_16816(ch, ah, bh, xh);
+        const int i0 = sal * cl[0] + sah * ch[0], i1 = sal * cl[1] + sah * ch[1];
+        const int i2 = sbl * cl[2] + sbh * ch[2], i3 = sbl * cl[3] + sbh * ch[3];
+        r.v[nt][0] = __fmaf_rn(__fmul_rn(da, x0), (float) i0, r.v[nt][0]);
+        r.v[nt][1] = __fmaf_rn(__fmul_rn(da, x1), (float) i1, r.v[nt][1]);
+        r.v[nt][2] = __fmaf_rn(__fmul_rn(db, x0), (float) i2, r.v[nt][2]);
+        r.v[nt][3] = __fmaf_rn(__fmul_rn(db, x1), (float) i3, r.v[nt][3]);
+    }
+}
+
+// 叶 L = 对 i 的链（与 dp4a 版 lane L 的 sum 相同：初值 0，按 i 递增 fmaf）
+template <bool Q6, int T, int NI, int WPR>
+__device__ __forceinline__ MmaAcc<(T + 7) / 8> mma_leaf(const uint8_t* ra, const uint8_t* rb, const Q8_1Block* qx,
+                                                       int nx, int L, int lane) {
+    MmaAcc<(T + 7) / 8> r;
+#pragma unroll
+    for (int nt = 0; nt < (T + 7) / 8; ++nt)
+#pragma unroll
+        for (int e = 0; e < 4; ++e) r.v[nt][e] = 0.f;
+#pragma unroll
+    for (int i = 0; i < NI; ++i) {
+        if constexpr (Q6) mma_blk_q6<T>(ra, rb, qx, nx, L + 32 * WPR * i, lane, r);
+        else mma_blk_q8<T>(ra, rb, qx, nx, L + 32 * WPR * i, lane, r);
     }
     return r;
 }
 
 // N(S, w)：S == 32 为叶；否则 N(2S, w) + N(2S, w + S)
-template <int S, int T>
-__device__ __forceinline__ MmaAcc<(T + 7) / 8> mma_q8_node(const uint8_t* ra, const uint8_t* rb, const Q8_1Block* qx,
-                                                          int nx, int w, int lane) {
+template <int S, bool Q6, int T, int NI, int WPR>
+__device__ __forceinline__ MmaAcc<(T + 7) / 8> mma_node(const uint8_t* ra, const uint8_t* rb, const Q8_1Block* qx,
+                                                       int nx, int w, int lane) {
     if constexpr (S == 32) {
-        return mma_q8_leaf<T>(ra, rb, qx, nx, w, lane);
+        return mma_leaf<Q6, T, NI, WPR>(ra, rb, qx, nx, w, lane);
     } else {
-        auto l = mma_q8_node<2 * S, T>(ra, rb, qx, nx, w, lane);
-        const auto r = mma_q8_node<2 * S, T>(ra, rb, qx, nx, w + S, lane);
+        auto l = mma_node<2 * S, Q6, T, NI, WPR>(ra, rb, qx, nx, w, lane);
+        const auto r = mma_node<2 * S, Q6, T, NI, WPR>(ra, rb, qx, nx, w + S, lane);
 #pragma unroll
         for (int nt = 0; nt < (T + 7) / 8; ++nt)
 #pragma unroll
@@ -780,24 +889,28 @@ __device__ __forceinline__ MmaAcc<(T + 7) / 8> mma_q8_node(const uint8_t* ra, co
 
 // SMEM 上的 N(S, w)，S < KS；S == KS 时读 warp (p, w) 的结果
 template <int S, int KS, int LD>
-__device__ __forceinline__ float mma_q8_xnode(const float* m, int p, int w, int row, int col) {
+__device__ __forceinline__ float mma_xnode(const float* m, int p, int w, int row, int col) {
     if constexpr (S == KS) return m[((p * KS + w) * 16 + row) * LD + col];
-    else return __fadd_rn(mma_q8_xnode<2 * S, KS, LD>(m, p, w, row, col), mma_q8_xnode<2 * S, KS, LD>(m, p, w + S, row, col));
+    else return __fadd_rn(mma_xnode<2 * S, KS, LD>(m, p, w, row, col), mma_xnode<2 * S, KS, LD>(m, p, w + S, row, col));
 }
 
-// mma kernel 只接这样的 job（主机端 gemv2_mma_blocks 用同一判定排块前缀）
-__host__ __device__ inline bool gemv2_mma_ok(const Gemv2Args& j) {
+// mma kernel 接的 job（主机端 gemv2_mma_blocks 用同一判定排块前缀）：1 = Q8_0 in 2048/4096，2 = Q6_K in 2048（LM head）
+__host__ __device__ inline int gemv2_mma_kind(const Gemv2Args& j) {
     const GemvArgs& a = j.a;
     const WView& w = a.w;
-    return w.type == WType::Q8_0 && a.xmode == XM_PLAIN && !a.mat_ids && !j.sg && j.qx && a.y &&
-           (w.in == 2048 || w.in == 4096) && w.row_bytes == (size_t) (w.in / 32 * 34) &&
-           ((uintptr_t) w.p & 15) == 0 && (w.mat_bytes & 15) == 0 && ((uintptr_t) j.qx & 7) == 0;
+    if (a.xmode != XM_PLAIN || a.mat_ids || j.sg || !j.qx || !a.y || ((uintptr_t) j.qx & 7)) return 0;
+    if (w.type == WType::Q8_0 && (w.in == 2048 || w.in == 4096) && w.row_bytes == (size_t) (w.in / 32 * 34) &&
+        ((uintptr_t) w.p & 15) == 0 && (w.mat_bytes & 15) == 0) return 1;
+    if (w.type == WType::Q6_K && w.in == 2048 && w.row_bytes == 8 * 210 && ((uintptr_t) w.p & 1) == 0 &&
+        (w.mat_bytes & 1) == 0) return 2;
+    return 0;
 }
+__host__ __device__ inline bool gemv2_mma_ok(const Gemv2Args& j) { return gemv2_mma_kind(j) != 0; }
 
-template <int T, int KS>
-__device__ __forceinline__ void gemv2_mma_q8(const Gemv2Args& j, int tile) {
-    constexpr int NT = (T + 7) / 8, WPR = 8 / KS, LD = NT * 8 + 1;
-    __shared__ float mred[GEMV_WARPS * 16 * LD];
+// Q6 = Q6_K（wpr = 1），否则 Q8_0；KS = 8 / wpr，NI = nx / (32 * wpr)
+template <int T, bool Q6, int KS, int NI>
+__device__ __forceinline__ void gemv2_mma_job(const Gemv2Args& j, int tile, float* mred) {
+    constexpr int NT = (T + 7) / 8, WPR = 8 / KS, LD = NT * 8 + 1;   // mred: GEMV_WARPS * 16 * LD
     const GemvArgs& a = j.a;
     const int nrows = a.nrows < 0 ? a.w.out - a.r0 : a.nrows;
     const int r0 = tile * 16;
@@ -816,9 +929,10 @@ __device__ __forceinline__ void gemv2_mma_q8(const Gemv2Args& j, int tile) {
     const int p = warp / KS, jw = warp % KS;
     const int g = lane >> 2, tig = lane & 3;
     const int ia = min(r0 + g, nrows - 1), ib = min(r0 + g + 8, nrows - 1);
-    const uint8_t* ra = wbase + (size_t) ia * a.w.row_bytes + p * 32 * 34;
-    const uint8_t* rb = wbase + (size_t) ib * a.w.row_bytes + p * 32 * 34;
-    const MmaAcc<NT> acc = mma_q8_node<KS, T>(ra, rb, j.qx + p * 32, nx, jw, lane);
+    const size_t poff = Q6 ? 0 : (size_t) p * 32 * 34;   // Q6_K 只有一个分区
+    const uint8_t* ra = wbase + (size_t) ia * a.w.row_bytes + poff;
+    const uint8_t* rb = wbase + (size_t) ib * a.w.row_bytes + poff;
+    const MmaAcc<NT> acc = mma_node<KS, Q6, T, NI, WPR>(ra, rb, j.qx + p * 32, nx, jw, lane);
 #pragma unroll
     for (int nt = 0; nt < NT; ++nt)
 #pragma unroll
@@ -832,7 +946,7 @@ __device__ __forceinline__ void gemv2_mma_q8(const Gemv2Args& j, int tile) {
     float s = 0.f;
 #pragma unroll
     for (int pp = 0; pp < WPR; ++pp) {
-        const float tp = mma_q8_xnode<1, KS, LD>(mred, pp, 0, row, col);
+        const float tp = mma_xnode<1, KS, LD>(mred, pp, 0, row, col);
         s = pp ? __fadd_rn(s, tp) : tp;
     }
     if (a.y_scale) s = __fmul_rn(s, a.y_scale[col * j.y_scale_stride + a.y_scale_idx]);
@@ -955,7 +1069,10 @@ __device__ __forceinline__ void gemv2_job(const Gemv2Args& j, int block, int can
             break;
         case WType::Q4_K: dp_q45_K<T, false>(row, j.qx, nx, lane, part, wpr, sum); break;
         case WType::Q5_K: dp_q45_K<T, true>(row, j.qx, nx, lane, part, wpr, sum); break;
-        case WType::Q6_K: dp_q6_K(row, j.qx, nx, lane, part, wpr, sum); break;
+        case WType::Q6_K:
+            if (canon) dp_q6_K_canon<T>(row, j.qx, nx, lane, part, wpr, sum);
+            else dp_q6_K(row, j.qx, nx, lane, part, wpr, sum);
+            break;
         default:
 #pragma unroll
             for (int t = 0; t < T; ++t) {
@@ -1009,9 +1126,11 @@ __global__ void __launch_bounds__(32 * GEMV_WARPS, Q4D_MMA_MINB) k_gemv2_mma(con
     const int job = jobs ? gemv2_find_job<true>(jobs, n_jobs, block) : 0;
     const Gemv2Args& j = jobs ? jobs[job] : single;
     if (jobs) block -= j.mblock0;
-    if (gemv2_mma_ok(j)) {
-        if (j.a.w.in == 2048) gemv2_mma_q8<T, 4>(j, block);
-        else gemv2_mma_q8<T, 2>(j, block);
+    if (const int kind = gemv2_mma_kind(j)) {
+        __shared__ float mred[GEMV_WARPS * 16 * ((T + 7) / 8 * 8 + 1)];
+        if (kind == 2) gemv2_mma_job<T, true, 8, 2>(j, block, mred);            // Q6_K in 2048：wpr 1，nx 64
+        else if (j.a.w.in == 2048) gemv2_mma_job<T, false, 4, 1>(j, block, mred);   // Q8_0 in 2048：wpr 2
+        else gemv2_mma_job<T, false, 2, 1>(j, block, mred);                       // Q8_0 in 4096：wpr 4
     } else {
         gemv2_job<T>(j, block, 1);
     }
@@ -1774,7 +1893,7 @@ void launch_gemv2_mma(const Gemv2Args& single, const Gemv2Args* jobs, int n_jobs
     const int threads = 32 * GEMV_WARPS;
     switch (tokens) {
 #define Q4D_G2M(T) case T: q4d_launch(k_gemv2_mma<T>, blocks, threads, 0, st, single, jobs, n_jobs); break;
-    Q4D_G2M(2) Q4D_G2M(3) Q4D_G2M(4) Q4D_G2M(5) Q4D_G2M(6) Q4D_G2M(7)
+    Q4D_G2M(4) Q4D_G2M(5) Q4D_G2M(6) Q4D_G2M(7)
     Q4D_G2M(8) Q4D_G2M(9) Q4D_G2M(10) Q4D_G2M(11) Q4D_G2M(12) Q4D_G2M(13)
 #undef Q4D_G2M
     }
@@ -1782,7 +1901,7 @@ void launch_gemv2_mma(const Gemv2Args& single, const Gemv2Args* jobs, int n_jobs
 
 // T >= 该值时（且 Q4D_MMA=1）稠密 Q8_0 走 mma kernel
 int gemv2_mma_min_t() {
-    static const int v = [] { const char* e = std::getenv("Q4D_MMA_MIN_T"); const int t = e ? std::atoi(e) : 5; return t < 2 ? 2 : t; }();
+    static const int v = [] { const char* e = std::getenv("Q4D_MMA_MIN_T"); const int t = e ? std::atoi(e) : 5; return t < 4 ? 4 : t; }();
     return v;
 }
 
