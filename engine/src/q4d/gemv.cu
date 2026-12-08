@@ -2111,7 +2111,14 @@ void expert_plan_set_router(ExpertGemvPlan& p, const float* rl, int32_t* ids, fl
 template <int T>
 static void launch_expert(ExpertGemvPlan p, const Gemv2Args* jobs, cudaStream_t st) {
     if constexpr (T >= 1 && T <= 4) {
-        if (p.pipe && !p.rl && p.sms > 0) {
+        // 实测（expert_bench，µs/层）：只有 down 在 T=3/4 更快（Q6_K T=4 30.6 -> 27.2），gate/up 与 T=1/2 都更慢 -> 默认只用于 down T=3/4。
+        // Q4D_EXPERT_PIPE_SEL：u<T>（gate/up）/ d<T>（down）的列表，如 "d3d4"（默认）或 "u1u2u3u4d1d2d3d4"
+        static const unsigned sel = [] {
+            const char* e = std::getenv("Q4D_EXPERT_PIPE_SEL"); if (!e) e = "d3d4";
+            unsigned m = 0; for (; e[0] && e[1]; ++e) if ((e[0] == 'u' || e[0] == 'd') && e[1] >= '1' && e[1] <= '4') m |= 1u << ((e[0] == 'd' ? 4 : 0) + e[1] - '1');
+            return m; }();
+        const bool sel_on = (sel >> ((p.down ? 4 : 0) + T - 1)) & 1u;
+        if (p.pipe && !p.rl && p.sms > 0 && sel_on) {
             const int blocks = 2 * p.sms;
             if (!p.down) {
                 const int stages = (p.kt == 5 && T > 1) ? 3 : 4;
