@@ -32,19 +32,22 @@ namespace {
 float* dalloc(size_t n) { float* p; Q4D_CK(cudaMalloc(&p, n * sizeof(float))); Q4D_CK(cudaMemset(p, 0, n * sizeof(float))); return p; }
 }
 
-Decoder::Decoder(const ModelW& w, int max_tail) : w_(w), max_tail_(max_tail) {
+Decoder::Decoder(const ModelW& w, int max_tail, int verify_rows)
+    : w_(w), max_tail_(max_tail), verify_rows_(std::max(VMAX, verify_rows)) {
+    if (verify_rows_ > VMAX_DEEP) { std::fprintf(stderr, "q4d: verify capacity exceeds %d\n", VMAX_DEEP); std::abort(); }
+    const int slots = verify_rows_ > VMAX ? DEEP_SLOTS : RECUR_SLOTS;
     Q4D_CK(cudaStreamCreateWithFlags(&st_, cudaStreamNonBlocking));
     for (int il = 0; il < N_LAYER; ++il) {
         if (!is_qsa(il)) {
-            d_S_[il] = dalloc(RECUR_SLOTS * GDN_STATE_SIZE);
-            d_cs_[il] = dalloc(RECUR_SLOTS * GDN_CONV_HISTORY_SIZE);
+            d_S_[il] = dalloc(slots * GDN_STATE_SIZE);
+            d_cs_[il] = dalloc(slots * GDN_CONV_HISTORY_SIZE);
         } else {
             Q4D_CK(cudaMalloc(&tail_k_[il], (size_t) max_tail * 512 * 2));
             Q4D_CK(cudaMalloc(&tail_v_[il], (size_t) max_tail * 512 * 2));
             Q4D_CK(cudaMalloc(&idx_tail_[il], (size_t) max_tail * 256 * 2));
         }
     }
-    d_ple_hist_ = dalloc(RECUR_SLOTS * PLE_HISTORY_SIZE);
+    d_ple_hist_ = dalloc(slots * PLE_HISTORY_SIZE);
     d_ss_ = dalloc(2 * N_LAYER * 32 + 32);
     d_P_ = dalloc(HC * 512);
     d_kraw_ = dalloc(IDX_DIM); d_qraw_ = dalloc(IDX_HEADS * IDX_DIM); d_qi_ = dalloc(IDX_HEADS * IDX_DIM);
@@ -169,6 +172,8 @@ Decoder::~Decoder() {
         cudaFree(d_S_[il]);
         cudaFree(d_cs_[il]);
     }
+    for (void* p : verify_allocations_) cudaFree(p);
+    cudaFreeHost(h_vx0_); cudaFreeHost(h_vpemb_); cudaFreeHost(h_vtok_);
     cudaFree(d_ple_hist_);
     cudaFree(d_posn_);
     cudaStreamDestroy(st_);

@@ -61,12 +61,14 @@ __global__ void k_accept(AcceptArgs g) {
     pdl_sync();
     if (threadIdx.x != 0) return;
     int a = 0;
-    while (a < g.D && g.draft[a] == g.vout[a]) ++a;
+    const int depth = g.deff ? *g.deff : g.D;
+    while (a < depth && g.draft[a] == g.vout[a]) ++a;
     const int pos = g.pos_n[0];
     for (int r = 0; r <= a; ++r) g.hist[pos + r] = g.vtok[r];
     g.pos_n[0] = pos + a + 1; g.pos_n[1] += a + 1;
-    // This makes the accepted snapshot the only slot excluded by the next window.
-    g.pos_n[2] = (g.pos_n[2] + a + 1) % RECUR_SLOTS;
+    // Use the ring written by verify, even if a deep window rejected draft[0].
+    const int next = g.pos_n[2] + a + 1;
+    g.pos_n[2] = depth + 1 >= RECUR_SLOTS ? next % DEEP_SLOTS : next % RECUR_SLOTS;
     *g.a_out = a; *g.x = g.vout[a];
     g.stats[0] += 1; g.stats[1] += a;
     if (*g.stop) return;
@@ -101,14 +103,22 @@ __global__ void k_build_vtok(int32_t* dst, const int32_t* x, const int32_t* draf
 
 __global__ void k_copy_i32(int32_t* dst, const int32_t* src) { pdl_sync(); if (threadIdx.x == 0) *dst = *src; }
 
-struct Conds { cudaGraphConditionalHandle h[8]; };
+struct Conds { cudaGraphConditionalHandle h[VMAX_DEEP]; };
 __global__ void k_set_catchup(Conds c, int n, const int32_t* a) {
     pdl_sync();
     if (threadIdx.x == 0) for (int i = 0; i < n; ++i) cudaGraphSetConditional(c.h[i], *a >= i + 1 ? 1u : 0u);
 }
+__global__ void k_set_deep(Conds c, int n, const int32_t* value, bool cumulative) {
+    pdl_sync();
+    const int i = threadIdx.x;
+    if (i < n) {
+        const int depth = MTP_MAX_DRAFT + 1 + i;
+        cudaGraphSetConditional(c.h[i], (cumulative ? *value >= depth : *value == depth) ? 1u : 0u);
+    }
+}
 template <bool Merge>
 __global__ void k_set_loop(cudaGraphConditionalHandle h, const int32_t* stop, int32_t* ncyc, int cap, const int32_t* pos_n, int step,
-                           int tail_cap, int ctx_cap, Conds merge, const int32_t* a, int32_t* mtp_pos) {
+                           int tail_cap, int ctx_cap, Conds merge, int nmerge, const int32_t* a, int32_t* mtp_pos) {
     pdl_sync();
     if (threadIdx.x != 0) return;
     const int n = ++*ncyc;
@@ -117,7 +127,7 @@ __global__ void k_set_loop(cudaGraphConditionalHandle h, const int32_t* stop, in
     if constexpr (Merge) {
         const int accepted = *a;
         mtp_pos[0] = mtp_pos[1] = pos_n[0] - accepted;
-        for (int j = 0; j < step; ++j) cudaGraphSetConditional(merge.h[j], go && accepted == j ? 1u : 0u);
+        for (int j = 0; j < nmerge; ++j) cudaGraphSetConditional(merge.h[j], go && min(accepted, nmerge - 1) == j ? 1u : 0u);
     }
 }
 
@@ -145,12 +155,13 @@ __global__ void k_top1_prob(const float* x, int n, float* out) {
     __syncthreads();
     if (threadIdx.x == 0) { float t = 0.f; for (int i = 0; i < nw; ++i) t += sh[i]; *out = 1.f / t; }
 }
-__global__ void k_log_cycle(int32_t* cyc, const int32_t* a, const float* probs, int D, float* logbuf, int cap) {
+__global__ void k_log_cycle(int32_t* cyc, const int32_t* a, const float* probs, int D, const int32_t* deff, float* logbuf, int cap) {
     pdl_sync();
     if (threadIdx.x != 0) return;
-    float* row = logbuf + (size_t) (cyc[0] % cap) * (1 + D);
+    float* row = logbuf + (size_t) (cyc[0] % cap) * (2 + D);
     row[0] = (float) *a;
     for (int k = 0; k < D; ++k) row[1 + k] = probs[k];
+    row[1 + D] = (float)(1 + (deff ? *deff : D));
     cyc[0] += 1;
 }
 
@@ -160,8 +171,8 @@ void stamp(uint64_t* buf, const int32_t* cyc, int slot, int nslots, int cap, cud
     q4d_launch(k_stamp, 1, 32, 0, st, buf, cyc, slot, nslots, cap, prev_cycle);
 }
 void top1_prob(const float* logits, int n, float* out, cudaStream_t st) { q4d_launch(k_top1_prob, 1, 1024, 0, st, logits, n, out); }
-void log_cycle(int32_t* cyc, const int32_t* a, const float* probs, int D, float* logbuf, int cap, cudaStream_t st) {
-    q4d_launch(k_log_cycle, 1, 32, 0, st, cyc, a, probs, D, logbuf, cap);
+void log_cycle(int32_t* cyc, const int32_t* a, const float* probs, int D, const int32_t* deff, float* logbuf, int cap, cudaStream_t st) {
+    q4d_launch(k_log_cycle, 1, 32, 0, st, cyc, a, probs, D, deff, logbuf, cap);
 }
 
 void embed_iq4nl_rows(const uint8_t* table, size_t row_bytes, const int32_t* tokens, int n, int n_embd, float* out,
@@ -214,7 +225,7 @@ __global__ void k_set_verify_conds(Conds c, int n, int32_t* deff, const float* p
     else while (dv < dd) { cp *= probs[dv]; if (cp < tv) break; ++dv; }
     for (int k = dv; k < n; ++k) draft[k] = -1;
     *deff = dv;
-    for (int i = 0; i < n; ++i) cudaGraphSetConditional(c.h[i], dv == i + 1 ? 1u : 0u);
+    for (int i = 0; i < n; ++i) cudaGraphSetConditional(c.h[i], min(dv, n) == i + 1 ? 1u : 0u);
 }
 void adapt_reset(int32_t* draft, float* probs, int D, int32_t* deff, bool keep_first, cudaStream_t st) {
     q4d_launch(k_adapt_reset, 1, 32, 0, st, draft, probs, D, deff, keep_first);
@@ -225,22 +236,27 @@ void set_draft_cond(cudaGraphConditionalHandle h, const float* probs, float td, 
 }
 void set_verify_conds(const cudaGraphConditionalHandle* h, int n, int32_t* deff, const float* probs, float tv, int32_t* draft,
                       cudaStream_t st, const int32_t* lk_use) {
-    Conds c{}; for (int i = 0; i < n && i < 8; ++i) c.h[i] = h[i];
+    Conds c{}; for (int i = 0; i < n; ++i) c.h[i] = h[i];
     k_set_verify_conds<<<1, 32, 0, st>>>(c, n, deff, probs, tv, draft, lk_use);
 }
 void set_catchup_conds(const cudaGraphConditionalHandle* h, int n, const int32_t* a, cudaStream_t st) {
-    Conds c{}; for (int i = 0; i < n && i < 8; ++i) c.h[i] = h[i];
+    Conds c{}; for (int i = 0; i < n; ++i) c.h[i] = h[i];
     k_set_catchup<<<1, 32, 0, st>>>(c, n, a);
+}
+void set_deep_conds(const cudaGraphConditionalHandle* h, int n, const int32_t* value, bool cumulative, cudaStream_t st) {
+    Conds c{};
+    for (int i = 0; i < n; ++i) c.h[i] = h[i];
+    k_set_deep<<<1, 32, 0, st>>>(c, n, value, cumulative);
 }
 void set_loop_cond(cudaGraphConditionalHandle h, const int32_t* stop, int32_t* ncyc, int cap, const int32_t* pos_n, int step,
                    int tail_cap, int ctx_cap, cudaStream_t st) {
-    k_set_loop<false><<<1, 32, 0, st>>>(h, stop, ncyc, cap, pos_n, step, tail_cap, ctx_cap, Conds{}, nullptr, nullptr);
+    k_set_loop<false><<<1, 32, 0, st>>>(h, stop, ncyc, cap, pos_n, step, tail_cap, ctx_cap, Conds{}, 0, nullptr, nullptr);
 }
 void set_merge_conds(const cudaGraphConditionalHandle* h, int n, const int32_t* a, int32_t* mtp_pos,
                      cudaGraphConditionalHandle loop, const int32_t* stop, int32_t* ncyc, int cap, const int32_t* pos_n,
-                     int tail_cap, int ctx_cap, cudaStream_t st) {
-    Conds c{}; for (int i = 0; i < n && i < 8; ++i) c.h[i] = h[i];
-    k_set_loop<true><<<1, 32, 0, st>>>(loop, stop, ncyc, cap, pos_n, n, tail_cap, ctx_cap, c, a, mtp_pos);
+                     int step, int tail_cap, int ctx_cap, cudaStream_t st) {
+    Conds c{}; for (int i = 0; i < n; ++i) c.h[i] = h[i];
+    k_set_loop<true><<<1, 32, 0, st>>>(loop, stop, ncyc, cap, pos_n, step, tail_cap, ctx_cap, c, n, a, mtp_pos);
 }
 
 // ---- P4 查找草稿
@@ -259,29 +275,31 @@ __global__ void k_lookup_scan(const int32_t* hist, const int32_t* pos_n, const i
     if ((threadIdx.x & 31) == 0 && best) atomicMax(&lk->best, best);
 }
 __global__ void k_lookup_decide(const int32_t* hist, const int32_t* pos_n, const int32_t* x, LookupState* lk, int32_t* draft,
-                                float* probs, int32_t* deff, int D, int min_match, float thr, float alpha) {
+                                float* probs, int32_t* deff, int dl, int tail_cap, int ctx_cap, int min_match, float thr, float alpha) {
     pdl_sync();
     if (threadIdx.x != 0) return;
     const int P = pos_n[0], xv = *x;
     auto tok = [&](int i) { return i < P ? hist[i] : (i == P ? xv : -1); };
-    if (lk->cap <= 0) lk->cap = D;
+    if (lk->cap <= 0) lk->cap = dl;
     if (lk->lp > 0) {   // 影子评估上一轮的提议（位置 pp+1.. 的已知 token）
         const int known = P - lk->pp, n = lk->lp < known ? lk->lp : known;
         int acc = 0;
         while (acc < n && lk->prop[acc] == tok(lk->pp + 1 + acc)) ++acc;
         const float ratio = n > 0 ? (float) acc / (float) (acc < n ? lk->lp : n) : 0.f;
         lk->ema = (1.f - alpha) * lk->ema + alpha * ratio;
-        if (lk->use) { const int c = acc + 2; lk->cap = c < 2 ? 2 : (c > D ? D : c); }
+        if (lk->use) { const int c = acc + 2; lk->cap = min(c, dl); }
     }
     const uint32_t b = lk->best; lk->best = 0;
     const int m = (int) (b >> 24), s = (int) (b & 0xffffffu);
+    // Leave a position for x. The WHILE still reserves only the MTP window.
+    const int limit = min(lk->cap, min(tail_cap - pos_n[1], ctx_cap - P) - 1);
     int L = 0;
     if (m >= min_match)
-        for (int i = 0; i < lk->cap && i < 16; ++i) { const int t = tok(s + 1 + i); if (t < 0) break; lk->prop[i] = t; ++L; }
+        for (int i = 0; i < limit; ++i) { const int t = tok(s + 1 + i); if (t < 0) break; lk->prop[i] = t; ++L; }
     lk->lp = L; lk->pp = P;
     lk->use = (L >= 1 && lk->ema >= thr) ? 1 : 0;
     if (lk->use) {
-        for (int i = 0; i < D; ++i) { draft[i] = i < L ? lk->prop[i] : -1; probs[i] = i < L ? 1.f : -1.f; }
+        for (int i = 0; i < dl; ++i) { draft[i] = i < L ? lk->prop[i] : -1; probs[i] = i < L ? 1.f : -1.f; }
         *deff = L;
     }
 }
@@ -289,8 +307,8 @@ void lookup_scan(const int32_t* hist, const int32_t* pos_n, const int32_t* x, Lo
     q4d_launch(k_lookup_scan, 120, 256, 0, st, hist, pos_n, x, lk, kmax);
 }
 void lookup_decide(const int32_t* hist, const int32_t* pos_n, const int32_t* x, LookupState* lk, int32_t* draft, float* probs,
-                   int32_t* deff, int D, int min_match, float thr, float alpha, cudaStream_t st) {
-    q4d_launch(k_lookup_decide, 1, 32, 0, st, hist, pos_n, x, lk, draft, probs, deff, D, min_match, thr, alpha);
+                   int32_t* deff, int dl, int tail_cap, int ctx_cap, int min_match, float thr, float alpha, cudaStream_t st) {
+    q4d_launch(k_lookup_decide, 1, 32, 0, st, hist, pos_n, x, lk, draft, probs, deff, dl, tail_cap, ctx_cap, min_match, thr, alpha);
 }
 
 }  // namespace q4d

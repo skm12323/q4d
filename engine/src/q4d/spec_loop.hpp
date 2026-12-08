@@ -13,6 +13,8 @@ class SpecLoop {
 public:
     SpecLoop(Decoder& dec, Mtp& mtp, const ModelW& w, int depth, int max_out, const std::vector<int32_t>& eog);
     ~SpecLoop();
+    // Zero when lookup is disabled. Used before allocating decoder snapshots.
+    static int lookup_depth(int mtp_depth);
     // 前提：dec 已 attach（hist = 全部已提交 token），mtp 已追赶到提示末尾。x = 下一个输入 token，hprev = h_{pos-1}
     void start(const std::vector<int32_t>& hist, int32_t x, const float* hprev_dev);
     // 跑到 EOS 或 max_out 个 token；batch = 每次同步之间发射的轮数
@@ -25,7 +27,7 @@ private:
     Decoder& dec_;
     Mtp& mtp_;
     const ModelW& w_;
-    int D_, max_out_;
+    int D_, dl_, max_out_;
     cudaGraphExec_t g_ = nullptr;
     uint8_t* tok_embd_ = nullptr;
     int32_t *d_hist_ = nullptr, *d_x_ = nullptr, *d_draft_ = nullptr, *d_vtok_ = nullptr, *d_a_ = nullptr, *d_P_ = nullptr;
@@ -33,7 +35,7 @@ private:
     int n_eog_ = 0;
     int32_t* d_ncyc_ = nullptr;
     int cap_ = 1 << 30;   // 每次发射的轮数上限
-    cudaStream_t st2_ = nullptr;
+    cudaStream_t st2_ = nullptr, st3_ = nullptr;
     float* d_hprev_ = nullptr;
     int stats_[2] = {0, 0};
     // 测量（Q4D_SPEC_LOG=<文件>）：每轮 5 个时间戳（开始 / 草稿完 / 验证完 / 接受+提交完 / 追赶完）、接受数与草稿概率
@@ -50,6 +52,8 @@ private:
     bool lookup_ = false; int lk_min_ = 6, lk_kmax_ = 12; float lk_thr_ = 0.8f, lk_alpha_ = 0.3f;   // 循环内实测：匹配 ≥ 6、EMA ≥ 0.8 时全新生成不退化
     LookupState* d_lk_ = nullptr;
     // 在当前捕获流 st 上加一个 IF 节点，并把 body() 捕获进它的子图（在 st2_ 上）
+    template <class F> void add_choices(cudaStream_t st, const std::vector<cudaGraphConditionalHandle>& root,
+                                        int first, int last, const int32_t* value, bool cumulative, F&& body);
     template <class F> void add_if(cudaStream_t st, cudaGraphConditionalHandle h, F&& body);
 };
 

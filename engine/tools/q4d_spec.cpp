@@ -13,8 +13,56 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <vector>
+
+// The throughput suites only check greedy tokens. Exercise every accept index
+// with a rejected suffix, and compare every output bit to ordinary decoding.
+static bool check_verify(q4d::Decoder& dec, llama_context* ctx, const std::vector<int32_t>& hist, int32_t first) {
+    constexpr int V = q4d::VMAX_DEEP, H = q4d::HC * q4d::N_EMBD, W = q4d::N_VOCAB;
+    std::vector<float> hidden(2 * V * H), logits(2 * V * W), h(H), l(W);
+    int32_t tokens[2 * V + 1] = {first}, out[V];
+    auto reset = [&] { dec.attach(ctx, (int)hist.size(), hist); };
+    reset();
+    for (int p = 0; p < 2 * V; ++p) {
+        tokens[p + 1] = dec.step(tokens[p]);
+        Q4D_CK(cudaMemcpy(&hidden[p * H], dec.h_dev(), H * sizeof(float), cudaMemcpyDeviceToHost));
+        Q4D_CK(cudaMemcpy(&logits[p * W], dec.logits_dev(), W * sizeof(float), cudaMemcpyDeviceToHost));
+    }
+    auto compare = [&](int p, int rows) {
+        dec.verify(tokens + p, rows, out);
+        for (int r = 0; r < rows; ++r) {
+            Q4D_CK(cudaMemcpy(h.data(), dec.hrow_dev(r), H * sizeof(float), cudaMemcpyDeviceToHost));
+            Q4D_CK(cudaMemcpy(l.data(), dec.verify_logits_dev(r), W * sizeof(float), cudaMemcpyDeviceToHost));
+            if (out[r] != tokens[p + r + 1] || std::memcmp(h.data(), &hidden[(p + r) * H], H * sizeof(float)) ||
+                std::memcmp(l.data(), &logits[(p + r) * W], W * sizeof(float))) {
+                std::fprintf(stderr, "verify differs from step: offset %d T %d row %d\n", p, rows, r);
+                return false;
+            }
+        }
+        return true;
+    };
+    for (int t = 1; t <= V; ++t) {
+        reset();
+        if (!compare(0, t)) return false;
+        for (int a = 0; a < t; ++a) {
+            reset();
+            int32_t trial[V];
+            std::copy_n(tokens, t, trial);
+            for (int r = a + 1; r < t; ++r) trial[r] = (trial[r] + 1) % W;
+            dec.verify(trial, t, out);
+            dec.commit(a);
+            // Both windows start at the same committed slot, which may be >= 5.
+            if (!compare(a + 1, 4) || !compare(a + 1, V)) {
+                std::fprintf(stderr, "after commit: T %d a %d\n", t, a);
+                return false;
+            }
+        }
+    }
+    std::puts("verify T=1..13: logits, hidden states and all prefix commits match step bitwise");
+    return true;
+}
 
 int main(int argc, char** argv) {
     if (argc < 2) return 1;
@@ -76,7 +124,11 @@ int main(int argc, char** argv) {
     const std::vector<int32_t> hist(toks.begin(), toks.end());
 
     q4d::ModelW w; q4d::load_model_views(model, w);
-    q4d::Decoder dec(w, max_tail);
+    const int dl = ple_pinned ? q4d::SpecLoop::lookup_depth(D) : 0;
+    const bool verify_check = std::getenv("Q4D_VERIFY_CHECK") != nullptr;
+    if (verify_check && max_tail < 2 * q4d::VMAX_DEEP) return 1;
+    q4d::Decoder dec(w, max_tail, verify_check ? q4d::VMAX_DEEP : std::max(D, dl) + 1);
+    if (verify_check) return check_verify(dec, ctx, hist, first) ? 0 : 1;
     auto piece = [&](int t) { char pc[128] = {0}; llama_token_to_piece(vocab, t, pc, 127, 0, true); return std::string(pc); };
 
     // ---- 参考：普通贪心

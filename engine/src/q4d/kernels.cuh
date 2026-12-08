@@ -44,7 +44,7 @@ void hc_mix_out_ss(const float* xw, const float* ss, const float* gate, float* m
 // GDN 前处理合一：gates + conv + silu + q/k 的 l2 norm
 void gdn_pre(const float* qkv, float* cs, const float* convw, float* c, const float* ba, const float* dt, const float* a,
              float* beta, float* g, cudaStream_t st, float* cs_out = nullptr);   // cs_out 为空时原地更新
-// Packed projection/activation rows. Snapshot r is at (current + r + 1) % RECUR_SLOTS.
+// Packed projection/activation rows. The output ring has five slots for rows <= 4, fourteen otherwise.
 void gdn_pre_rows(const float* qkvz, float* cs, const float* convw, float* c, const float* ba, const float* dt,
                   const float* a, float* beta, float* g, const int32_t* current, int rows, cudaStream_t st);
 
@@ -93,7 +93,7 @@ void moe_combine(const float* ye, const float* ysh, const float* sh_gate, float*
 // ---- PLE（第 1 层）
 void ple_apply(float* R, const float* key, const float* value, const float* nk, const float* nq, const float* nc,
                const uint16_t* convw, float* hist, cudaStream_t st, float* ss = nullptr, const float* w_next = nullptr,
-               float* xw = nullptr, const int32_t* current = nullptr, int row = 0);
+               float* xw = nullptr, const int32_t* current = nullptr, int row = 0, bool deep = false);
 
 // ---- 杂项
 void argmax(const float* x, int n, int32_t* out, float* tmp_val, int32_t* tmp_idx, cudaStream_t st);
