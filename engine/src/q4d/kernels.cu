@@ -1717,7 +1717,7 @@ __global__ void __launch_bounds__(NT) k_gate_router2(const uint8_t* W, size_t ro
                                                     int32_t* ids, float* wout, int T, int vmax, int umax,
                                                     int32_t* uids, int32_t* umap, float* uw) {
     constexpr int RPB = NT / 64, NW = NT / 32;
-    const int row = MR ? blockIdx.y : 0;
+    const int TT = MR ? T : 1;
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     const int r = blockIdx.x * RPB + warp / 2, part = warp % 2;
     const float* wr = (const float*) (W + (size_t) r * row_bytes);
@@ -1725,29 +1725,35 @@ __global__ void __launch_bounds__(NT) k_gate_router2(const uint8_t* W, size_t ro
         asm volatile("prefetch.global.L2 [%0];" :: "l"(W + (size_t) blockIdx.x * RPB * row_bytes + o));
     pdl_sync();
     {
-        const float* xr = x + row * xs;
-        float4 a[8], b[8];
+        // 权重只读一次（寄存器），依次与 T 行输入做点积；每行的表达式与单行完全相同 -> 与 T=1 逐位一致
+        float4 a[8];
 #pragma unroll
-        for (int k = 0; k < 8; ++k) { const int i = 4 * (lane + 32 * part) + k * 256; a[k] = *(const float4*) (wr + i); b[k] = *(const float4*) (xr + i); }
-        float s = 0.f;
+        for (int k = 0; k < 8; ++k) a[k] = *(const float4*) (wr + 4 * (lane + 32 * part) + k * 256);
+        __shared__ float red[6][NW];
+        for (int rr = 0; rr < TT; ++rr) {
+            const float* xr = x + rr * xs;
+            float4 b[8];
 #pragma unroll
-        for (int k = 0; k < 8; ++k) s += a[k].x * b[k].x + a[k].y * b[k].y + a[k].z * b[k].z + a[k].w * b[k].w;
-        s = warp_sum(s);
-        __shared__ float red[NW];
-        if (lane == 0) red[warp] = s;
+            for (int k = 0; k < 8; ++k) b[k] = *(const float4*) (xr + 4 * (lane + 32 * part) + k * 256);
+            float s = 0.f;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) s += a[k].x * b[k].x + a[k].y * b[k].y + a[k].z * b[k].z + a[k].w * b[k].w;
+            s = warp_sum(s);
+            if (lane == 0) red[rr][warp] = s;
+        }
         __syncthreads();
-        if (part == 0 && lane == 0) l[(size_t) row * N_EXPERT + r] = s + red[warp + 1];
+        if (part == 0 && lane == 0)
+            for (int rr = 0; rr < TT; ++rr) l[(size_t) rr * N_EXPERT + r] = red[rr][warp] + red[rr][warp + 1];
     }
     __shared__ int last;
     __syncthreads();
     if (threadIdx.x == 0) {
         __threadfence();
-        last = atomicAdd(&g_gate2_cnt, 1) == (int) (gridDim.x * gridDim.y) - 1;
+        last = atomicAdd(&g_gate2_cnt, 1) == (int) gridDim.x - 1;
     }
     __syncthreads();
     if (!last) return;
     __threadfence();
-    const int TT = MR ? T : 1;
     // 尾部：每行一个 warp（T ≤ 6 ≤ NW）。lane 持有 8 组各一个值，8 条 shuffle 链互相独立（指令级并行），不需要块级同步。
     // 归约序列与 gate_tail 相同：组内 xor 蝶形 -> 按组号 0..7 依次合并。
     __shared__ float cpv[6][64]; __shared__ int cpi[6][64];
@@ -1875,7 +1881,7 @@ void gate_router(const WView& w, const float* x, size_t xs, float* logits, int32
     static const bool use_old = std::getenv("Q4D_GATE_OLD") != nullptr;   // 回退 M4 P2a 版
     static const int nt = [] { const char* v = std::getenv("Q4D_GATE_NT"); return v ? std::atoi(v) : 256; }();   // 尾部每行一个 warp：需 NT/32 ≥ T
     if (!use_old) {
-#define Q4D_GR2(N)     if (T == 1) q4d_launch(k_gate_router2<N, false>, dim3(N_EXPERT / (N / 64), 1), N, 0, st, w.p, w.row_bytes, x, xs, logits, ids, rw, 1, vmax, umax, uids, umap, uw);     else q4d_launch(k_gate_router2<N, true>, dim3(N_EXPERT / (N / 64), T), N, 0, st, w.p, w.row_bytes, x, xs, logits, ids, rw, T, vmax, umax, uids, umap, uw);
+#define Q4D_GR2(N)     if (T == 1) q4d_launch(k_gate_router2<N, false>, dim3(N_EXPERT / (N / 64), 1), N, 0, st, w.p, w.row_bytes, x, xs, logits, ids, rw, 1, vmax, umax, uids, umap, uw);     else q4d_launch(k_gate_router2<N, true>, dim3(N_EXPERT / (N / 64), 1), N, 0, st, w.p, w.row_bytes, x, xs, logits, ids, rw, T, vmax, umax, uids, umap, uw);
         if (nt == 128 && T <= 4) { Q4D_GR2(128) } else if (nt == 512) { Q4D_GR2(512) } else { Q4D_GR2(256) }
 #undef Q4D_GR2
         return;
