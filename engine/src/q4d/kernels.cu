@@ -1766,6 +1766,8 @@ __global__ void __launch_bounds__(NT) k_gate_router2(const uint8_t* W, size_t ro
     // 归约序列与 gate_tail 相同：组内 xor 蝶形 -> 按组号 0..7 依次合并。
     __shared__ float cpv[6][64]; __shared__ int cpi[6][64];
     __shared__ int sid[6][TOPK]; __shared__ float sw[6][TOPK];
+    if (MR && warp >= TT)   // 不做尾部的 warp 先清零并集权重表（与尾部并行）
+        for (int i = (warp - TT) * 32 + lane; i < umax * vmax; i += (NW - TT) * 32) uw[i] = 0.f;
     if (warp < TT) {
         const int rr = warp;
         float v[8];
@@ -1825,20 +1827,40 @@ __global__ void __launch_bounds__(NT) k_gate_router2(const uint8_t* W, size_t ro
     __syncthreads();
     // 5) 归一化（同 gate_tail）
     __shared__ float swn[48];
-    if (threadIdx.x < TT) {
-        const int rr = threadIdx.x;
+    if (threadIdx.x < TT * TOPK) {   // 每个 (行, k) 一个线程；和按同样顺序累加 -> 与单线程版逐位相同
+        const int rr = threadIdx.x / TOPK, k = threadIdx.x % TOPK;
         float ws = 0.f;
-        for (int k = 0; k < TOPK; ++k) ws += sw[rr][k];
+        for (int j = 0; j < TOPK; ++j) ws += sw[rr][j];
         const float sc = fmaxf(ws, 6.103515625e-05f);
-        for (int k = 0; k < TOPK; ++k) { ids[rr * 8 + k] = sid[rr][k]; wout[rr * 8 + k] = sw[rr][k] / sc; swn[rr * 8 + k] = sw[rr][k] / sc; }
+        const float wn = sw[rr][k] / sc;
+        ids[rr * 8 + k] = sid[rr][k]; wout[rr * 8 + k] = wn; swn[rr * 8 + k] = wn;
     }
     if (threadIdx.x == 0) g_gate2_cnt = 0;
     if constexpr (!MR) return;
     if (g_gate_dbg == 3) return;
     __syncthreads();
-    // 6) 并集（首次出现顺序，同 k_gate_router）
-    __shared__ int sfirst[48], sm[48], su[48], sn;
+    // 6) 并集（首次出现顺序，同 k_gate_router）。T*8 ≤ 32 时一个 warp 用 match_any 求首次出现（O(1)）；更多项时逐项扫描
     const int n_in = T * TOPK;
+    if (n_in <= 32 && NW > TT) {
+        if (warp == 0) {
+            const int i = lane;
+            const int my = i < n_in ? sid[i / TOPK][i % TOPK] : -1 - i;
+            const unsigned m = __match_any_sync(0xffffffffu, my);
+            const int first = __ffs(m) - 1;
+            const unsigned fm = __ballot_sync(0xffffffffu, i < n_in && first == i);
+            const int slot = __popc(fm & ((1u << first) - 1u));
+            const int sn = __popc(fm);
+            for (int u = lane; u < umax; u += 32) uids[u] = -1;
+            __syncwarp();
+            if (i < n_in) {
+                if (first == i) uids[slot] = my;
+                umap[i] = slot; uw[slot * vmax + i / TOPK] = swn[i];
+            }
+            (void) sn;
+        }
+        return;
+    }
+    __shared__ int sfirst[48], sm[48], su[48], sn;
     if (threadIdx.x < n_in) {
         const int i = threadIdx.x, my = sid[i / TOPK][i % TOPK];
         int first = i;
@@ -1856,7 +1878,7 @@ __global__ void __launch_bounds__(NT) k_gate_router2(const uint8_t* W, size_t ro
     if (threadIdx.x == 0) { int n = 0; for (int j = 0; j < n_in; ++j) n += sfirst[j] == j; sn = n; }
     __syncthreads();
     for (int u = threadIdx.x; u < umax; u += NT) uids[u] = u < sn ? su[u] : -1;
-    for (int i = threadIdx.x; i < umax * vmax; i += NT) uw[i] = 0.f;
+    if (NW <= TT) for (int i = threadIdx.x; i < umax * vmax; i += NT) uw[i] = 0.f;
     __syncthreads();
     for (int i = threadIdx.x; i < n_in; i += NT) { umap[i] = sm[i]; uw[sm[i] * vmax + i / TOPK] = swn[i]; }
 }
