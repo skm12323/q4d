@@ -1133,6 +1133,890 @@ k_expert_gemv(ExpertGemvPlan p, const Gemv2Args* jobs) {
     }
 }
 
+// ---- P3b：多级持久化搬运流水线（Q4D_EXPERT_PIPE=0 回退到 k_expert_gemv）----
+// 固定 2 * sms 个 CTA（每 SM 2 块，每线程 128 寄存器、smem ≤ 48.5 KB/块），按 SM 优先均分活跃 tile：
+// 1. 压缩活跃路由槽，跳过 skip_neg 空槽，消除空 CTA 与尾波；
+// 2. 跨专家 / gate+up / 共享专家连续 3–4 级 TMA 流水，预填满所有槽；
+// 3. mbarrier.try_wait 带休眠提示，消除 MIO 队列自旋；
+// 4. 逐位保留每 lane 的点积公式、超块累加顺序、warp_sum 蝶形顺序、WPR=2 合并与 y_scale 乘法。
+
+__device__ __forceinline__ void expert_mbar_wait(uint64_t* bar, unsigned parity) {
+    asm volatile(
+        "{\n .reg .pred p;\n"
+        "Lwait:\n"
+        " mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 p, [%0], %1, %2;\n"
+        " @!p bra Lwait;\n}\n"
+        :: "r"(sm_addr(bar)), "r"(parity), "r"(0x989680u) : "memory");
+}
+
+__device__ __forceinline__ void expert_pipe_compact(const Gemv2Args* jobs, int routed,
+                                                    int16_t* s_job, int32_t* s_mat, int& s_nact) {
+    if (threadIdx.x < 32) {
+        int pos = 0;
+        for (int base = 0; base < routed; base += 32) {
+            const int idx = base + (int) threadIdx.x;
+            int m = -1;
+            bool active = false;
+            if (idx < routed) {
+                const Gemv2Args& jr = jobs[idx];
+                m = jr.a.mat_ids ? jr.a.mat_ids[jr.a.mat_slot] : jr.a.mat;
+                active = !(jr.skip_neg && m < 0);
+            }
+            const unsigned mask = __ballot_sync(FULL_WARP, active);
+            if (active) {
+                const int dst = pos + __popc(mask & ((1u << threadIdx.x) - 1u));
+                s_job[dst] = (int16_t) idx;
+                s_mat[dst] = m;
+            }
+            pos += __popc(mask);
+        }
+        if (threadIdx.x == 0) s_nact = pos;
+    }
+    __syncthreads();
+}
+
+__device__ __forceinline__ void expert_pipe_sm_range(int total_tiles, int sms, int& t0, int& t1) {
+    const int sm = (int) blockIdx.x % sms;
+    const int k = (int) blockIdx.x / sms;
+    const int sm0 = sm * total_tiles / sms;
+    const int sm1 = (sm + 1) * total_tiles / sms;
+    const int sm_cnt = sm1 - sm0;
+    t0 = sm0 + k * sm_cnt / 2;
+    t1 = sm0 + (k + 1) * sm_cnt / 2;
+}
+
+template <int T>
+__device__ __forceinline__ void expert_pipe_umap_hits(const int32_t* umap, int mat_slot, int lane,
+                                                      int& nh, int (&rmap)[T]) {
+    const unsigned hit = __ballot_sync(FULL_WARP, lane < T * 8 && umap[lane < T * 8 ? lane : 0] == mat_slot);
+    unsigned rm = 0;
+#pragma unroll
+    for (int t = 0; t < T; ++t) rm |= (((hit >> (8 * t)) & 0xffu) != 0u) << t;
+    nh = __popc(rm);
+#pragma unroll
+    for (int t = 0; t < T; ++t) rmap[t] = t < nh ? (int) __fns(rm, 0, t + 1) : t;
+}
+
+template <int TILES_R, int TILES_S, int BYTES_R, int BYTES_S, int SLOT_BYTES>
+__device__ __forceinline__ void expert_pipe_issue(int g, int slot, int routed_tiles, int routed_jobs,
+                                                  const int16_t* s_job, const int32_t* s_mat,
+                                                  const Gemv2Args* jobs, uint8_t* buf, uint64_t* bar) {
+    const bool sh = g >= routed_tiles;
+    int job_idx, mat, tile_in_job;
+    if (!sh) {
+        const int ai = g / TILES_R;
+        tile_in_job = g & (TILES_R - 1);
+        job_idx = (int) s_job[ai];
+        mat = s_mat[ai];
+    } else {
+        const int sg = g - routed_tiles;
+        const int si = sg / TILES_S;
+        tile_in_job = sg & (TILES_S - 1);
+        job_idx = routed_jobs + si;
+        mat = jobs[job_idx].a.mat;
+    }
+    const WView& w = jobs[job_idx].a.w;
+    const int bytes = sh ? BYTES_S : BYTES_R;
+    const uint8_t* src = w.p + (size_t) mat * w.mat_bytes + (size_t) tile_in_job * bytes;
+    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
+                 :: "r"(sm_addr(bar + slot)), "r"(bytes) : "memory");
+    expert_copy(buf + (size_t) slot * SLOT_BYTES, src, bytes, bar + slot);
+}
+
+template <int T>
+__device__ __forceinline__ void expert_pack_up_all(const Q8_1Block* src, ExpertUpX* dst, int warp, int lane) {
+    const int group = lane / 8, word = lane & 7;
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        const Q8_1Block* x = src + t * 64 + warp * 8;
+        ExpertUpX& a = dst[t * 8 + warp];
+        a.q[lane] = make_int2(x[2 * group].qs[word], x[2 * group + 1].qs[word]);
+        if (lane < 4) {
+            const Q8_1Block* pair = x + 2 * lane;
+            a.ds[lane] = make_float4(pair[0].d, pair[1].d, pair[0].s, pair[1].s);
+        }
+    }
+}
+
+template <int T, int KT>
+__device__ __forceinline__ void dp_q45_accum(const uint4& hdr, uint32_t q, uint32_t h,
+                                             int group, unsigned pair_sel,
+                                             const ExpertLaneX (&a)[T], float (&sum)[T], int nh) {
+    constexpr uint32_t LO4 = 0x0f0f0f0fu;
+    const uint32_t low = __byte_perm(hdr.y, hdr.z, pair_sel);
+    const uint32_t high = __byte_perm(hdr.w, hdr.w, pair_sel);
+    const uint32_t upper = ((low >> 2) & 0x30303030u)
+                         | (high & 0x00000f0fu) | ((high >> 4) & 0x0f0f0000u);
+    const uint32_t sm = group < 2 ? low & 0x3f3f3f3fu : upper;
+    const int s0 = sm & 255, s1 = (sm >> 8) & 255;
+    const int m0 = (sm >> 16) & 255, m1 = sm >> 24;
+    const float d = h2f((uint16_t) hdr.x);
+    const float dm = h2f((uint16_t) (hdr.x >> 16)) * 0.125f;
+    uint32_t q0 = q & LO4, q1 = (q >> 4) & LO4;
+    if constexpr (KT == 5) {
+        const uint32_t hi = (h >> (2 * group)) << 4;
+        q0 |= hi & 0x10101010u;
+        q1 |= (hi >> 1) & 0x10101010u;
+    }
+    const int w0 = (int) q0, w1 = (int) q1;
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        if (t >= nh) break;
+        const int i0 = s0 * __dp4a(w0, a[t].q.x, 0);
+        const int i1 = s1 * __dp4a(w1, a[t].q.y, 0);
+        const float dot = __fmaf_rn(a[t].ds.y, (float) i1, a[t].ds.x * i0);
+        const float mins = __fmaf_rn(a[t].ds.w, (float) m1, a[t].ds.z * m0);
+        sum[t] += __fmaf_rn(-dm, mins, d * dot);
+    }
+}
+
+template <int T>
+__device__ __forceinline__ void dp_q6_accum(uint32_t ql, uint32_t qh, int s0, int s1, uint16_t dh,
+                                            const ExpertLaneX (&a)[T], float (&sum)[T], int nh) {
+    constexpr uint32_t LO4 = 0x0f0f0f0fu;
+    const uint32_t q0 = (ql & LO4) | ((qh << 4) & 0x30303030u);
+    const uint32_t q1 = ((ql >> 4) & LO4) | (qh & 0x30303030u);
+    const int w0 = (int) (((q0 | 0x80808080u) - 0x20202020u) ^ 0x80808080u);
+    const int w1 = (int) (((q1 | 0x80808080u) - 0x20202020u) ^ 0x80808080u);
+    const float d = h2f(dh);
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        if (t >= nh) break;
+        const int i0 = s0 * __dp4a(w0, a[t].q.x, 0);
+        const int i1 = s1 * __dp4a(w1, a[t].q.y, 0);
+        const float dot = __fmaf_rn(a[t].ds.y, (float) i1, a[t].ds.x * i0);
+        sum[t] = __fmaf_rn(d, dot, sum[t]);
+    }
+}
+
+template <int KT>
+__device__ __forceinline__ float dp_expert_up_t1(const uint8_t* row, int lane, const ExpertLaneX (&act)[8]) {
+    constexpr int BLOCK_BYTES = KT == 5 ? 176 : 144;
+    const int word = lane & 7, group = lane / 8;
+    const unsigned pair_sel = 0x5410 + 0x2222 * (group & 1);
+    float sum[1] = {0.f};
+#pragma unroll
+    for (int b = 0; b < 8; ++b) {
+        const uint8_t* blk = row + b * BLOCK_BYTES;
+        const uint4 hdr = *reinterpret_cast<const uint4*>(blk);
+        const uint32_t q = reinterpret_cast<const uint32_t*>(blk + (KT == 5 ? 48 : 16))[lane];
+        uint32_t h = 0;
+        if constexpr (KT == 5) h = reinterpret_cast<const uint32_t*>(blk + 16)[word];
+        const ExpertLaneX a[1] = {act[b]};
+        dp_q45_accum<1, KT>(hdr, q, h, group, pair_sel, a, sum, 1);
+    }
+    return sum[0];
+}
+
+template <int T, int KT>
+__device__ __forceinline__ void dp_expert_up_x1(const uint8_t* row, const ExpertUpX* packed, int lane,
+                                                float (&sum)[T], int nh, const int (&rmap)[T]) {
+    constexpr int BLOCK_BYTES = KT == 5 ? 176 : 144;
+    const int word = lane & 7, group = lane / 8;
+    const unsigned pair_sel = 0x5410 + 0x2222 * (group & 1);
+#pragma unroll 2
+    for (int b = 0; b < 8; ++b) {
+        const uint8_t* blk = row + b * BLOCK_BYTES;
+        const uint4 hdr = *reinterpret_cast<const uint4*>(blk);
+        const uint32_t q = reinterpret_cast<const uint32_t*>(blk + (KT == 5 ? 48 : 16))[lane];
+        uint32_t h = 0;
+        if constexpr (KT == 5) h = reinterpret_cast<const uint32_t*>(blk + 16)[word];
+        ExpertLaneX a[T];
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            if (t < nh) {
+                const ExpertUpX& x = packed[rmap[t] * 8 + b];
+                a[t].q = x.q[lane];
+                a[t].ds = x.ds[group];
+            }
+        }
+        dp_q45_accum<T, KT>(hdr, q, h, group, pair_sel, a, sum, nh);
+    }
+}
+
+template <int T, int KT>
+__device__ __forceinline__ void dp_expert_up_x2(const uint8_t* row0, const uint8_t* row1,
+                                                const ExpertUpX* packed, int lane,
+                                                float (&sum0)[T], float (&sum1)[T],
+                                                int nh, const int (&rmap)[T]) {
+    constexpr int BLOCK_BYTES = KT == 5 ? 176 : 144;
+    const int word = lane & 7, group = lane / 8;
+    const unsigned pair_sel = 0x5410 + 0x2222 * (group & 1);
+#pragma unroll 2
+    for (int b = 0; b < 8; ++b) {
+        ExpertLaneX a[T];
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            if (t < nh) {
+                const ExpertUpX& x = packed[rmap[t] * 8 + b];
+                a[t].q = x.q[lane];
+                a[t].ds = x.ds[group];
+            }
+        }
+        const uint8_t* blk0 = row0 + b * BLOCK_BYTES;
+        const uint8_t* blk1 = row1 + b * BLOCK_BYTES;
+        const uint4 hdr0 = *reinterpret_cast<const uint4*>(blk0);
+        const uint32_t q0 = reinterpret_cast<const uint32_t*>(blk0 + (KT == 5 ? 48 : 16))[lane];
+        uint32_t h0 = 0;
+        if constexpr (KT == 5) h0 = reinterpret_cast<const uint32_t*>(blk0 + 16)[word];
+        const uint4 hdr1 = *reinterpret_cast<const uint4*>(blk1);
+        const uint32_t q1 = reinterpret_cast<const uint32_t*>(blk1 + (KT == 5 ? 48 : 16))[lane];
+        uint32_t h1 = 0;
+        if constexpr (KT == 5) h1 = reinterpret_cast<const uint32_t*>(blk1 + 16)[word];
+        dp_q45_accum<T, KT>(hdr0, q0, h0, group, pair_sel, a, sum0, nh);
+        dp_q45_accum<T, KT>(hdr1, q1, h1, group, pair_sel, a, sum1, nh);
+    }
+}
+
+template <int T>
+__device__ __forceinline__ void dp_up_shared_q8(const uint8_t* row, const ExpertUpX* packed,
+                                                int lane, int part, float (&sum)[T]) {
+    const int grp = 2 * part + ((lane >> 4) & 1);
+    const int odd = (lane >> 3) & 1;
+    const int w = lane & 7;
+    const int q_idx = grp * 16 + 2 * w + odd;
+    const int b_base = 4 * part + (lane >> 3);
+#pragma unroll 2
+    for (int sb = 0; sb < 8; ++sb) {
+        const uint8_t* blk = row + (sb * 8 + b_base) * 34;
+        const float d = h2f(*reinterpret_cast<const uint16_t*>(blk));
+        const int wq = (int) load_word_u16(blk + 2 + 4 * w);
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            const ExpertUpX& ax = packed[t * 8 + sb];
+            const int xq = reinterpret_cast<const int*>(ax.q)[q_idx];
+            const float xd = reinterpret_cast<const float*>(&ax.ds[grp])[odd];
+            sum[t] = __fmaf_rn(d * xd, (float) __dp4a(wq, xq, 0), sum[t]);
+        }
+    }
+}
+
+template <int T, int KT>
+__device__ __forceinline__ void dp_expert_down(const uint8_t* row, int lane,
+                                               const ExpertLaneX (&cache)[2][T],
+                                               float (&sum)[T], int nh) {
+    const int word = lane & 7, group = lane / 8;
+    if constexpr (KT == 6) {
+        const int half = lane / 16, pair = group & 1;
+        const int scale = 8 * half + 2 * pair + word / 4;
+        const uint8_t* blk0 = row;
+        const uint8_t* blk1 = row + 210;
+        const uint32_t ql0 = *reinterpret_cast<const uint32_t*>(blk0 + 4 * lane);
+        const uint32_t qh0 = (*reinterpret_cast<const uint32_t*>(blk0 + 128 + half * 32 + 4 * word)) >> (2 * pair);
+        const int s0_0 = reinterpret_cast<const int8_t*>(blk0 + 192)[scale];
+        const int s1_0 = reinterpret_cast<const int8_t*>(blk0 + 192)[scale + 4];
+        const uint16_t dh0 = *reinterpret_cast<const uint16_t*>(blk0 + 208);
+
+        const uint32_t ql1 = load_word_u16(blk1 + 4 * lane);
+        const uint32_t qh1 = load_word_u16(blk1 + 128 + half * 32 + 4 * word) >> (2 * pair);
+        const int s0_1 = reinterpret_cast<const int8_t*>(blk1 + 192)[scale];
+        const int s1_1 = reinterpret_cast<const int8_t*>(blk1 + 192)[scale + 4];
+        const uint16_t dh1 = *reinterpret_cast<const uint16_t*>(blk1 + 208);
+
+        dp_q6_accum<T>(ql0, qh0, s0_0, s1_0, dh0, cache[0], sum, nh);
+        dp_q6_accum<T>(ql1, qh1, s0_1, s1_1, dh1, cache[1], sum, nh);
+    } else {
+        const unsigned pair_sel = 0x5410 + 0x2222 * (group & 1);
+        const uint8_t* blk0 = row;
+        const uint8_t* blk1 = row + 176;
+        const uint4 hdr0 = *reinterpret_cast<const uint4*>(blk0);
+        const uint32_t q0 = reinterpret_cast<const uint32_t*>(blk0 + 48)[lane];
+        const uint32_t h0 = reinterpret_cast<const uint32_t*>(blk0 + 16)[word];
+        const uint4 hdr1 = *reinterpret_cast<const uint4*>(blk1);
+        const uint32_t q1 = reinterpret_cast<const uint32_t*>(blk1 + 48)[lane];
+        const uint32_t h1 = reinterpret_cast<const uint32_t*>(blk1 + 16)[word];
+
+        dp_q45_accum<T, 5>(hdr0, q0, h0, group, pair_sel, cache[0], sum, nh);
+        dp_q45_accum<T, 5>(hdr1, q1, h1, group, pair_sel, cache[1], sum, nh);
+    }
+}
+
+template <int T>
+__device__ __forceinline__ void dp_down_shared_q8(const uint8_t* row, int lane,
+                                                  const ExpertLaneX (&cache)[2][T], float (&sum)[T]) {
+    const int b0 = lane >> 3, w = lane & 7;
+#pragma unroll
+    for (int b = 0; b < 2; ++b) {
+        const uint8_t* blk0 = row + (8 * b + b0) * 34;
+        const uint8_t* blk1 = row + (8 * b + 4 + b0) * 34;
+        const float d0 = h2f(*reinterpret_cast<const uint16_t*>(blk0));
+        const int w0 = (int) load_word_u16(blk0 + 2 + 4 * w);
+        const float d1 = h2f(*reinterpret_cast<const uint16_t*>(blk1));
+        const int w1 = (int) load_word_u16(blk1 + 2 + 4 * w);
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            sum[t] = __fmaf_rn(d0 * cache[b][t].ds.x, (float) __dp4a(w0, cache[b][t].q.x, 0), sum[t]);
+            sum[t] = __fmaf_rn(d1 * cache[b][t].ds.y, (float) __dp4a(w1, cache[b][t].q.y, 0), sum[t]);
+        }
+    }
+}
+
+template <int T, int KT>
+__global__ void __launch_bounds__(256, 2)
+k_expert_pipe_up(ExpertGemvPlan p, const Gemv2Args* jobs) {
+    constexpr int STAGES = (KT == 5 && T > 1) ? 3 : 4;
+    constexpr int TILE_R = 8, TILES_R = 512 / TILE_R;
+    constexpr int RB_R = expert_rb(false, KT), BYTES_R = TILE_R * RB_R;
+    constexpr int TILE_S = 4, TILES_S = 512 / TILE_S;
+    constexpr int RB_S = 64 * 34, BYTES_S = TILE_S * RB_S;
+    constexpr int SLOT_BYTES = BYTES_R;
+    static_assert(BYTES_S <= SLOT_BYTES && (SLOT_BYTES % 16) == 0 && (BYTES_S % 16) == 0);
+
+    extern __shared__ __align__(128) uint8_t buf[];
+    __shared__ uint64_t bar[STAGES];
+    __shared__ float red[2][T][8];
+    __shared__ int16_t s_job[96];
+    __shared__ int32_t s_mat[96];
+    __shared__ int s_nact;
+
+    if (threadIdx.x < STAGES) {
+        asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(sm_addr(bar + threadIdx.x)) : "memory");
+        asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+    }
+    __syncthreads();
+
+    // T=1 静态共享专家权重在 pdl_sync 前预取进 L2（只由实际消费这些 tile 的 CTA 发起）
+    if constexpr (T == 1) {
+        if (p.pf_shared && p.shared > 0) {
+            const int est_routed = p.routed * TILES_R;
+            const int est_total = est_routed + p.shared * TILES_S;
+            int pt0, pt1;
+            expert_pipe_sm_range(est_total, p.sms, pt0, pt1);
+            const int s0 = pt0 > est_routed ? pt0 : est_routed;
+            for (int g = s0; g < pt1; ++g) {
+                const int sg = g - est_routed;
+                const int si = sg / TILES_S;
+                const int tile = sg & (TILES_S - 1);
+                const Gemv2Args& js = jobs[p.routed + si];
+                const char* src = (const char*) (js.a.w.p + (size_t) js.a.mat * js.a.w.mat_bytes)
+                                + (size_t) tile * BYTES_S;
+                for (int o = (int) threadIdx.x * 128; o < BYTES_S; o += 256 * 128) {
+                    asm volatile("prefetch.global.L2 [%0];" :: "l"(src + o));
+                }
+            }
+        }
+    }
+
+    pdl_sync();
+    expert_pipe_compact(jobs, p.routed, s_job, s_mat, s_nact);
+
+    const int nact = s_nact;
+    const int routed_tiles = nact * TILES_R;
+    const int total_tiles = routed_tiles + p.shared * TILES_S;
+    int t0, t1;
+    expert_pipe_sm_range(total_tiles, p.sms, t0, t1);
+    const int count = t1 - t0;
+
+    const int prefill = count < STAGES ? count : STAGES;
+    if (threadIdx.x == 0) {
+        for (int i = 0; i < prefill; ++i) {
+            expert_pipe_issue<TILES_R, TILES_S, BYTES_R, BYTES_S, SLOT_BYTES>(
+                t0 + i, i, routed_tiles, p.routed, s_job, s_mat, jobs, buf, bar);
+        }
+    }
+
+    const int warp = (int) threadIdx.x / 32, lane = (int) threadIdx.x % 32;
+    auto* packed = reinterpret_cast<ExpertUpX*>(buf + (size_t) STAGES * SLOT_BYTES);
+    const Q8_1Block* qx_base = jobs[0].qx;
+
+    if constexpr (T == 1) {
+        ExpertLaneX act[8];
+        if (count > 0 && t0 < routed_tiles) {
+            const int group = lane / 8, word = lane & 7;
+#pragma unroll
+            for (int b = 0; b < 8; ++b) {
+                const Q8_1Block* a = qx_base + b * 8 + 2 * group;
+                act[b].q = make_int2(a[0].qs[word], a[1].qs[word]);
+                act[b].ds = make_float4(a[0].d, a[1].d, a[0].s, a[1].s);
+            }
+        }
+        if (count > 0 && t1 > routed_tiles) {
+            expert_pack_up_all<1>(qx_base, packed, warp, lane);
+            __syncthreads();
+        }
+        for (int i = 0; i < count; ++i) {
+            const int g = t0 + i;
+            const int slot = i % STAGES;
+            expert_mbar_wait(bar + slot, (unsigned) ((i / STAGES) & 1));
+            const uint8_t* tile_ptr = buf + (size_t) slot * SLOT_BYTES;
+            if (g < routed_tiles) {
+                const int job_idx = (int) s_job[g / TILES_R];
+                const int tile_in_job = g & (TILES_R - 1);
+                const Gemv2Args& j = jobs[job_idx];
+                const uint8_t* row = tile_ptr + warp * RB_R;
+                float v = warp_sum(dp_expert_up_t1<KT>(row, lane, act));
+                if (lane == 0) {
+                    if (j.a.y_scale) v = __fmul_rn(v, j.a.y_scale[j.a.y_scale_idx]);
+                    j.a.y[tile_in_job * TILE_R + warp] = v;
+                }
+                if (i + STAGES < count) {
+                    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+                    __syncthreads();
+                    if (threadIdx.x == 0) {
+                        expert_pipe_issue<TILES_R, TILES_S, BYTES_R, BYTES_S, SLOT_BYTES>(
+                            t0 + i + STAGES, slot, routed_tiles, p.routed, s_job, s_mat, jobs, buf, bar);
+                    }
+                }
+            } else {
+                const int sg = g - routed_tiles;
+                const int job_idx = p.routed + sg / TILES_S;
+                const int tile_in_job = sg & (TILES_S - 1);
+                const Gemv2Args& j = jobs[job_idx];
+                const int r = warp >> 1, part = warp & 1;
+                const uint8_t* row = tile_ptr + r * RB_S;
+                float sum[1] = {};
+                dp_up_shared_q8<1>(row, packed, lane, part, sum);
+                sum[0] = warp_sum(sum[0]);
+                const int rb = i & 1;
+                if (lane == 0) red[rb][0][warp] = sum[0];
+                if (i + STAGES < count) asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+                __syncthreads();
+                if (i + STAGES < count && threadIdx.x == 0) {
+                    expert_pipe_issue<TILES_R, TILES_S, BYTES_R, BYTES_S, SLOT_BYTES>(
+                        t0 + i + STAGES, slot, routed_tiles, p.routed, s_job, s_mat, jobs, buf, bar);
+                }
+                if (lane == 0 && part == 0) {
+                    float v = sum[0] + red[rb][0][warp + 1];
+                    if (j.a.y_scale) v = __fmul_rn(v, j.a.y_scale[j.a.y_scale_idx]);
+                    j.a.y[tile_in_job * TILE_S + r] = v;
+                }
+            }
+        }
+    } else {
+        if (count > 0) {
+            expert_pack_up_all<T>(qx_base, packed, warp, lane);
+            __syncthreads();
+        }
+        int nh = T, rmap[T];
+#pragma unroll
+        for (int t = 0; t < T; ++t) rmap[t] = t;
+        int cur_umap_slot = -1;
+
+        for (int i = 0; i < count;) {
+            const int g0 = t0 + i;
+            if (g0 < routed_tiles) {
+                const int job0 = (int) s_job[g0 / TILES_R];
+                const Gemv2Args& j0 = jobs[job0];
+                if (j0.umap) {
+                    if (j0.a.mat_slot != cur_umap_slot) {
+                        expert_pipe_umap_hits<T>(j0.umap, j0.a.mat_slot, lane, nh, rmap);
+                        cur_umap_slot = j0.a.mat_slot;
+                    }
+                } else if (cur_umap_slot != -2) {
+                    nh = T;
+#pragma unroll
+                    for (int t = 0; t < T; ++t) rmap[t] = t;
+                    cur_umap_slot = -2;
+                }
+
+                bool pair = false;
+                int job1 = job0;
+                if constexpr (STAGES >= 4) {
+                    if (i + 1 < count && g0 + 1 < routed_tiles) {
+                        job1 = (int) s_job[(g0 + 1) / TILES_R];
+                        const Gemv2Args& j1_chk = jobs[job1];
+                        pair = (j0.umap == nullptr && j1_chk.umap == nullptr)
+                            || (j0.umap == j1_chk.umap && j0.a.mat_slot == j1_chk.a.mat_slot);
+                    }
+                }
+
+                if (pair) {
+                    const int s0 = i % STAGES, s1 = (i + 1) % STAGES;
+                    expert_mbar_wait(bar + s0, (unsigned) ((i / STAGES) & 1));
+                    expert_mbar_wait(bar + s1, (unsigned) (((i + 1) / STAGES) & 1));
+                    if (nh > 0) {
+                        const uint8_t* row0 = buf + (size_t) s0 * SLOT_BYTES + warp * RB_R;
+                        const uint8_t* row1 = buf + (size_t) s1 * SLOT_BYTES + warp * RB_R;
+                        float sum0[T] = {}, sum1[T] = {};
+                        dp_expert_up_x2<T, KT>(row0, row1, packed, lane, sum0, sum1, nh, rmap);
+                        const Gemv2Args& j1 = jobs[job1];
+                        const int tile0 = g0 & (TILES_R - 1);
+                        const int tile1 = (g0 + 1) & (TILES_R - 1);
+                        const size_t stride0 = j0.y_stride ? j0.y_stride : 512;
+                        const size_t stride1 = j1.y_stride ? j1.y_stride : 512;
+#pragma unroll
+                        for (int t = 0; t < T; ++t) {
+                            if (t >= nh) break;
+                            float v0 = warp_sum(sum0[t]);
+                            float v1 = warp_sum(sum1[t]);
+                            if (lane == 0) {
+                                const int tr = rmap[t];
+                                if (j0.a.y_scale) v0 = __fmul_rn(v0, j0.a.y_scale[tr * j0.y_scale_stride + j0.a.y_scale_idx]);
+                                if (j1.a.y_scale) v1 = __fmul_rn(v1, j1.a.y_scale[tr * j1.y_scale_stride + j1.a.y_scale_idx]);
+                                j0.a.y[tr * stride0 + tile0 * TILE_R + warp] = v0;
+                                j1.a.y[tr * stride1 + tile1 * TILE_R + warp] = v1;
+                            }
+                        }
+                    }
+                    if (i + STAGES < count) {
+                        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+                        __syncthreads();
+                        if (threadIdx.x == 0) {
+                            expert_pipe_issue<TILES_R, TILES_S, BYTES_R, BYTES_S, SLOT_BYTES>(
+                                t0 + i + STAGES, s0, routed_tiles, p.routed, s_job, s_mat, jobs, buf, bar);
+                            if (i + 1 + STAGES < count) {
+                                expert_pipe_issue<TILES_R, TILES_S, BYTES_R, BYTES_S, SLOT_BYTES>(
+                                    t0 + i + 1 + STAGES, s1, routed_tiles, p.routed, s_job, s_mat, jobs, buf, bar);
+                            }
+                        }
+                    }
+                    i += 2;
+                } else {
+                    const int s0 = i % STAGES;
+                    expert_mbar_wait(bar + s0, (unsigned) ((i / STAGES) & 1));
+                    if (nh > 0) {
+                        const uint8_t* row0 = buf + (size_t) s0 * SLOT_BYTES + warp * RB_R;
+                        float sum0[T] = {};
+                        dp_expert_up_x1<T, KT>(row0, packed, lane, sum0, nh, rmap);
+                        const int tile0 = g0 & (TILES_R - 1);
+                        const size_t stride0 = j0.y_stride ? j0.y_stride : 512;
+#pragma unroll
+                        for (int t = 0; t < T; ++t) {
+                            if (t >= nh) break;
+                            float v0 = warp_sum(sum0[t]);
+                            if (lane == 0) {
+                                const int tr = rmap[t];
+                                if (j0.a.y_scale) v0 = __fmul_rn(v0, j0.a.y_scale[tr * j0.y_scale_stride + j0.a.y_scale_idx]);
+                                j0.a.y[tr * stride0 + tile0 * TILE_R + warp] = v0;
+                            }
+                        }
+                    }
+                    if (i + STAGES < count) {
+                        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+                        __syncthreads();
+                        if (threadIdx.x == 0) {
+                            expert_pipe_issue<TILES_R, TILES_S, BYTES_R, BYTES_S, SLOT_BYTES>(
+                                t0 + i + STAGES, s0, routed_tiles, p.routed, s_job, s_mat, jobs, buf, bar);
+                        }
+                    }
+                    i += 1;
+                }
+            } else {
+                const int s0 = i % STAGES;
+                expert_mbar_wait(bar + s0, (unsigned) ((i / STAGES) & 1));
+                const int sg = g0 - routed_tiles;
+                const int job_idx = p.routed + sg / TILES_S;
+                const int tile_in_job = sg & (TILES_S - 1);
+                const Gemv2Args& j = jobs[job_idx];
+                const int r = warp >> 1, part = warp & 1;
+                const uint8_t* row = buf + (size_t) s0 * SLOT_BYTES + r * RB_S;
+                float sum[T] = {};
+                dp_up_shared_q8<T>(row, packed, lane, part, sum);
+                const int rb = i & 1;
+#pragma unroll
+                for (int t = 0; t < T; ++t) {
+                    sum[t] = warp_sum(sum[t]);
+                    if (lane == 0) red[rb][t][warp] = sum[t];
+                }
+                if (i + STAGES < count) asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+                __syncthreads();
+                if (i + STAGES < count && threadIdx.x == 0) {
+                    expert_pipe_issue<TILES_R, TILES_S, BYTES_R, BYTES_S, SLOT_BYTES>(
+                        t0 + i + STAGES, s0, routed_tiles, p.routed, s_job, s_mat, jobs, buf, bar);
+                }
+                if (lane == 0 && part == 0) {
+                    const size_t stride = j.y_stride ? j.y_stride : 512;
+#pragma unroll
+                    for (int t = 0; t < T; ++t) {
+                        float v = sum[t] + red[rb][t][warp + 1];
+                        if (j.a.y_scale) v = __fmul_rn(v, j.a.y_scale[t * j.y_scale_stride + j.a.y_scale_idx]);
+                        j.a.y[t * stride + tile_in_job * TILE_S + r] = v;
+                    }
+                }
+                i += 1;
+            }
+        }
+    }
+
+    // gate_inp_sh（1 行 FP32，8 KB）：由 block 0（负载最轻的 CTA 之一）在末尾顺带算完
+    if (p.scalar && blockIdx.x == 0) {
+        __syncthreads();
+        const Gemv2Args& js = jobs[p.routed + p.shared];
+        if (warp < 2) {
+#pragma unroll
+            for (int t = 0; t < T; ++t) {
+                float v = row_dot_float(js.a.w.p, WType::F32, 2048, js.a.x + (size_t) t * 2048, lane, warp, 2);
+                v = warp_sum(v);
+                if (!lane) red[0][t][warp] = v;
+            }
+        }
+        __syncthreads();
+        if (!threadIdx.x) {
+            const size_t stride = js.y_stride ? js.y_stride : 1;
+#pragma unroll
+            for (int t = 0; t < T; ++t) js.a.y[t * stride] = red[0][t][0] + red[0][t][1];
+        }
+    }
+}
+
+template <int T, int KT, bool FUSED>
+__device__ __forceinline__ void expert_down_load_job(const Gemv2Args& j, bool is_shared, int warp, int lane,
+                                                     bool had_prev, Q8_1Block* x_smem,
+                                                     ExpertLaneX (&cache)[2][T], float (&ys)[T],
+                                                     bool& has_scale, int& nh, int (&rmap)[T]) {
+    nh = T;
+#pragma unroll
+    for (int t = 0; t < T; ++t) rmap[t] = t;
+    if constexpr (T >= 2) {
+        if (!is_shared && j.umap) {
+            expert_pipe_umap_hits<T>(j.umap, j.a.mat_slot, lane, nh, rmap);
+        }
+    }
+    has_scale = j.a.y_scale != nullptr;
+    if (has_scale) {
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            if (t < nh) ys[t] = j.a.y_scale[rmap[t] * j.y_scale_stride + j.a.y_scale_idx];
+        }
+    }
+    const Q8_1Block* x_src = j.qx;
+    if constexpr (FUSED) {
+        if (had_prev) __syncthreads();
+        for (int idx = warp; idx < T * 16; idx += 8) {
+            const int t = idx / 16, b = idx % 16;
+            const int off = t * 512 + b * 32 + lane;
+            const float v = fu_silu(j.sg[off]) * j.su[off];
+            fu_quant_warp_q8_1(v, &x_smem[t * 16 + b]);
+        }
+        __syncthreads();
+        x_src = x_smem;
+    } else {
+        (void) warp; (void) had_prev; (void) x_smem;
+    }
+    if (!is_shared) {
+        constexpr int NEXT = KT == 6 ? 2 : 1;
+        const int group = KT == 6 ? 4 * (lane / 16) + ((lane / 8) & 1) : 2 * (lane / 8);
+        const int word = lane & 7;
+#pragma unroll
+        for (int b = 0; b < 2; ++b) {
+#pragma unroll
+            for (int t = 0; t < T; ++t) {
+                if (t >= nh) break;
+                const Q8_1Block* a = x_src + rmap[t] * 16 + b * 8 + group;
+                cache[b][t].q = make_int2(a[0].qs[word], a[NEXT].qs[word]);
+                if constexpr (KT == 6) {
+                    cache[b][t].ds = make_float4(a[0].d, a[NEXT].d, 0.f, 0.f);
+                } else {
+                    cache[b][t].ds = make_float4(a[0].d, a[NEXT].d, a[0].s, a[NEXT].s);
+                }
+            }
+        }
+    } else {
+        const int b0 = lane >> 3, word = lane & 7;
+#pragma unroll
+        for (int b = 0; b < 2; ++b) {
+#pragma unroll
+            for (int t = 0; t < T; ++t) {
+                const Q8_1Block& a0 = x_src[t * 16 + (2 * b) * 4 + b0];
+                const Q8_1Block& a1 = x_src[t * 16 + (2 * b + 1) * 4 + b0];
+                cache[b][t].q = make_int2(a0.qs[word], a1.qs[word]);
+                cache[b][t].ds = make_float4(a0.d, a1.d, 0.f, 0.f);
+            }
+        }
+    }
+}
+
+template <int T, int KT, bool FUSED>
+__global__ void __launch_bounds__(256, 2)
+k_expert_pipe_down(ExpertGemvPlan p, const Gemv2Args* jobs) {
+    constexpr int TILE_R = T == 1 ? 16 : 32, TILES_R = 2048 / TILE_R;
+    constexpr int RB_R = expert_rb(true, KT), BYTES_R = TILE_R * RB_R;
+    constexpr int TILE_S = T == 1 ? 8 : 16, TILES_S = 2048 / TILE_S;
+    constexpr int RB_S = 16 * 34, BYTES_S = TILE_S * RB_S;
+    constexpr int SLOT_BYTES = BYTES_R;
+    constexpr int STAGES = T == 1 ? 4 : (KT == 5 ? 4 : 3);
+    static_assert(BYTES_S <= SLOT_BYTES && (SLOT_BYTES % 16) == 0 && (BYTES_S % 16) == 0);
+
+    extern __shared__ __align__(128) uint8_t buf[];
+    __shared__ uint64_t bar[STAGES];
+    __shared__ int16_t s_job[96];
+    __shared__ int32_t s_mat[96];
+    __shared__ int s_nact;
+    __shared__ float out_smem[T >= 2 ? 2 : 1][T][T >= 2 ? 32 : 1];
+
+    if (threadIdx.x < STAGES) {
+        asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(sm_addr(bar + threadIdx.x)) : "memory");
+        asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+    }
+    __syncthreads();
+
+    pdl_sync();
+    expert_pipe_compact(jobs, p.routed, s_job, s_mat, s_nact);
+
+    const int nact = s_nact;
+    const int routed_tiles = nact * TILES_R;
+    const int total_tiles = routed_tiles + p.shared * TILES_S;
+    int t0, t1;
+    expert_pipe_sm_range(total_tiles, p.sms, t0, t1);
+    const int count = t1 - t0;
+    if (count <= 0) return;
+
+    const int prefill = count < STAGES ? count : STAGES;
+    if (threadIdx.x == 0) {
+        for (int i = 0; i < prefill; ++i) {
+            expert_pipe_issue<TILES_R, TILES_S, BYTES_R, BYTES_S, SLOT_BYTES>(
+                t0 + i, i, routed_tiles, p.routed, s_job, s_mat, jobs, buf, bar);
+        }
+    }
+
+    const int warp = (int) threadIdx.x / 32, lane = (int) threadIdx.x % 32;
+    auto* x_smem = reinterpret_cast<Q8_1Block*>(buf + (size_t) STAGES * SLOT_BYTES);
+
+    ExpertLaneX cache[2][T];
+    float ys[T];
+    int rmap[T];
+    int nh = T;
+    bool has_scale = false;
+    int cur_job = -1;
+
+    // 趁首批 TMA 权重在途，先载入首个 job 的激活（来自 L2 或融合 SwiGLU）与路由缩放因子
+    {
+        const bool sh0 = t0 >= routed_tiles;
+        const int j0_idx = sh0 ? (p.routed + (t0 - routed_tiles) / TILES_S) : (int) s_job[t0 / TILES_R];
+        expert_down_load_job<T, KT, FUSED>(jobs[j0_idx], sh0, warp, lane, false, x_smem, cache, ys, has_scale, nh, rmap);
+        cur_job = j0_idx;
+    }
+
+    for (int i = 0; i < count; ++i) {
+        const int g = t0 + i;
+        const bool is_shared = g >= routed_tiles;
+        const int job_idx = is_shared ? (p.routed + (g - routed_tiles) / TILES_S) : (int) s_job[g / TILES_R];
+        const int tile_in_job = is_shared ? ((g - routed_tiles) & (TILES_S - 1)) : (g & (TILES_R - 1));
+        if (job_idx != cur_job) {
+            expert_down_load_job<T, KT, FUSED>(jobs[job_idx], is_shared, warp, lane, true, x_smem, cache, ys, has_scale, nh, rmap);
+            cur_job = job_idx;
+        }
+        const int slot = i % STAGES;
+        expert_mbar_wait(bar + slot, (unsigned) ((i / STAGES) & 1));
+
+        const Gemv2Args& j = jobs[job_idx];
+        const uint8_t* tile_ptr = buf + (size_t) slot * SLOT_BYTES;
+        const size_t stride = j.y_stride ? j.y_stride : 2048;
+
+        if (!is_shared) {
+            const int row0 = tile_in_job * TILE_R;
+            const int ob = i & 1;
+            if (nh > 0) {
+                constexpr int R = TILE_R / 8;
+#pragma unroll
+                for (int rr = 0; rr < R; ++rr) {
+                    const int r = rr * 8 + warp;
+                    const uint8_t* row = tile_ptr + r * RB_R;
+                    float sum[T] = {};
+                    dp_expert_down<T, KT>(row, lane, cache, sum, nh);
+#pragma unroll
+                    for (int t = 0; t < T; ++t) {
+                        if (t >= nh) break;
+                        float v = warp_sum(sum[t]);
+                        if (lane == 0) {
+                            if (has_scale) v = __fmul_rn(v, ys[t]);
+                            if constexpr (T == 1) {
+                                j.a.y[row0 + r] = v;
+                            } else {
+                                out_smem[ob][t][r] = v;
+                            }
+                        }
+                    }
+                }
+            }
+            if constexpr (T == 1) {
+                if (i + STAGES < count) {
+                    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+                    __syncthreads();
+                    if (threadIdx.x == 0) {
+                        expert_pipe_issue<TILES_R, TILES_S, BYTES_R, BYTES_S, SLOT_BYTES>(
+                            t0 + i + STAGES, slot, routed_tiles, p.routed, s_job, s_mat, jobs, buf, bar);
+                    }
+                }
+            } else {
+                if (i + STAGES < count) asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+                __syncthreads();
+                if (i + STAGES < count && threadIdx.x == 0) {
+                    expert_pipe_issue<TILES_R, TILES_S, BYTES_R, BYTES_S, SLOT_BYTES>(
+                        t0 + i + STAGES, slot, routed_tiles, p.routed, s_job, s_mat, jobs, buf, bar);
+                }
+                if (warp < nh) {
+                    const int tr = rmap[warp];
+                    j.a.y[tr * stride + row0 + lane] = out_smem[ob][warp][lane];
+                }
+            }
+        } else {
+            const int row0 = tile_in_job * TILE_S;
+            const int ob = i & 1;
+            constexpr int R = TILE_S / 8;
+#pragma unroll
+            for (int rr = 0; rr < R; ++rr) {
+                const int r = rr * 8 + warp;
+                const uint8_t* row = tile_ptr + r * RB_S;
+                float sum[T] = {};
+                dp_down_shared_q8<T>(row, lane, cache, sum);
+#pragma unroll
+                for (int t = 0; t < T; ++t) {
+                    float v = warp_sum(sum[t]);
+                    if (lane == 0) {
+                        if (has_scale) v = __fmul_rn(v, ys[t]);
+                        if constexpr (T == 1) {
+                            j.a.y[row0 + r] = v;
+                        } else {
+                            out_smem[ob][t][r] = v;
+                        }
+                    }
+                }
+            }
+            if constexpr (T == 1) {
+                if (i + STAGES < count) {
+                    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+                    __syncthreads();
+                    if (threadIdx.x == 0) {
+                        expert_pipe_issue<TILES_R, TILES_S, BYTES_R, BYTES_S, SLOT_BYTES>(
+                            t0 + i + STAGES, slot, routed_tiles, p.routed, s_job, s_mat, jobs, buf, bar);
+                    }
+                }
+            } else {
+                if (i + STAGES < count) asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+                __syncthreads();
+                if (i + STAGES < count && threadIdx.x == 0) {
+                    expert_pipe_issue<TILES_R, TILES_S, BYTES_R, BYTES_S, SLOT_BYTES>(
+                        t0 + i + STAGES, slot, routed_tiles, p.routed, s_job, s_mat, jobs, buf, bar);
+                }
+                if (warp < T && lane < TILE_S) {
+                    j.a.y[warp * stride + row0 + lane] = out_smem[ob][warp][lane];
+                }
+            }
+        }
+    }
+}
+
+template <typename F>
+static void set_pipe_attr(F fn, int max_dyn) {
+    if (max_dyn > 0) Q4D_CK(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, max_dyn));
+    Q4D_CK(cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared));
+}
+
+template <int T>
+static void reg_expert_pipe_t(int max_dyn) {
+    set_pipe_attr(k_expert_pipe_up<T, 4>, max_dyn);
+    set_pipe_attr(k_expert_pipe_up<T, 5>, max_dyn);
+    set_pipe_attr(k_expert_pipe_down<T, 5, false>, max_dyn);
+    set_pipe_attr(k_expert_pipe_down<T, 6, false>, max_dyn);
+    set_pipe_attr(k_expert_pipe_down<T, 5, true>, max_dyn);
+    set_pipe_attr(k_expert_pipe_down<T, 6, true>, max_dyn);
+}
+
+static void init_expert_pipe_attrs() {
+    static bool done = false;
+    if (done) return;
+    int dev = 0, max_optin = 0;
+    Q4D_CK(cudaGetDevice(&dev));
+    Q4D_CK(cudaDeviceGetAttribute(&max_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev));
+    const int max_dyn = max_optin >= 51200 ? 49152 : 0;
+    reg_expert_pipe_t<1>(max_dyn);
+    reg_expert_pipe_t<2>(max_dyn);
+    reg_expert_pipe_t<3>(max_dyn);
+    reg_expert_pipe_t<4>(max_dyn);
+    done = true;
+}
+
 void launch_gemv2(const Gemv2Args& single, const Gemv2Args* jobs, int n_jobs, int blocks,
                   int tokens, cudaStream_t st) {
     if (blocks <= 0) return;
@@ -1188,6 +2072,11 @@ ExpertGemvPlan make_expert_gemv_plan(const Gemv2Args* jobs, int n_jobs) {
     p.v3 = v3;
     static const bool pf = [] { const char* e = std::getenv("Q4D_EXPERT_PF"); return !e || e[0] != '0'; }();
     p.pf_shared = pf;
+    bool any_sg = false, same_qx = true;
+    for (int i = 0; i < n_jobs; ++i) {
+        if (jobs[i].sg) any_sg = true;
+        if (i > 0 && jobs[i].qx && jobs[i].qx != jobs[0].qx) same_qx = false;
+    }
     if (p.down) {
         p.fuse_swiglu = moe_fuse_enabled();
         for (int i = 0; i < n_jobs; ++i) if (!jobs[i].sg || !jobs[i].su) p.fuse_swiglu = false;
@@ -1195,6 +2084,10 @@ ExpertGemvPlan make_expert_gemv_plan(const Gemv2Args* jobs, int n_jobs) {
     int device, sms;
     Q4D_CK(cudaGetDevice(&device));
     Q4D_CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device));
+    static const bool pipe_env = [] { const char* e = std::getenv("Q4D_EXPERT_PIPE"); return !e || e[0] != '0'; }();
+    p.sms = sms;
+    p.pipe = pipe_env && sms > 0 && p.routed <= 96 && (p.down ? (!any_sg || p.fuse_swiglu) : same_qx);
+    if (p.pipe) init_expert_pipe_attrs();
     // 并集常有空槽，按至多 16 个活跃专家估算网格；每槽至少留一条流水。
     const int cap = p.down ? 16 : 32;
     // 验证（并集表 ≥ 16 槽）按上限估算，保持按 T 裁剪任务表之前的条带数（实测更多更小的条带在 T=2 时慢约 60 µs）
@@ -1217,6 +2110,29 @@ void expert_plan_set_router(ExpertGemvPlan& p, const float* rl, int32_t* ids, fl
 
 template <int T>
 static void launch_expert(ExpertGemvPlan p, const Gemv2Args* jobs, cudaStream_t st) {
+    if constexpr (T >= 1 && T <= 4) {
+        if (p.pipe && !p.rl && p.sms > 0) {
+            const int blocks = 2 * p.sms;
+            if (!p.down) {
+                const int stages = (p.kt == 5 && T > 1) ? 3 : 4;
+                const int slot_bytes = 8 * expert_rb(false, p.kt);
+                const int bytes = stages * slot_bytes + T * 8 * (int) sizeof(ExpertUpX);
+                auto k = p.kt == 5 ? k_expert_pipe_up<T, 5> : k_expert_pipe_up<T, 4>;
+                q4d_launch(k, blocks, 256, bytes, st, p, jobs);
+                return;
+            } else {
+                const int tile_r = T == 1 ? 16 : 32;
+                const int stages = T == 1 ? 4 : (p.kt == 5 ? 4 : 3);
+                const int slot_bytes = tile_r * expert_rb(true, p.kt);
+                const int bytes = stages * slot_bytes + (p.fuse_swiglu ? T * 16 * (int) sizeof(Q8_1Block) : 0);
+                auto k = p.fuse_swiglu
+                    ? (p.kt == 6 ? k_expert_pipe_down<T, 6, true> : k_expert_pipe_down<T, 5, true>)
+                    : (p.kt == 6 ? k_expert_pipe_down<T, 6, false> : k_expert_pipe_down<T, 5, false>);
+                q4d_launch(k, blocks, 256, bytes, st, p, jobs);
+                return;
+            }
+        }
+    }
     const int blocks = p.stripes * (p.routed + 2 * p.shared) + p.scalar;
     const int bytes = 2 * (p.down ? 16 : 8) * expert_rb(p.down, p.kt) + T * (p.down ? 16 : 64) * sizeof(Q8_1Block);
     auto k = p.down ? (p.kt == 6 ? k_expert_gemv<T, true, 6> : k_expert_gemv<T, true, 5>)

@@ -78,11 +78,13 @@ void gemv2_batch(const Gemv2Args* d_jobs, int n_jobs, int total_blocks, int toke
 // 默认在捕图前建 plan（Q4D_EXPERT_GEMV=0 关闭）。表中先放 K-quant，再放共享 Q8，最后可放单行 F32。
 struct ExpertGemvPlan {
     int stripes = 0, routed = 0, shared = 0, scalar = 0;
+    int sms = 0;                       // P3b：持久化搬运流水线的 SM 数
     bool down = false;
     int kt = 0;                        // 路由专家格式：4/5/6 = Q4_K/Q5_K/Q6_K
     bool fuse_swiglu = false;          // down：全部 job 都给了 sg/su
     bool v3 = false;                   // T=2..4，建计划时由 Q4D_EXPERT_V3 选择
     bool pf_shared = false;            // P3b：共享专家权重在 pdl_sync 前预取进 L2（Q4D_EXPERT_PF=0 关）
+    bool pipe = false;                 // P3b：多级持久化搬运流水线（Q4D_EXPERT_PIPE=0 回退到当前实现）
     // 融合路由（gate/up，T=1）：每个路由 CTA 从 rl[256] 自算 top-8（与 k_router 相同），块 0 写回 ids/rw
     const float* rl = nullptr; int32_t* ids_out = nullptr; float* rw_out = nullptr;
 };
