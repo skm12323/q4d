@@ -325,9 +325,10 @@ void Decoder::layer(int il) {
     }
     hc_mix(L.hc_ffn, false, 2 * il + 1, il);
     // MoE
-    // 融合时路由在 gate/up 专家 kernel 里做（调试 / 仿真路径仍单独跑）。T=1 门控 + 路由合一反而慢（尾部串行），保持两个 kernel
+    // 融合时路由在 gate/up 专家 kernel 里做（调试 / 仿真路径仍单独跑）。T=1 默认用门控路由 v2（P3a）；Q4D_GATE_OLD=1 回到 gemv + router_top8
     if (!b2_gu_[il].plan.rl || on_tensor || gemv_emulate_q8()) {
-        if (std::getenv("Q4D_GATE_ROUTER_T1"))
+        static const bool gate_old = std::getenv("Q4D_GATE_OLD") != nullptr;   // P3a：T=1 也用门控路由 v2（与 gemv + router_top8 逐位相同）
+        if (!gate_old || std::getenv("Q4D_GATE_ROUTER_T1"))
             gate_router(L.gate_inp, d_mixed_, 0, d_rl_, d_ids_, d_rw_, 1, 1, TOPK, nullptr, nullptr, nullptr, st_);
         else {
             { GemvArgs a; a.w = L.gate_inp; a.x = d_mixed_; a.y = d_rl_; gemv(a, st_); }
