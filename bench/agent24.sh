@@ -6,7 +6,7 @@ set -u
 DIR=${1:-/tmp/agentp}; OUT=${2:-/tmp/agent_out}; N=${3:-1024}; BIN=${4:-engine/build/q4d_spec}
 M=${M:-~/models/mtp-ft2/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf}
 mkdir -p "$OUT"
-for cls in edit quote multi; do
+for cls in ${CLASSES:-edit quote multi}; do
   tok=0; t=0; ok=0; n=0
   for f in "$DIR"/agent_${cls}_*.txt; do
     b=$(basename "$f" .txt)
