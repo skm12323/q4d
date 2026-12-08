@@ -177,7 +177,7 @@ template <bool MR, int DPW = 1, bool ST = false> __global__ void __launch_bounds
 // P3b（Claude）：up_mix 提前读取版。与 k_hc_up_mix 逐位相同的算术，只改读取时机：
 // - 本 warp 的 up 权重（DPW 个 d × 4 路 × 8 块：int8 与 f16 尺度）在 pdl_sync 之前读进寄存器（打包），与上一个 kernel 重叠；
 // - pdl_sync 之后 ss、P、xw 同时发出读取，不再串成 ss -> sc -> P -> lo -> 权重 -> xw 的依赖链。
-template <bool MR, int DPW>
+template <bool MR, int DPW, bool PRE = true>
 __global__ void __launch_bounds__(1024 / DPW) k_hc_up_mix_el(const uint8_t* W, size_t row_bytes, const float* P, int rows,
                                                              const float* ss, const float* xw, float* mixed, float* v, Q8_1Block* qm,
                                                              HcRows ro) {
@@ -188,6 +188,7 @@ __global__ void __launch_bounds__(1024 / DPW) k_hc_up_mix_el(const uint8_t* W, s
     }
     const int d0 = blockIdx.x * 32;
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    if constexpr (!PRE) pdl_sync();   // PRE = false：权重也在等上游之后读（与 ss/P/xw 同时发出），不提前占 SM 资源
     uint32_t wq[DPW][HC][2];     // 8 块的 int8（每 4 块打包一个寄存器）
     uint32_t wd[DPW][HC][4];     // 8 块的 f16 尺度（每 2 个打包）
 #pragma unroll
@@ -210,7 +211,7 @@ __global__ void __launch_bounds__(1024 / DPW) k_hc_up_mix_el(const uint8_t* W, s
             for (int i = 0; i < 4; ++i) wd[jd][s][i] = h[i];
         }
     }
-    pdl_sync();
+    if constexpr (PRE) pdl_sync();
     __shared__ float sc[HC];
     __shared__ float lo[HC_LR];
     __shared__ float mo[32];
@@ -1704,10 +1705,12 @@ void hc_up_mix(const WView& up, const float* P, int rows, const float* ss, const
     // P3b 提前读取版（upmix_bench，µs/次，旧 → 新）：T=1 5.45 → 3.53（DPW1），T=2 5.02 → 4.42（DPW2）；T≥3 不更快，仍用旧版。
     // 默认 T=1 用 DPW1、T=2 用 DPW2；Q4D_UPMIX_EL=0 关，=1 / =2 强制该版本用于 T ≤ 4
     static const int el_env = [] { const char* e = std::getenv("Q4D_UPMIX_EL"); return e ? std::atoi(e) : -1; }();
-    const int el = el_env >= 0 ? el_env : (ro.n == 1 ? 1 : ro.n == 2 ? 2 : 0);
+    const int el = el_env >= 0 ? el_env : 0;   // 循环内实测 1/2 反而更慢（提前占 SM 资源），默认关；3/4 = 不提前读权重的版本
     if (el && ro.n <= 4) {
         const dim3 g(N_EMBD / 32, ro.n);
         if (el == 2) q4d_launch(ro.n > 1 ? k_hc_up_mix_el<true, 2> : k_hc_up_mix_el<false, 2>, g, 512, 0, st, up.p, up.row_bytes, P, rows, ss, xw, mixed, v, qm, ro);
+        else if (el == 3) q4d_launch(ro.n > 1 ? k_hc_up_mix_el<true, 1, false> : k_hc_up_mix_el<false, 1, false>, g, 1024, 0, st, up.p, up.row_bytes, P, rows, ss, xw, mixed, v, qm, ro);
+        else if (el == 4) q4d_launch(ro.n > 1 ? k_hc_up_mix_el<true, 2, false> : k_hc_up_mix_el<false, 2, false>, g, 512, 0, st, up.p, up.row_bytes, P, rows, ss, xw, mixed, v, qm, ro);
         else q4d_launch(ro.n > 1 ? k_hc_up_mix_el<true, 1> : k_hc_up_mix_el<false, 1>, g, 1024, 0, st, up.p, up.row_bytes, P, rows, ss, xw, mixed, v, qm, ro);
         return;
     }
