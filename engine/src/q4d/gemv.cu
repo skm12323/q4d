@@ -1038,7 +1038,7 @@ __device__ __forceinline__ void gemv2_mma_job(const Gemv2Args& j, int tile, floa
 }
 
 #ifndef Q4D_GEMV2_MINB
-#define Q4D_GEMV2_MINB 8   // 压寄存器提高驻留 warp 数（sm_120 上实测 56–64 寄存器）；实测比不加快 2–4%
+#define Q4D_GEMV2_MINB 4   // 原为 8（sm_120 每 SM 至多 1536 线程，8 超范围被 ptxas 忽略，实际 54–64 寄存器）；4 = 明确封顶 64 寄存器、每 SM 4 个 CTA
 #endif
 
 // 用 job 的块前缀定位 CTA，大小相差很大时也没有空网格。
