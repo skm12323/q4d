@@ -395,6 +395,8 @@ __device__ __forceinline__ uint32_t load_word_u16(const uint8_t* p) {
     return (uint32_t) h[0] | ((uint32_t) h[1] << 16);
 }
 
+#include "gemv_block_dot.cuh"
+
 template <int T, bool HCNORM>
 __device__ __forceinline__ void dp_q8_0(const uint8_t* row, const Q8_1Block* x, int nx,
                                        int lane, int part, int wpr, const float* hc, float (&sum)[T]) {
@@ -654,13 +656,7 @@ __device__ __forceinline__ void dp_q6_K(const uint8_t* row, const Q8_1Block* x, 
     }
 }
 
-#ifndef Q4D_GEMV2_MINB
-#define Q4D_GEMV2_MINB 8   // 压寄存器提高驻留 warp 数（sm_120 上实测 56–64 寄存器）；实测比不加快 2–4%
-#endif
-template <int T>
-__global__ void __launch_bounds__(32 * GEMV_WARPS, T <= 8 ? Q4D_GEMV2_MINB : 4) k_gemv2(const __grid_constant__ Gemv2Args single,
-                                                         const Gemv2Args* jobs, int n_jobs) {
-    int block = blockIdx.x;
+__device__ __forceinline__ int gemv_job(const Gemv2Args* jobs, int n_jobs, int block) {
     int job = 0;
     // 用 job 的块前缀定位 CTA，大小相差很大时也没有空网格。
     // job 不多时先并行把各 job 的 block0 读进 smem 再二分，避免一串相互依赖的全局读。
@@ -681,6 +677,17 @@ __global__ void __launch_bounds__(32 * GEMV_WARPS, T <= 8 ? Q4D_GEMV2_MINB : 4) 
             else end = mid;
         }
     }
+    return job;
+}
+
+#ifndef Q4D_GEMV2_MINB
+#define Q4D_GEMV2_MINB 8   // 压寄存器提高驻留 warp 数（sm_120 上实测 56–64 寄存器）；实测比不加快 2–4%
+#endif
+template <int T>
+__global__ void __launch_bounds__(32 * GEMV_WARPS, T <= 8 ? Q4D_GEMV2_MINB : 4) k_gemv2(const __grid_constant__ Gemv2Args single,
+                                                         const Gemv2Args* jobs, int n_jobs) {
+    int block = blockIdx.x;
+    const int job = gemv_job(jobs, n_jobs, block);
     const Gemv2Args& j = jobs ? jobs[job] : single;
     if (jobs) block -= j.block0;
     const GemvArgs& a = j.a;
@@ -794,6 +801,90 @@ __global__ void __launch_bounds__(32 * GEMV_WARPS, T <= 8 ? Q4D_GEMV2_MINB : 4) 
         if (a.y_scale) s = __fmul_rn(s, a.y_scale[t * j.y_scale_stride + a.y_scale_idx]);
         float& y = a.y[t * stride + r];
         if (a.mode == 0) y = s; else y += s;
+    }
+}
+
+template<int Q, int CAP>
+__device__ __forceinline__ void dense_block_tile(const uint8_t* weights, const Gemv2Args& j,
+        int nr, int first, int tokens, const float* hc, float* scratch) {
+    const int nx = j.a.w.in / 32;
+    if constexpr (CAP <= 4) {
+        const int r = first + threadIdx.x / 32;
+        if (r >= nr) return;
+        const auto* row = weights + size_t(r) * j.a.w.row_bytes;
+        scalar_block_row<Q, CAP, 1>(row, j.qx, nx, CAP, IDENTITY_ROWS, hc, j, nr, r, scratch);
+    } else {
+        mma_tile<Q, (CAP + 7) / 8>(weights, j.a.w.row_bytes, nx, j.qx, tokens, IDENTITY_ROWS,
+                                    IDENTITY_ROWS, hc, j, nr, first, scratch);
+    }
+}
+
+template<int CAP>
+__global__ void __launch_bounds__(CAP <= 4 ? 128 : 256, CAP <= 4 ? 8 : 4)
+k_gemv2_block(const __grid_constant__ Gemv2Args single,
+        const Gemv2Args* jobs, int n_jobs, int tokens) {
+    // The job prefix counts 16-row quantized tiles for every T. Keep the
+    // four shallow CTAs of a tile adjacent in launch order.
+    const int split = CAP <= 4 ? blockIdx.x % 4 : 0;
+    const int tile = CAP <= 4 ? blockIdx.x / 4 : blockIdx.x;
+    const int job = gemv_job(jobs, n_jobs, tile);
+    const auto& j = jobs ? jobs[job] : single;
+    const auto& a = j.a;
+    const int block = tile - (jobs ? j.block0 : 0);
+    const int nr = a.nrows < 0 ? a.w.out - a.r0 : a.nrows;
+    const bool quant = block_dot_type(a.w.type);
+    const int wpr = gemv2_wpr(a.w.type, a.w.in);
+    const int rows = quant ? (CAP <= 4 ? 4 : 16) : 8 / wpr;
+    const int first = quant ? block * 16 + split * rows : block * rows;
+    const bool active = first < nr && (quant || !split);
+    if (active && !a.mat_ids) {
+        const uint8_t* src = a.w.p + size_t(a.mat) * a.w.mat_bytes + size_t(a.r0 + first) * a.w.row_bytes;
+        const size_t bytes = size_t(min(rows, nr - first)) * a.w.row_bytes;
+        for (size_t i = threadIdx.x * 128; i < bytes; i += blockDim.x * 128)
+            asm volatile("prefetch.global.L2 [%0];" :: "l"(src + i));
+    }
+    pdl_sync();
+    if (!active) return;
+    const int mat = a.mat_ids ? a.mat_ids[a.mat_slot] : a.mat;
+    if (j.skip_neg && mat < 0) return;
+    const auto* weights = a.w.p + size_t(mat) * a.w.mat_bytes + size_t(a.r0) * a.w.row_bytes;
+    __shared__ float scratch[CAP <= 4 ? 8 : 1024], hc[CAP * HC];
+    const bool norm = a.w.type == WType::Q8_0 && a.xmode == XM_HCNORM;
+    if (norm) {
+        if (threadIdx.x < tokens * HC)
+            hc[threadIdx.x] = hc_rms_scale(a.x3 + (threadIdx.x / HC) * j.x3_stride, threadIdx.x % HC);
+        __syncthreads();
+    }
+    switch (a.w.type) {
+    case WType::Q8_0: return dense_block_tile<8,CAP>(weights, j, nr, first, tokens, norm ? hc : nullptr, scratch);
+    case WType::Q6_K: return dense_block_tile<6,CAP>(weights, j, nr, first, tokens, nullptr, scratch);
+    case WType::Q5_K: return dense_block_tile<5,CAP>(weights, j, nr, first, tokens, nullptr, scratch);
+    case WType::Q4_K: return dense_block_tile<4,CAP>(weights, j, nr, first, tokens, nullptr, scratch);
+    default: break;
+    }
+    // Mixed batches can include a floating-point job. Keep its original warp tree.
+    constexpr int WARPS = CAP <= 4 ? 4 : 8;
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    for (int t = 0; t < tokens; ++t) {
+#pragma unroll
+        for (int base = 0; base < 8; base += WARPS) {
+            const int w = base + warp, r = first + w / wpr;
+            if (r < nr) {
+                float v = row_dot_float(weights + size_t(r) * a.w.row_bytes, a.w.type, a.w.in,
+                                        a.x + size_t(t) * a.w.in, lane, w % wpr, wpr);
+                v = warp_sum(v);
+                if (!lane) scratch[w] = v;
+            }
+        }
+        __syncthreads();
+        const int r = first + threadIdx.x;
+        if (threadIdx.x < rows && r < nr) {
+            const int w = threadIdx.x * wpr;
+            float v = scratch[w];
+            for (int p = 1; p < wpr; ++p) v += scratch[w + p];
+            store_block_dot(j, nr, r, t, v);
+        }
+        __syncthreads();
     }
 }
 
@@ -1536,10 +1627,21 @@ k_expert_gemv_deep(ExpertGemvPlan p, const Gemv2Args* jobs, int tokens) {
     }
 }
 
+#include "expert_block_dot.cuh"
+
 void launch_gemv2(const Gemv2Args& single, const Gemv2Args* jobs, int n_jobs, int blocks,
                   int tokens, cudaStream_t st) {
     if (blocks <= 0) return;
     const int threads = 32 * GEMV_WARPS;
+    if (block_dot_enabled() && (jobs || block_dot_type(single.a.w.type))) {
+        if (tokens < 1 || tokens > VMAX_DEEP) return;
+        const dim3 grid(blocks * (tokens <= 4 ? 4 : 1));
+        auto kernel = tokens == 1 ? k_gemv2_block<1> : tokens == 2 ? k_gemv2_block<2> :
+                      tokens == 3 ? k_gemv2_block<3> : tokens == 4 ? k_gemv2_block<4> :
+                      tokens <= 8 ? k_gemv2_block<8> : k_gemv2_block<VMAX_DEEP>;
+        q4d_launch(kernel, grid, tokens <= 4 ? 128 : 256, 0, st, single, jobs, n_jobs, tokens);
+        return;
+    }
     switch (tokens) {
     case 1: q4d_launch(k_gemv2<1>, blocks, threads, 0, st, single, jobs, n_jobs); break;
     case 2: q4d_launch(k_gemv2<2>, blocks, threads, 0, st, single, jobs, n_jobs); break;
@@ -1660,6 +1762,10 @@ static void launch_expert_impl(ExpertGemvPlan p, const Gemv2Args* jobs, cudaStre
         p.stripes = std::clamp(smul > 0.f ? (int) (smul * stripes) : stripes, 1, tiles);
     }
     const int blocks = p.stripes * (p.routed + dense_multiplier * p.shared) + p.scalar;
+    if (block_dot_enabled()) {
+        q4d_launch(k_expert_block<T, PIPE>, blocks, PIPE ? 32 * EXPERT_PIPE_WARPS : 256, bytes, st, p, jobs, T);
+        return;
+    }
     auto k = p.down ? (p.kt == 6 ? k_expert_gemv<T, true, 6, false, PIPE> : k_expert_gemv<T, true, 5, false, PIPE>)
                     : (p.kt == 5 ? k_expert_gemv<T, false, 5, false, PIPE> : k_expert_gemv<T, false, 4, false, PIPE>);
     if constexpr (T >= 2 && T <= 4) {
@@ -1690,6 +1796,13 @@ static void launch_expert_deep(ExpertGemvPlan p, const Gemv2Args* jobs, int toke
     const int act_toks = p.down ? tokens : std::min(tokens, 8);
     const int bytes = 2 * tile_bytes + act_toks * (p.down ? 16 : 64) * (int) sizeof(Q8_1Block);
     const int blocks = p.stripes * (p.routed + 2 * p.shared) + p.scalar;
+    if (block_dot_enabled()) {
+        const int nx = p.down ? 16 : 64;
+        const int cold_bytes = 2 * tile_bytes + 4 * nx * sizeof(Q8_1Block);
+        const int hot_bytes = 1024 * sizeof(float) + (p.down ? tokens * nx * sizeof(Q8_1Block) : 0);
+        q4d_launch(k_expert_block<MAX_T, false>, blocks, 256, std::max(cold_bytes, hot_bytes), st, p, jobs, tokens);
+        return;
+    }
     auto k = p.down ? (p.kt == 6 ? k_expert_gemv_deep<MAX_T, true, 6> : k_expert_gemv_deep<MAX_T, true, 5>)
                     : (p.kt == 5 ? k_expert_gemv_deep<MAX_T, false, 5> : k_expert_gemv_deep<MAX_T, false, 4>);
     q4d_launch(k, blocks, 256, bytes, st, p, jobs, tokens);
@@ -1704,7 +1817,7 @@ void gemv2_expert_batch(ExpertGemvPlan plan, const Gemv2Args* jobs, int n_jobs, 
         case 3: return launch_expert<3>(plan, jobs, st);
         case 4: return launch_expert<4>(plan, jobs, st);
         default:
-            if (plan.v3) {
+            if (plan.v3 || block_dot_enabled()) {
                 if (tokens <= 8) return launch_expert_deep<8>(plan, jobs, tokens, st);
                 return launch_expert_deep<VMAX_DEEP>(plan, jobs, tokens, st);
             }
@@ -1724,6 +1837,7 @@ void gemv2_quantize(const float* x, Q8_1Block* qx, int in, int tokens, cudaStrea
 int gemv2_blocks(const Gemv2Args& j) {
     const GemvArgs& a = j.a;
     const int rows = a.nrows < 0 ? a.w.out - a.r0 : a.nrows;
+    if (block_dot_enabled() && block_dot_type(a.w.type)) return rows > 0 ? (rows + 15) / 16 : 0;
     const int rpb = GEMV_WARPS / gemv2_wpr(a.w.type, a.w.in) * gemv2_rpw(a.w.type, a.w.in);
     return rows > 0 ? (rows + rpb - 1) / rpb : 0;
 }

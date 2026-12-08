@@ -133,6 +133,8 @@ void quantize_reference(const std::vector<float>& x, std::vector<Q8_1Block>& qx,
 }
 
 bool run_case(const Workload& c, int passes, uint4* cold, size_t ncold, int sms, cudaStream_t st) {
+    const char* deep = std::getenv("GEMV2_DEEP");
+    const int max_t = deep && deep[0] == '1' ? VMAX_DEEP : MAX_T;
     const int njobs = (int) c.jobs.size();
     size_t weight_bytes = 0, ny = 0;
     std::vector<int> dims;
@@ -140,20 +142,20 @@ bool run_case(const Workload& c, int passes, uint4* cold, size_t ncold, int sms,
     for (const auto& j : c.jobs) {
         if (j.input == (int) dims.size()) dims.push_back(j.w.in);
         y_offset.push_back(ny);
-        ny += MAX_T * (size_t) j.w.out;
+        ny += max_t * (size_t) j.w.out;
         weight_bytes += j.w.mat_bytes;
     }
     std::vector<size_t> x_offset;
     size_t nx = 0;
     for (int in : dims) {
         x_offset.push_back(nx);
-        nx += MAX_T * (size_t) in;
+        nx += max_t * (size_t) in;
     }
 
     std::mt19937 rng(123);
     std::uniform_real_distribution<float> dist(-1.f, 1.f);
     const int slots = c.union_slots ? 32 : TOPK;
-    std::vector<float> x(nx), qdq(nx), x3(MAX_T * HC * 8), scales(MAX_T * slots);
+    std::vector<float> x(nx), qdq(nx), x3(max_t * HC * 8), scales(max_t * slots);
     for (float& v : x) v = dist(rng);
     for (float& v : x3) v = 64.f + 32.f * dist(rng);
     for (float& v : scales) v = 0.125f + 0.0625f * dist(rng);
@@ -184,7 +186,7 @@ bool run_case(const Workload& c, int passes, uint4* cold, size_t ncold, int sms,
     quantize_reference(x, expected, qdq);
     for (size_t i = 0; i < dims.size(); ++i) {
         const size_t off = x_offset[i];
-        gemv2_quantize(dx.p + off, d_qx.p + off / 32, dims[i], MAX_T, st);
+        gemv2_quantize(dx.p + off, d_qx.p + off / 32, dims[i], max_t, st);
     }
     Q4D_CK(cudaGetLastError());
     Q4D_CK(cudaStreamSynchronize(st));
@@ -213,7 +215,7 @@ bool run_case(const Workload& c, int passes, uint4* cold, size_t ncold, int sms,
             j.skip_neg = c.union_slots;
             if (c.scale) {
                 j.a.y_scale = d_scales.p;
-                j.a.y_scale_idx = spec.slot * (c.union_slots ? MAX_T : 1);
+                j.a.y_scale_idx = spec.slot * (c.union_slots ? max_t : 1);
                 j.y_scale_stride = c.union_slots ? 1 : TOPK;
             }
         }
@@ -227,10 +229,10 @@ bool run_case(const Workload& c, int passes, uint4* cold, size_t ncold, int sms,
     }
 
     const ExpertGemvPlan plan = make_expert_gemv_plan(jobs.data(), njobs);
-    std::printf("  T=1..4 kernel %s, stripes/job %d\n", plan.stripes ? "bulk" : "legacy", plan.stripes);
+    std::printf("  T=1..%d kernel %s, stripes/job %d\n", max_t, plan.stripes ? "bulk" : "legacy", plan.stripes);
     // 同一列单独运算一次，再走 M1 row_dot 的 QDQ 参考。
     std::vector<Gemv2Args> singles = jobs;
-    for (int t = 0; t < MAX_T; ++t) {
+    for (int t = 0; t < max_t; ++t) {
         for (int i = 0; i < njobs; ++i) {
             const Gemv2Args& j = jobs[i];
             Gemv2Args& s = singles[i];
@@ -262,7 +264,7 @@ bool run_case(const Workload& c, int passes, uint4* cold, size_t ncold, int sms,
     std::vector<float> legacy;
     if (plan.stripes) {
         legacy.resize(ny);
-        gemv2_batch(d_jobs.p, njobs, blocks, MAX_T, st);
+        gemv2_batch(d_jobs.p, njobs, blocks, max_t, st);
         Q4D_CK(cudaStreamSynchronize(st));
         download(legacy, dy.p);
         Q4D_CK(cudaMemset(dy.p, 0x3f, ny * sizeof(float)));
@@ -273,7 +275,7 @@ bool run_case(const Workload& c, int passes, uint4* cold, size_t ncold, int sms,
     Q4D_CK(cudaEventCreate(&e1));
     bool ok = true;
     float t1 = 0.f;
-    for (int t = 1; t <= MAX_T; ++t) {
+    for (int t = 1; t <= max_t; ++t) {
         Q4D_CK(cudaMemsetAsync(dy.p, 0x3f, ny * sizeof(float), st));
         gemv2_expert_batch(plan, d_jobs.p, njobs, blocks, t, st);
         Q4D_CK(cudaGetLastError());
@@ -302,7 +304,7 @@ bool run_case(const Workload& c, int passes, uint4* cold, size_t ncold, int sms,
             }
         }
         ok &= bits && rel <= 1e-4;
-        if (t > 4 && (t & (t - 1))) {
+        if (t > 4 && (t & (t - 1)) && !(max_t > 8 && (t == 5 || t == 9 || t == max_t))) {
             if (!bits || rel > 1e-4) std::printf("T=%d FAILED: rel_L2 %.3g bits %s\n", t, rel, bits ? "OK" : "FAIL");
             continue;
         }
@@ -336,14 +338,14 @@ bool run_case(const Workload& c, int passes, uint4* cold, size_t ncold, int sms,
         sliced.a.y = dy.p + 1;
         sliced.a.mode = 1;
         sliced.y_stride = rows;
-        std::vector<float> init(MAX_T * rows, 0.75f);
+        std::vector<float> init(max_t * rows, 0.75f);
         upload(dy.p, init);
-        gemv2(sliced, MAX_T, st);
+        gemv2(sliced, max_t, st);
         Q4D_CK(cudaGetLastError());
         Q4D_CK(cudaStreamSynchronize(st));
         download(init, dy.p);
         bool accum = true;
-        for (int t = 0; t < MAX_T; ++t) {
+        for (int t = 0; t < max_t; ++t) {
             for (int r = 0; r < rows; ++r) {
                 const int i = t * rows + r;
                 const float want = r == 0 || r == rows - 1 ? 0.75f : 0.75f + single[i];
@@ -352,6 +354,40 @@ bool run_case(const Workload& c, int passes, uint4* cold, size_t ncold, int sms,
         }
         std::printf("  scaled accumulate / row slice %s\n", accum ? "OK" : "FAIL");
         ok &= accum;
+    }
+    if (max_t == 13 && c.union_slots && plan.stripes && plan.v3) {
+        // Give each top-k position its own pair of live slots. Permute the
+        // token rows so both sides of both MMA thresholds get non-prefix hits.
+        constexpr int hits[TOPK] = {0, 1, 4, 5, 8, 9, 12, 13};
+        std::vector<int32_t> map(max_t * TOPK);
+        for (int t = 0; t < max_t; ++t)
+            for (int k = 0; k < TOPK; ++k)
+                map[t * TOPK + k] = 4 * k + (int((5 * t + k) % 13 >= hits[k]) * 2);
+        DeviceBuffer<int32_t> device_map(map.size());
+        upload(device_map.p, map);
+        for (auto& j : jobs) if (j.a.mat_ids) j.umap = device_map.p;
+        upload(d_jobs.p, jobs);
+        Q4D_CK(cudaMemsetAsync(dy.p, 0x3f, ny * sizeof(float), st));
+        gemv2_expert_batch(plan, d_jobs.p, njobs, blocks, max_t, st);
+        Q4D_CK(cudaStreamSynchronize(st));
+        download(out, dy.p);
+        constexpr uint32_t sentinel = 0x3f3f3f3fu;
+        for (int i = 0; i < njobs; ++i) {
+            const auto& a = jobs[i].a;
+            for (int t = 0; t < max_t; ++t) {
+                const auto start = map.begin() + t * TOPK;
+                const bool hit = !a.mat_ids || std::find(start, start + TOPK, a.mat_slot) != start + TOPK;
+                for (int r = 0; r < a.w.out; ++r) {
+                    const size_t idx = y_offset[i] + t * a.w.out + r;
+                    const void* want = hit ? static_cast<const void*>(&single[idx]) : static_cast<const void*>(&sentinel);
+                    if (std::memcmp(&out[idx], want, sizeof(float))) {
+                        std::fprintf(stderr, "%s sparse: job %d token %d output %d hit %d\n", c.name, i, t, r, hit);
+                        return false;
+                    }
+                }
+            }
+        }
+        std::puts("  sparse 13-row scatter / untouched slots OK");
     }
     return ok;
 }

@@ -69,6 +69,8 @@ struct Gemv2Args {
 };
 
 // K-quant 的 in 是 256 的倍数。XM_HCNORM 用于 Q8_0，in = HC * N_EMBD。
+// Q4D_MMA 在进程内固定，决定量化点积算术与 job 前缀的单位。默认每 16 个输出行一格，
+// 各 T 可复用同一张表；Q4D_MMA=0 使用旧 dp4a 算术及其原始网格。
 int gemv2_blocks(const Gemv2Args& j);
 void gemv2(const Gemv2Args& j, int tokens, cudaStream_t st);
 // d_jobs 按 block0 排列，total_blocks 为所有 job 的块数之和。单次发射，支持混合权重格式。
