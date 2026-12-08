@@ -1701,7 +1701,10 @@ void hc_up_mix(const WView& up, const float* P, int rows, const float* ss, const
         if (e && std::strcmp(e, "pair") == 0) return 2;
         return 1;
     }();
-    static const int el = [] { const char* e = std::getenv("Q4D_UPMIX_EL"); return e ? std::atoi(e) : 0; }();   // P3b 提前读取版：1 = DPW1（1024 线程），2 = DPW2（512 线程）
+    // P3b 提前读取版（upmix_bench，µs/次，旧 → 新）：T=1 5.45 → 3.53（DPW1），T=2 5.02 → 4.42（DPW2）；T≥3 不更快，仍用旧版。
+    // 默认 T=1 用 DPW1、T=2 用 DPW2；Q4D_UPMIX_EL=0 关，=1 / =2 强制该版本用于 T ≤ 4
+    static const int el_env = [] { const char* e = std::getenv("Q4D_UPMIX_EL"); return e ? std::atoi(e) : -1; }();
+    const int el = el_env >= 0 ? el_env : (ro.n == 1 ? 1 : ro.n == 2 ? 2 : 0);
     if (el && ro.n <= 4) {
         const dim3 g(N_EMBD / 32, ro.n);
         if (el == 2) q4d_launch(ro.n > 1 ? k_hc_up_mix_el<true, 2> : k_hc_up_mix_el<false, 2>, g, 512, 0, st, up.p, up.row_bytes, P, rows, ss, xw, mixed, v, qm, ro);
