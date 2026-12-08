@@ -35,7 +35,7 @@ private:
     void forward(bool with_head);
     bool hc_mix(const HcW& hw, bool head, int slot);   // 返回 true 表示 q_mix_ 已由 up_mix 写好
     const ModelW& w_;
-    const MtpW& m_;
+    MtpW m_;   // 值拷贝：HC 矩阵在构造时换成 Q8_0 版本（P3a）
     int max_ctx_;
     int pos_ = 0;
     cudaStream_t st_ = nullptr;
