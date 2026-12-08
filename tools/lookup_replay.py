@@ -15,7 +15,12 @@ import argparse, glob, os, re
 
 V2, DV, C0, C1 = 4.10, 0.83, 0.25, 0.06
 
-def verify_ms(T): return V2 + DV * (T - 2)
+# 实测（2026-12-09，深验证合入后，GPU 循环内各 T 的验证中位数，ms）；设 Q4D_REPLAY_LINEAR=1 用线性模型
+MEAS = {2: 4.287, 3: 5.282, 4: 6.083, 5: 7.725, 6: 8.593, 7: 9.712, 8: 10.777, 9: 12.993, 10: 13.957, 11: 14.794, 12: 15.821, 13: 17.339}
+
+def verify_ms(T):
+    if not os.environ.get("Q4D_REPLAY_LINEAR") and T in MEAS: return MEAS[T]
+    return V2 + DV * (T - 2)
 
 def load(d):
     items = []
@@ -94,9 +99,9 @@ def main():
     if not items: print("no data"); return
     classes = sorted({re.sub(r"_\d+$", "", it["name"]) for it in items})
     if a.ema:
-        for m in (3, 4):
-            for d in (3, 8, 12):
-                for thr in (0.5, 0.6, 0.7, 0.8):
+        for m in (6,):
+            for d in (3, 4, 5, 6, 8, 10, 12):
+                for thr in (0.8,):
                     row = []
                     for c in classes:
                         sel = [i for i in items if i["name"].startswith(c)]
