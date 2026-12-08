@@ -188,7 +188,15 @@ __global__ void __launch_bounds__(1024 / DPW) k_hc_up_mix_el(const uint8_t* W, s
     }
     const int d0 = blockIdx.x * 32;
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
-    if constexpr (!PRE) pdl_sync();   // PRE = false：权重也在等上游之后读（与 ss/P/xw 同时发出），不提前占 SM 资源
+    if constexpr (!PRE) {   // PRE = false：等上游之前只把权重预取进 L2（同旧版），等完之后再读进寄存器（与 ss/P/xw 同时发出）
+        for (int i = threadIdx.x; i < 128; i += blockDim.x) {
+            const char* p = (const char*) (W + (size_t) ((i / 32) * N_EMBD + d0 + i % 32) * row_bytes);
+            asm volatile("prefetch.global.L2 [%0];" :: "l"(p));
+            asm volatile("prefetch.global.L2 [%0];" :: "l"(p + 128));
+            asm volatile("prefetch.global.L2 [%0];" :: "l"(p + 256));
+        }
+        pdl_sync();
+    }
     uint32_t wq[DPW][HC][2];     // 8 块的 int8（每 4 块打包一个寄存器）
     uint32_t wd[DPW][HC][4];     // 8 块的 f16 尺度（每 2 个打包）
 #pragma unroll
