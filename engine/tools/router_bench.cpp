@@ -52,6 +52,8 @@ int main(int argc, char** argv) {
         std::printf("%-28s %7.2f us/layer\n", name, ts[ts.size() / 2] * 1e3f / L);
         Q4D_CK(cudaGraphExecDestroy(ge)); Q4D_CK(cudaGraphDestroy(g));
     };
+    gate_router(W[0], x, N_EMBD, lg, ids, rw, 1, VMAX, UMAX, uids, umap, uw, st);   // 预热（未捕获）：让 Q4D_GATE_DBG 在捕获前写入
+    Q4D_CK(cudaStreamSynchronize(st));
     // T=1 旧路径：gemv（F32）+ router_top8
     run("T=1 gemv + router_top8", [&](int l) {
         GemvArgs a; a.w = W[l]; a.x = x; a.y = lg + (size_t) l * VMAX * N_EXPERT;

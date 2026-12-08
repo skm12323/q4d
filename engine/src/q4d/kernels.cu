@@ -1726,7 +1726,8 @@ void gate_router(const WView& w, const float* x, size_t xs, float* logits, int32
                  int32_t* uids, int32_t* umap, float* uw, cudaStream_t st) {
     static const int rpb = [] { const char* v = std::getenv("Q4D_GATE_RPB"); return v ? std::atoi(v) : 4; }();
     static const int dbg_v = [] { const char* v = std::getenv("Q4D_GATE_DBG"); return v ? std::atoi(v) : 0; }();
-    if (dbg_v) Q4D_CK(cudaMemcpyToSymbolAsync(g_gate_dbg, &dbg_v, sizeof dbg_v, 0, cudaMemcpyHostToDevice, st));   // 捕获期间成为 graph 里的拷贝节点
+    static bool dbg_done = false;   // 只在第一次未捕获的调用时写入（调用方先做一次不捕获的预热）
+    if (dbg_v && !dbg_done) { cudaStreamCaptureStatus cs; Q4D_CK(cudaStreamIsCapturing(st, &cs)); if (cs == cudaStreamCaptureStatusNone) { Q4D_CK(cudaMemcpyToSymbolAsync(g_gate_dbg, &dbg_v, sizeof dbg_v, 0, cudaMemcpyHostToDevice, st)); dbg_done = true; } }
 #define Q4D_GR(R)     if (T == 1) q4d_launch(k_gate_router<false, R>, dim3(N_EXPERT / R, 1), R * 64, 0, st, w.p, w.row_bytes, x, xs, logits, ids, rw,                            1, vmax, umax, uids, umap, uw);     else q4d_launch(k_gate_router<true, R>, dim3(N_EXPERT / R, T), R * 64, 0, st, w.p, w.row_bytes, x, xs, logits, ids, rw,                     T, vmax, umax, uids, umap, uw);
     switch (rpb) {
     case 1: Q4D_GR(1) break;
