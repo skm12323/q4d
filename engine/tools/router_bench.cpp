@@ -74,5 +74,26 @@ int main(int argc, char** argv) {
             std::printf("  top-8 ids vs old path: %s\n", got == ref ? "identical" : "DIFFERENT");
         }
     }
+    if (argc > 2) {   // 输出逐字节转储：<前缀>_T<t>.bin（logits、ids、rw、uids、umap、uw），用来比较新旧两版
+        for (int T = 1; T <= 4; ++T) {
+            Q4D_CK(cudaMemset(lg, 0, (size_t) L * VMAX * N_EXPERT * 4)); Q4D_CK(cudaMemset(uids, 0, (size_t) L * UMAX * 4));
+            Q4D_CK(cudaMemset(umap, 0, (size_t) L * VMAX * 8 * 4)); Q4D_CK(cudaMemset(uw, 0, (size_t) L * UMAX * VMAX * 4));
+            for (int l = 0; l < L; ++l)
+                gate_router(W[l], x, N_EMBD, lg + (size_t) l * VMAX * N_EXPERT, ids + l * VMAX * 8, rw + l * VMAX * 8, T, VMAX, UMAX,
+                            uids + l * UMAX, umap + l * VMAX * 8, uw + (size_t) l * UMAX * VMAX, st);
+            Q4D_CK(cudaStreamSynchronize(st));
+            auto dump = [&](FILE* f, const void* d, size_t n) { std::vector<char> h(n); Q4D_CK(cudaMemcpy(h.data(), d, n, cudaMemcpyDeviceToHost)); std::fwrite(h.data(), 1, n, f); };
+            char fn[512]; std::snprintf(fn, sizeof fn, "%s_T%d.bin", argv[2], T);
+            FILE* f = std::fopen(fn, "wb");
+            for (int l = 0; l < L; ++l) {
+                dump(f, lg + (size_t) l * VMAX * N_EXPERT, (size_t) T * N_EXPERT * 4);
+                dump(f, ids + l * VMAX * 8, (size_t) T * 32); dump(f, rw + l * VMAX * 8, (size_t) T * 32);
+                if (T > 1) { dump(f, uids + l * UMAX, UMAX * 4); dump(f, umap + l * VMAX * 8, (size_t) T * 32); dump(f, uw + (size_t) l * UMAX * VMAX, (size_t) UMAX * VMAX * 4); }
+            }
+            std::fclose(f);
+        }
+        std::printf("dumped %s_T1..4.bin
+", argv[2]);
+    }
     return 0;
 }

@@ -1704,6 +1704,142 @@ void qsa_attn(const float* qn, const uint16_t* kb, const uint16_t* vb, int n_bas
     q4d_launch(rows > 1 ? k_qsa_attn<true> : k_qsa_attn<false>, dim3(N_HEAD, rows), 256, 0,
                st, qn, kb, vb, n_base, kt, vt, cells, n_cells, gate, o, opre, qo);
 }
+// 门控路由 v2（P3a）：与 k_gate_router 逐位相同的 logit、softmax、top-8 和并集，只改结构：
+// - GEMV：每个 logit 仍是两个 warp、同样的 lane 分工和累加顺序（= gemv_kernel F32 wpr=2），但先把 8 个 float4 一次读进寄存器；
+//   块为 NT 线程（NT/64 个 logit），T=1 时也有 256/(NT/64) 个块，并行度不再受尾部线程数限制。
+// - 全网格只用一个计数器：最后完成的块在块内做全部 T 行的 softmax / top-8 / 并集，不再有第二轮跨块同步。
+// - top-8：每组 32 个概率在 warp 内双调排序（概率降序、编号升序），每组前 8 个进候选，再在每行 64 个候选里排名。
+//   全序与 top8_rank 相同，所以选中的专家和顺序完全一致；softmax 的归约序列与 gate_tail 相同（组内 xor 蝶形，再按组号依次合并）。
+__device__ int g_gate2_cnt;
+__device__ __forceinline__ bool gr_better(float a, int ia, float b, int ib) { return a > b || (a == b && ia < ib); }
+template <int NT, bool MR>
+__global__ void __launch_bounds__(NT) k_gate_router2(const uint8_t* W, size_t row_bytes, const float* x, size_t xs, float* l,
+                                                    int32_t* ids, float* wout, int T, int vmax, int umax,
+                                                    int32_t* uids, int32_t* umap, float* uw) {
+    constexpr int RPB = NT / 64, NW = NT / 32;
+    const int row = MR ? blockIdx.y : 0;
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int r = blockIdx.x * RPB + warp / 2, part = warp % 2;
+    const float* wr = (const float*) (W + (size_t) r * row_bytes);
+    for (int o = threadIdx.x * 128; o < RPB * 8192; o += NT * 128)
+        asm volatile("prefetch.global.L2 [%0];" :: "l"(W + (size_t) blockIdx.x * RPB * row_bytes + o));
+    pdl_sync();
+    {
+        const float* xr = x + row * xs;
+        float4 a[8], b[8];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) { const int i = 4 * (lane + 32 * part) + k * 256; a[k] = *(const float4*) (wr + i); b[k] = *(const float4*) (xr + i); }
+        float s = 0.f;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) s += a[k].x * b[k].x + a[k].y * b[k].y + a[k].z * b[k].z + a[k].w * b[k].w;
+        s = warp_sum(s);
+        __shared__ float red[NW];
+        if (lane == 0) red[warp] = s;
+        __syncthreads();
+        if (part == 0 && lane == 0) l[(size_t) row * N_EXPERT + r] = s + red[warp + 1];
+    }
+    __shared__ int last;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        __threadfence();
+        last = atomicAdd(&g_gate2_cnt, 1) == (int) (gridDim.x * gridDim.y) - 1;
+    }
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    const int TT = MR ? T : 1;
+    __shared__ __align__(16) float p[6][N_EXPERT];
+    __shared__ float sh[6][8];
+    __shared__ float cv[6][64]; __shared__ int ci[6][64];
+    __shared__ int sid[6][TOPK]; __shared__ float sw[6][TOPK];
+    // 1) 每 (行, 组) 由一个 warp：组 max（xor 蝶形）
+    for (int q = warp; q < TT * 8; q += NW) {
+        const int rr = q / 8, g = q % 8;
+        const float v0 = __ldcg(l + (size_t) rr * N_EXPERT + g * 32 + lane);
+        p[rr][g * 32 + lane] = v0;
+        float v = v0;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+        if (lane == 0) sh[rr][g] = v;
+    }
+    __syncthreads();
+    // 2) 组 sum（warp_sum），ex 暂存在 p
+    for (int q = warp; q < TT * 8; q += NW) {
+        const int rr = q / 8, g = q % 8;
+        float mx = -INFINITY;
+        for (int i = 0; i < 8; ++i) mx = fmaxf(mx, sh[rr][i]);
+        const float ex = expf(p[rr][g * 32 + lane] - mx);
+        p[rr][g * 32 + lane] = ex;
+        const float v = warp_sum(ex);
+        __syncwarp();
+        if (lane == 0) cv[rr][g] = v;   // 借 cv 存组和
+    }
+    __syncthreads();
+    // 3) 概率 + 组内双调排序（降序），前 8 个进候选
+    for (int q = warp; q < TT * 8; q += NW) {
+        const int rr = q / 8, g = q % 8;
+        float sum = 0.f;
+        for (int i = 0; i < 8; ++i) sum += cv[rr][i];
+        float v = p[rr][g * 32 + lane] / sum; int iv = g * 32 + lane;
+        p[rr][iv] = v;
+#pragma unroll
+        for (int k = 2; k <= 32; k <<= 1) {
+#pragma unroll
+            for (int j = k >> 1; j > 0; j >>= 1) {
+                const float o = __shfl_xor_sync(0xffffffffu, v, j); const int oi = __shfl_xor_sync(0xffffffffu, iv, j);
+                const bool keep_better = ((lane & j) == 0) == ((lane & k) == 0);   // 该段降序时低位 lane 留较优者
+                if (keep_better == gr_better(o, oi, v, iv)) { v = o; iv = oi; }
+            }
+        }
+        if (lane < 8) { ci[rr][g * 8 + lane] = iv; }
+    }
+    __syncthreads();
+    // 4) 每行 64 个候选里排名（同样的全序）
+    for (int t = threadIdx.x; t < TT * 64; t += NT) {
+        const int rr = t / 64, c = t % 64;
+        const int e = ci[rr][c]; const float pe = p[rr][e];
+        int rank = 0;
+        for (int j = 0; j < 64; ++j) { const int f = ci[rr][j]; rank += gr_better(p[rr][f], f, pe, e); }
+        if (rank < TOPK) { sid[rr][rank] = e; sw[rr][rank] = pe; }
+    }
+    __syncthreads();
+    // 5) 归一化（同 gate_tail）
+    __shared__ float swn[48];
+    if (threadIdx.x < TT) {
+        const int rr = threadIdx.x;
+        float ws = 0.f;
+        for (int k = 0; k < TOPK; ++k) ws += sw[rr][k];
+        const float sc = fmaxf(ws, 6.103515625e-05f);
+        for (int k = 0; k < TOPK; ++k) { ids[rr * 8 + k] = sid[rr][k]; wout[rr * 8 + k] = sw[rr][k] / sc; swn[rr * 8 + k] = sw[rr][k] / sc; }
+    }
+    if (threadIdx.x == 0) g_gate2_cnt = 0;
+    if constexpr (!MR) return;
+    __syncthreads();
+    // 6) 并集（首次出现顺序，同 k_gate_router）
+    __shared__ int sfirst[48], sm[48], su[48], sn;
+    const int n_in = T * TOPK;
+    if (threadIdx.x < n_in) {
+        const int i = threadIdx.x, my = sid[i / TOPK][i % TOPK];
+        int first = i;
+        for (int j = 0; j < i; ++j) if (sid[j / TOPK][j % TOPK] == my) { first = j; break; }
+        sfirst[i] = first;
+    }
+    __syncthreads();
+    if (threadIdx.x < n_in) {
+        const int i = threadIdx.x, first = sfirst[i];
+        int slot = 0;
+        for (int j = 0; j < first; ++j) slot += sfirst[j] == j;
+        sm[i] = slot;
+        if (first == i) su[slot] = sid[i / TOPK][i % TOPK];
+    }
+    if (threadIdx.x == 0) { int n = 0; for (int j = 0; j < n_in; ++j) n += sfirst[j] == j; sn = n; }
+    __syncthreads();
+    for (int u = threadIdx.x; u < umax; u += NT) uids[u] = u < sn ? su[u] : -1;
+    for (int i = threadIdx.x; i < umax * vmax; i += NT) uw[i] = 0.f;
+    __syncthreads();
+    for (int i = threadIdx.x; i < n_in; i += NT) { umap[i] = sm[i]; uw[sm[i] * vmax + i / TOPK] = swn[i]; }
+}
+
 template <bool CommitState> __global__ void k_advance(int32_t* p) {
     pdl_sync();
     p[0] += 1; p[1] += 1;
@@ -1730,6 +1866,14 @@ void gate_router(const WView& w, const float* x, size_t xs, float* logits, int32
     static bool dbg_done = false;   // 只在第一次未捕获的调用时写入（调用方先做一次不捕获的预热）
     if (dbg_v && !dbg_done) { cudaStreamCaptureStatus cs; Q4D_CK(cudaStreamIsCapturing(st, &cs)); if (cs == cudaStreamCaptureStatusNone) { Q4D_CK(cudaMemcpyToSymbolAsync(g_gate_dbg, &dbg_v, sizeof dbg_v, 0, cudaMemcpyHostToDevice, st)); dbg_done = true; } }
 #define Q4D_GR(R)     if (T == 1) q4d_launch(k_gate_router<false, R>, dim3(N_EXPERT / R, 1), R * 64, 0, st, w.p, w.row_bytes, x, xs, logits, ids, rw,                            1, vmax, umax, uids, umap, uw);     else q4d_launch(k_gate_router<true, R>, dim3(N_EXPERT / R, T), R * 64, 0, st, w.p, w.row_bytes, x, xs, logits, ids, rw,                     T, vmax, umax, uids, umap, uw);
+    static const bool use_old = std::getenv("Q4D_GATE_OLD") != nullptr;   // 回退 M4 P2a 版
+    static const int nt = [] { const char* v = std::getenv("Q4D_GATE_NT"); return v ? std::atoi(v) : 128; }();
+    if (!use_old) {
+#define Q4D_GR2(N)     if (T == 1) q4d_launch(k_gate_router2<N, false>, dim3(N_EXPERT / (N / 64), 1), N, 0, st, w.p, w.row_bytes, x, xs, logits, ids, rw, 1, vmax, umax, uids, umap, uw);     else q4d_launch(k_gate_router2<N, true>, dim3(N_EXPERT / (N / 64), T), N, 0, st, w.p, w.row_bytes, x, xs, logits, ids, rw, T, vmax, umax, uids, umap, uw);
+        if (nt == 256) { Q4D_GR2(256) } else if (nt == 64) { Q4D_GR2(64) } else { Q4D_GR2(128) }
+#undef Q4D_GR2
+        return;
+    }
     switch (rpb) {
     case 1: Q4D_GR(1) break;
     case 2: Q4D_GR(2) break;
