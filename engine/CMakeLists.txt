@@ -44,6 +44,8 @@ set_target_properties(expert_bench PROPERTIES BUILD_RPATH ${LLAMA_DIR}/build/bin
 add_executable(q4d_mtpacc tools/q4d_mtpacc.cpp)
 target_link_libraries(q4d_mtpacc PRIVATE q4d)
 set_target_properties(q4d_mtpacc PROPERTIES BUILD_RPATH ${LLAMA_DIR}/build/bin)
+add_executable(launch_bench microbench/launch_bench.cu)
+target_link_libraries(launch_bench PRIVATE q4d)
 add_executable(router_bench tools/router_bench.cpp)
 target_link_libraries(router_bench PRIVATE q4d)
 set_target_properties(router_bench PROPERTIES BUILD_RPATH ${LLAMA_DIR}/build/bin)
