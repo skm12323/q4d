@@ -43,6 +43,7 @@ int main(int argc, char** argv) {
         for (int l = 0; l < L; ++l) body(l);
         Q4D_CK(cudaStreamEndCapture(st, &g)); Q4D_CK(cudaGraphInstantiate(&ge, g, 0));
         std::vector<float> ts;
+        for (int r = 0; r < 10; ++r) Q4D_CK(cudaGraphLaunch(ge, st));   // 预热（时钟升频）
         for (int r = 0; r < reps; ++r) {
             Q4D_CK(cudaMemsetAsync(flush, r & 0xff, FL, st));
             Q4D_CK(cudaEventRecord(e0, st)); Q4D_CK(cudaGraphLaunch(ge, st)); Q4D_CK(cudaEventRecord(e1, st));

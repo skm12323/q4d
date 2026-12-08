@@ -1207,7 +1207,7 @@ __global__ void __launch_bounds__(1024) k_router_union(const float* l, int32_t* 
 // 门控 GEMV + 路由（+ T 行并集）合一（M4 P2a）。块 (x, 行)：每块 4 个专家 logit，与 gemv_kernel（F32、in=2048、wpr=2）
 // 同样的 lane 分工与累加 -> logit 逐位相同。每行最后完成的块（计数器）做该行 softmax/top-8（与 k_router 同序列）；
 // 多行时最后完成的行再求并集（与 k_router_union 同顺序）。计数器由最后一个块清零，可被 graph 反复重放。
-__device__ int g_gate_dbg;   // 微基准拆分用：1 = 跳过尾部（top-8 与并集），2 = 连计数器一起跳过；正常为 0
+__device__ int g_gate_dbg;   // 微基准拆分用：1 = 跳过尾部（top-8 与并集），2 = 连计数器一起跳过，3 = 只跳过并集；正常为 0
 __device__ int g_gate_cnt[8];   // [0..6]：各行计数；[7]：行间计数（T ≤ 6）
 // 尾部（每行最后完成的块）：NT 个线程处理 256 个专家，按"虚拟 warp"（专家 32 个一组）复现 256 线程的 block_max / block_sum
 // 归约序列（组内 xor 蝶形，再按组号依次合并）-> 与 k_router 逐位相同。
@@ -1294,6 +1294,7 @@ __global__ void __launch_bounds__(RPB * 64) k_gate_router(const uint8_t* W, size
     gate_tail<RPB * 64>(lr, ids + row * 8, wout + row * 8);
     if (threadIdx.x == 0) g_gate_cnt[row] = 0;
     if constexpr (!MR) return;
+    if (dbg == 3) return;
     __syncthreads();
     if (threadIdx.x == 0) {
         __threadfence();
