@@ -1090,6 +1090,16 @@ k_expert_gemv(ExpertGemvPlan p, const Gemv2Args* jobs) {
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
     }
     __syncthreads();
+    // P3b：共享专家的权重不依赖路由结果 -> 在等上游之前把本块条带预取进 L2（只发请求，不占资源）
+    static constexpr bool kPrefetchShared = true;
+    if (kPrefetchShared && !routed && job < p.routed + p.shared && p.pf_shared) {
+        constexpr int NXs = DOWN ? 16 : 64, ROWSs = DOWN ? 2048 : 512, WPRs = !DOWN ? 2 : 1, TILEs = 8 / WPRs;
+        constexpr int BYTESs = TILEs * NXs * 34;
+        const int stripe = (block - kblocks) % dense_stripes;
+        const int first = stripe * (ROWSs / TILEs) / dense_stripes, count = (stripe + 1) * (ROWSs / TILEs) / dense_stripes - first;
+        const char* src = (const char*) (j.a.w.p + (size_t) j.a.mat * j.a.w.mat_bytes) + (size_t) first * BYTESs;
+        for (int o = threadIdx.x * 128; o < count * BYTESs; o += 256 * 128) asm volatile("prefetch.global.L2 [%0];" :: "l"(src + o));
+    }
     pdl_sync();
     if constexpr (!DOWN && T == 1) {
         if (p.rl && routed) {   // 融合路由：每个路由 CTA 自算 top-8；块 0 写回供 down / combine 用
@@ -1176,6 +1186,8 @@ ExpertGemvPlan make_expert_gemv_plan(const Gemv2Args* jobs, int n_jobs) {
     if (!p.routed) return {};
     static const bool v3 = [] { const char* e = std::getenv("Q4D_EXPERT_V3"); return !e || e[0] != '0'; }();
     p.v3 = v3;
+    static const bool pf = [] { const char* e = std::getenv("Q4D_EXPERT_PF"); return !e || e[0] != '0'; }();
+    p.pf_shared = pf;
     if (p.down) {
         p.fuse_swiglu = moe_fuse_enabled();
         for (int i = 0; i < n_jobs; ++i) if (!jobs[i].sg || !jobs[i].su) p.fuse_swiglu = false;
