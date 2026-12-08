@@ -64,6 +64,8 @@ struct Gemv2Args {
     int skip_neg = 0;  // 1: mat_ids[mat_slot] < 0 时整个 job 跳过（M3 MoE 并集表）
     // 融合 swiglu（专家 down）：输入 = silu(sg)*su（列 t 在 +t*in），在 kernel 内量化，不读 qx
     const float* sg = nullptr; const float* su = nullptr;
+    // P3b：并集专家只算命中的行。umap[r*8+k] = 第 r 行第 k 个专家的并集槽；非空时 v3 路由 job 只处理 umap 里命中 mat_slot 的行
+    const int32_t* umap = nullptr;
 };
 
 // K-quant 的 in 是 256 的倍数。XM_HCNORM 用于 Q8_0，in = HC * N_EMBD。

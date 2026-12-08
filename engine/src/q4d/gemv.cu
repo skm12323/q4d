@@ -852,11 +852,12 @@ struct alignas(16) ExpertUpX {
 static_assert(sizeof(ExpertUpX) == 8 * sizeof(Q8_1Block));
 
 template <int T>
-__device__ __forceinline__ void expert_pack_up(const Q8_1Block* src, ExpertUpX* dst, int warp, int lane) {
+__device__ __forceinline__ void expert_pack_up(const Q8_1Block* src, ExpertUpX* dst, int warp, int lane, int nh, const int (&rmap)[T]) {
     const int group = lane / 8, word = lane & 7;
-#pragma unroll 1
-    for (int t = 0; t < T; ++t) {
-        const Q8_1Block* x = src + t * 64 + warp * 8;
+#pragma unroll
+    for (int t = 0; t < T; ++t) {   // 只打包命中的行，压缩到 0..nh-1
+        if (t >= nh) break;
+        const Q8_1Block* x = src + rmap[t] * 64 + warp * 8;
         ExpertUpX& a = dst[t * 8 + warp];
         a.q[lane] = make_int2(x[2 * group].qs[word], x[2 * group + 1].qs[word]);
         if (lane < 4) {
@@ -872,7 +873,7 @@ struct ExpertLaneX {
 };
 
 template <int T, int KT>
-__device__ __forceinline__ void expert_cache_down(const Q8_1Block* x, int lane, ExpertLaneX (&cache)[2][T]) {
+__device__ __forceinline__ void expert_cache_down(const Q8_1Block* x, int lane, ExpertLaneX (&cache)[2][T], const int (&rmap)[T]) {
     constexpr int NEXT = KT == 6 ? 2 : 1;
     const int group = KT == 6 ? 4 * (lane / 16) + ((lane / 8) & 1) : 2 * (lane / 8);
     const int word = lane & 7;
@@ -880,7 +881,7 @@ __device__ __forceinline__ void expert_cache_down(const Q8_1Block* x, int lane, 
     for (int b = 0; b < 2; ++b) {
 #pragma unroll
         for (int t = 0; t < T; ++t) {
-            const Q8_1Block* a = x + t * 16 + b * 8 + group;
+            const Q8_1Block* a = x + rmap[t] * 16 + b * 8 + group;   // 第 t 个命中行（未命中的槽位缓存不会被读）
             cache[b][t].q = make_int2(a[0].qs[word], a[NEXT].qs[word]);
             if constexpr (KT == 6) {
                 cache[b][t].ds = make_float4(a[0].d, a[NEXT].d, 0.f, 0.f);
@@ -893,7 +894,7 @@ __device__ __forceinline__ void expert_cache_down(const Q8_1Block* x, int lane, 
 
 template <int T, bool DOWN, int KT>
 __device__ __forceinline__ void dp_expert_v3(const uint8_t* row, const ExpertUpX* packed, int lane,
-                                             const ExpertLaneX (&cache)[2][T], float (&sum)[T]) {
+                                             const ExpertLaneX (&cache)[2][T], float (&sum)[T], int nh = T) {
     constexpr int BLOCK_BYTES = KT == 6 ? 210 : (KT == 5 ? 176 : 144);
     constexpr uint32_t LO4 = 0x0f0f0f0fu;
     const int word = lane & 7, group = lane / 8;
@@ -944,6 +945,7 @@ __device__ __forceinline__ void dp_expert_v3(const uint8_t* row, const ExpertUpX
         }
 #pragma unroll
         for (int t = 0; t < T; ++t) {
+            if (t >= nh) break;   // 只算命中的行（nh 对整个 warp 相同，无分歧）
             ExpertLaneX a;
             if constexpr (DOWN) a = cache[b][t];
             else {
@@ -977,6 +979,21 @@ __device__ __forceinline__ void expert_stripe(const Gemv2Args& j, int stripe, in
     const GemvArgs& a = j.a;
     const int mat = mat_override != -2 ? mat_override : (a.mat_ids ? a.mat_ids[a.mat_slot] : a.mat);
     if (j.skip_neg && mat < 0) return;
+    int nh = T, rmap[T];
+#pragma unroll
+    for (int t = 0; t < T; ++t) rmap[t] = t;
+    if constexpr (V3 && !SHARED) {
+        if (j.umap) {   // 命中掩码：umap 的 T*8 项里等于本槽的行（ballot，每个 warp 各算一遍，无需同步）
+            const int ln = threadIdx.x % 32;
+            const unsigned hit = __ballot_sync(0xffffffffu, ln < T * 8 && j.umap[ln < T * 8 ? ln : 0] == a.mat_slot);
+            unsigned rm = 0;
+#pragma unroll
+            for (int t = 0; t < T; ++t) rm |= (((hit >> (8 * t)) & 0xffu) != 0u) << t;
+            nh = __popc(rm);
+#pragma unroll
+            for (int t = 0; t < T; ++t) rmap[t] = t < nh ? (int) __fns(rm, 0, t + 1) : t;   // 第 t 个命中行（静态下标，留在寄存器）
+        }
+    }
     const int first = stripe * (ROWS / TILE) / stripes;
     const int count = (stripe + 1) * (ROWS / TILE) / stripes - first;
     const uint8_t* src = a.w.p + (size_t) mat * a.w.mat_bytes + first * BYTES;
@@ -1007,7 +1024,7 @@ __device__ __forceinline__ void expert_stripe(const Gemv2Args& j, int stripe, in
         }
         if constexpr (PACK_UP) { // Pack activations while the first weight tile is in flight.
             if (i == 0) {
-                expert_pack_up<T>(j.qx, packed, warp, lane);
+                expert_pack_up<T>(j.qx, packed, warp, lane, nh, rmap);
                 __syncthreads();
             }
         }
@@ -1018,7 +1035,7 @@ __device__ __forceinline__ void expert_stripe(const Gemv2Args& j, int stripe, in
         asm volatile("{ .reg .pred p; Lwait: mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1;"
                      " @!p bra Lwait; }" :: "r"(sm_addr(bar + slot)), "r"((tile / 2) & 1) : "memory");
         if constexpr (CACHE_DOWN) {
-            if (tile == 0) expert_cache_down<T, KT>(x, lane, cache);
+            if (tile == 0) expert_cache_down<T, KT>(x, lane, cache, rmap);
         }
 #pragma unroll 1
         for (int base = 0; base < TILE; base += 8 / WPR) {
@@ -1026,7 +1043,7 @@ __device__ __forceinline__ void expert_stripe(const Gemv2Args& j, int stripe, in
             const uint8_t* row = buf + slot * BYTES + r * RB;
             float sum[T] = {};
             if constexpr (SHARED) dp_q8_0<T, false>(row, x, NX, lane, warp % WPR, WPR, nullptr, sum);
-            else if constexpr (V3) dp_expert_v3<T, DOWN, KT>(row, packed, lane, cache, sum);
+            else if constexpr (V3) dp_expert_v3<T, DOWN, KT>(row, packed, lane, cache, sum, nh);
             else if constexpr (KT == 6) dp_q6_K<T>(row, x, NX, lane, 0, 1, sum);
             else dp_q45_K<T, KT == 5, true>(row, x, NX, lane, 0, 1, sum);
 #pragma unroll
@@ -1040,10 +1057,12 @@ __device__ __forceinline__ void expert_stripe(const Gemv2Args& j, int stripe, in
             if (lane == 0 && warp % WPR == 0) {
 #pragma unroll
                 for (int t = 0; t < T; ++t) {
+                    if (t >= nh) break;
+                    const int tr = rmap[t];   // 压缩下标 -> 原行号
                     float v = sum[t];
                     if constexpr (WPR == 2) v += red[t][warp + 1];
-                    if (a.y_scale) v = __fmul_rn(v, a.y_scale[t * j.y_scale_stride + a.y_scale_idx]);
-                    a.y[t * (j.y_stride ? j.y_stride : ROWS) + (first + tile) * TILE + r] = v;
+                    if (a.y_scale) v = __fmul_rn(v, a.y_scale[tr * j.y_scale_stride + a.y_scale_idx]);
+                    a.y[tr * (j.y_stride ? j.y_stride : ROWS) + (first + tile) * TILE + r] = v;
                 }
             }
         }
