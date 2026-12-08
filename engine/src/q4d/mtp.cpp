@@ -4,6 +4,7 @@
 #include "kernels.cuh"
 #include "qsa_idx.cuh"
 #include "spec_kernels.cuh"
+#include "ggml.h"
 #include <cstring>
 #include <vector>
 
@@ -13,8 +14,34 @@ namespace {
 float* dz(size_t n) { float* p; Q4D_CK(cudaMalloc(&p, n * 4)); Q4D_CK(cudaMemset(p, 0, n * 4)); return p; }
 }
 
+namespace {
+// P3a：把 MTP 的 HC 矩阵（GGUF 里是 Q5_K）转成 Q8_0，以便走主模型的两段 HC 路径（split / up_mix 只支持 Q8_0）。
+// 只影响草稿数值（不受投机 == 贪心约束）；转换在加载时做一次。
+WView hc_to_q8_0(const WView& w) {
+    if (!w.valid() || w.type == WType::Q8_0 || w.n_mat != 1) return w;
+    const auto* tr = ggml_get_type_traits((ggml_type) w.type);
+    if (!tr || !tr->to_float) return w;
+    const int64_t n = w.in, rows = w.out;
+    std::vector<uint8_t> src((size_t) rows * w.row_bytes);
+    Q4D_CK(cudaMemcpy(src.data(), w.p, src.size(), cudaMemcpyDeviceToHost));
+    std::vector<float> f((size_t) rows * n);
+    for (int64_t r = 0; r < rows; ++r) tr->to_float(src.data() + r * w.row_bytes, f.data() + r * n, n);
+    const size_t rb = ggml_row_size(GGML_TYPE_Q8_0, n);
+    std::vector<uint8_t> dst(rb * rows);
+    ggml_quantize_chunk(GGML_TYPE_Q8_0, f.data(), dst.data(), 0, rows, n, nullptr);
+    uint8_t* d; Q4D_CK(cudaMalloc(&d, dst.size()));
+    Q4D_CK(cudaMemcpy(d, dst.data(), dst.size(), cudaMemcpyHostToDevice));
+    WView o = w; o.p = d; o.type = WType::Q8_0; o.row_bytes = rb; o.mat_bytes = rb * rows;
+    return o;
+}
+}  // namespace
+
 Mtp::Mtp(const ModelW& w, int max_ctx) : w_(w), m_(w.mtp), max_ctx_(max_ctx) {
     if (!m_.loaded) { std::fprintf(stderr, "q4d: MTP tensors not loaded (llama_model_params.load_mtp)\n"); std::abort(); }
+    if (!std::getenv("Q4D_MTP_HC_OLD")) {
+        for (HcW* h : {&m_.L.hc_attn, &m_.L.hc_ffn}) { h->down_inject = hc_to_q8_0(h->down_inject); h->up = hc_to_q8_0(h->up); }
+        m_.head_down = hc_to_q8_0(m_.head_down); m_.head_up = hc_to_q8_0(m_.head_up);
+    }
     Q4D_CK(cudaStreamCreateWithFlags(&st_, cudaStreamNonBlocking));
     Q4D_CK(cudaMalloc(&kv_k_, (size_t) max_ctx * 512 * 2)); Q4D_CK(cudaMalloc(&kv_v_, (size_t) max_ctx * 512 * 2));
     Q4D_CK(cudaMalloc(&idx_, (size_t) max_ctx * 256 * 2));
