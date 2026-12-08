@@ -82,6 +82,7 @@ struct ExpertGemvPlan {
     int kt = 0;                        // 路由专家格式：4/5/6 = Q4_K/Q5_K/Q6_K
     bool fuse_swiglu = false;          // down：全部 job 都给了 sg/su
     bool v3 = false;                   // T=2..4，建计划时由 Q4D_EXPERT_V3 选择
+    int pipe_sms = 0;                  // T=1..4 四级流水的 SM 数，Q4D_EXPERT_PIPE=0 时为 0
     // 融合路由（gate/up，T=1）：每个路由 CTA 从 rl[256] 自算 top-8（与 k_router 相同），块 0 写回 ids/rw
     const float* rl = nullptr; int32_t* ids_out = nullptr; float* rw_out = nullptr;
 };

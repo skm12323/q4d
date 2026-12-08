@@ -1,5 +1,6 @@
 #include "q4d/gemv.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstring>
 #include <random>
@@ -127,12 +128,12 @@ Inputs make_inputs(const Stage& stage, int T, int slots, cudaStream_t st, std::m
 }
 
 cudaGraphExec_t capture(cudaStream_t st, const std::array<ExpertGemvPlan, N_LAYER>& plans,
-                        const Gemv2Args* jobs, int n_jobs, int T, bool v3) {
+                        const Gemv2Args* jobs, int n_jobs, int T, bool pipeline) {
     cudaGraph_t graph;
     Q4D_CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
     for (int l = 0; l < N_LAYER; ++l) {
         ExpertGemvPlan p = plans[l];
-        p.v3 = v3;
+        if (!pipeline) p.pipe_sms = 0;
         gemv2_expert_batch(p, jobs + l * n_jobs, n_jobs, 0, T, st);
     }
     Q4D_CK(cudaStreamEndCapture(st, &graph));
@@ -151,6 +152,15 @@ bool bench(const Stage& stage, const std::array<LayerWeights, N_LAYER>& weights,
     const size_t output_count = N_LAYER * n_jobs * output_stride;
     const size_t output_bytes = output_count * sizeof(float);
     const Inputs d = make_inputs(stage, T, slots, st, rng);
+    std::vector<int32_t> umap;
+    int32_t* device_umap = nullptr;
+    if (T > 1 && !std::getenv("Q4D_EXPERT_ALLROWS")) {
+        umap.resize(N_LAYER * active);
+        for (int l = 0; l < N_LAYER; ++l)
+            for (int u = 0; u < active; ++u) umap[l * active + u] = (u + l) % active;
+        Q4D_CK(cudaMalloc(&device_umap, umap.size() * sizeof(int32_t)));
+        Q4D_CK(cudaMemcpyAsync(device_umap, umap.data(), umap.size() * sizeof(int32_t), cudaMemcpyHostToDevice, st));
+    }
 
     float* output[2];
     Gemv2Args* device_jobs[2];
@@ -171,6 +181,7 @@ bool bench(const Stage& stage, const std::array<LayerWeights, N_LAYER>& weights,
                         a.a.mat_ids = d.ids + l * slots;
                         a.a.mat_slot = u;
                         a.skip_neg = T > 1;
+                        if (device_umap) a.umap = device_umap + l * active;
                         if (stage.down) { a.a.y_scale = d.scale + u * T; a.y_scale_stride = 1; }
                     }
                     const size_t input = stage.down ? u * T * stage.in() : 0;
@@ -216,22 +227,46 @@ bool bench(const Stage& stage, const std::array<LayerWeights, N_LAYER>& weights,
     }
 
     std::vector<uint32_t> old_y(output_count), new_y(output_count);
-    Q4D_CK(cudaMemcpy(old_y.data(), output[0], output_bytes, cudaMemcpyDeviceToHost));
-    Q4D_CK(cudaMemcpy(new_y.data(), output[1], output_bytes, cudaMemcpyDeviceToHost));
-    bool match = true;
-    for (size_t i = 0; i < output_count; ++i) {
-        const int job = (i / output_stride) % n_jobs;
-        const size_t offset = i % output_stride;
-        const bool scalar = !stage.down && job == n_jobs - 1;
-        const bool written = scalar ? offset < size_t(8 * T) && offset % 8 == 0
-                                    : job / stage.matrices() < active || job / stage.matrices() == slots;
-        if (old_y[i] != new_y[i] || (old_y[i] != UNWRITTEN) != written) {
-            std::fprintf(stderr, "%s T=%d: layer %zu job %d output %zu, old=%08x new=%08x expected %s\n",
-                         stage.name, T, i / (output_stride * n_jobs), job, offset, old_y[i], new_y[i],
-                         written ? "written" : "untouched");
-            match = false;
-            break;
+    const bool masked = device_umap && plans[0].v3;
+    auto check_outputs = [&] {
+        Q4D_CK(cudaMemcpy(old_y.data(), output[0], output_bytes, cudaMemcpyDeviceToHost));
+        Q4D_CK(cudaMemcpy(new_y.data(), output[1], output_bytes, cudaMemcpyDeviceToHost));
+        for (int l = 0; l < N_LAYER; ++l) {
+            for (int job = 0; job < n_jobs; ++job) {
+                const int slot = job / stage.matrices();
+                const bool scalar = !stage.down && job == n_jobs - 1;
+                for (int t = 0; t < T; ++t) {
+                    bool written = slot < active || slot == slots;
+                    if (written && masked && slot < active) {
+                        const int32_t* routes = umap.data() + l * active + t * TOPK;
+                        written = std::find(routes, routes + TOPK, slot) != routes + TOPK;
+                    }
+                    for (int r = 0; r < stage.out(); ++r) {
+                        const size_t offset = t * stage.out() + r;
+                        const size_t i = (l * n_jobs + job) * output_stride + offset;
+                        const bool expected = scalar ? offset < size_t(8 * T) && offset % 8 == 0 : written;
+                        if (old_y[i] != new_y[i] || (old_y[i] != UNWRITTEN) != expected) {
+                            std::fprintf(stderr, "%s T=%d: layer %d job %d output %zu, old=%08x new=%08x expected %s\n",
+                                         stage.name, T, l, job, offset, old_y[i], new_y[i], expected ? "written" : "untouched");
+                            return false;
+                        }
+                    }
+                }
+            }
         }
+        return true;
+    };
+    bool match = check_outputs();
+    if (masked) {
+        // Outside timing, give one slot two hits and leave another nonnegative slot with no hits.
+        for (int l = 0; l < N_LAYER; ++l) umap[(l + 1) * active - TOPK] = umap[l * active];
+        Q4D_CK(cudaMemcpyAsync(device_umap, umap.data(), umap.size() * sizeof(int32_t), cudaMemcpyHostToDevice, st));
+        for (int v = 0; v < 2; ++v) {
+            Q4D_CK(cudaMemsetAsync(output[v], 0xff, output_bytes, st));
+            Q4D_CK(cudaGraphLaunch(graphs[v], st));
+        }
+        Q4D_CK(cudaStreamSynchronize(st));
+        match &= check_outputs();
     }
     std::printf("%-12s %d %3d %3d %11.3f %11.3f   %s\n", stage.name, T, active, slots,
                 total_us[0] / (REPLAYS * N_LAYER), total_us[1] / (REPLAYS * N_LAYER), match ? "PASS" : "FAIL");
@@ -243,6 +278,7 @@ bool bench(const Stage& stage, const std::array<LayerWeights, N_LAYER>& weights,
     Q4D_CK(cudaFree(d.qx));
     Q4D_CK(cudaFree(d.ids));
     Q4D_CK(cudaFree(d.x));
+    if (device_umap) Q4D_CK(cudaFree(device_umap));
     if (d.scale) Q4D_CK(cudaFree(d.scale));
     if (d.su) Q4D_CK(cudaFree(d.su));
     return match;
@@ -263,7 +299,7 @@ int main() {
     Q4D_CK(cudaEventCreate(&end));
     std::printf("%d layers/graph, %d timed replays, PDL %s, fused SwiGLU %s\n", N_LAYER, REPLAYS,
                 std::getenv("Q4D_NO_PDL") ? "off" : "on", moe_fuse_enabled() ? "on" : "off");
-    std::puts("stage        T exp slots old us/layer new us/layer   bitwise (T=1 uses old in both)");
+    std::puts("stage        T exp slots old us/layer new us/layer   bitwise (old: double buffer, new: configured pipeline)");
 
     bool match = true;
     for (const Stage& stage : stages) {

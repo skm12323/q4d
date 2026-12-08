@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cstdlib>
 #include "launch.cuh"
 #include "gemv.cuh"
@@ -766,6 +767,23 @@ __device__ __forceinline__ void expert_copy(void* dst, const void* src, int byte
                  :: "r"(sm_addr(dst)), "l"(src), "r"(bytes), "r"(sm_addr(bar)) : "memory");
 }
 
+template <int STAGES>
+__device__ __forceinline__ void expert_init_barriers(uint64_t* bar) {
+    if (threadIdx.x < STAGES) {
+        asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(sm_addr(bar + threadIdx.x)) : "memory");
+        asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+    }
+    __syncthreads();
+}
+
+__device__ __forceinline__ void expert_fill(uint8_t* dst, const uint8_t* src, int bytes, uint64_t* bar,
+                                            Q8_1Block* x, const Q8_1Block* qx, int xb) {
+    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
+                 :: "r"(sm_addr(bar)), "r"(bytes + xb) : "memory");
+    expert_copy(dst, src, bytes, bar);
+    if (xb) expert_copy(x, qx, xb, bar);
+}
+
 // ---- 融合用：与 kernels.cu 的 silu / block_sum / block_max / quant_warp_q8_1 / k_router 运算序列完全相同的副本
 __device__ __forceinline__ float fu_silu(float x) { return x / (1.f + expf(-x)); }
 __device__ float fu_block_sum(float v) {
@@ -843,6 +861,18 @@ __device__ void fu_router(const float* l, int* sid, float* sw) {
 // KT：路由专家的权重格式（4 = Q4_K，5 = Q5_K，6 = Q6_K）。UD 量化各层不同：gate/up 有 Q4_K/Q5_K，down 有 Q5_K/Q6_K
 __host__ __device__ constexpr int expert_rb(bool down, int kt) {
     return down ? (kt == 6 ? 420 : 352) : (kt == 5 ? 1408 : 1152);
+}
+
+constexpr int EXPERT_PIPE_STAGES = 4, EXPERT_PIPE_WARPS = 4;
+
+__host__ __device__ constexpr int expert_tile_rows(bool down, bool shared, bool pipe) {
+    if (pipe) return down ? 8 : (shared ? 2 : 4);
+    return shared ? (down ? 8 : 4) : (down ? 16 : 8);
+}
+
+__host__ __device__ constexpr int expert_tile_bytes(bool down, bool shared, int kt, bool pipe) {
+    const int rb = shared ? (down ? 16 : 64) * 34 : expert_rb(down, kt);
+    return expert_tile_rows(down, shared, pipe) * rb;
 }
 
 struct alignas(16) ExpertUpX {
@@ -965,15 +995,18 @@ __device__ __forceinline__ void dp_expert_v3(const uint8_t* row, const ExpertUpX
     }
 }
 
-template <int T, bool DOWN, bool SHARED, int KT, bool V3 = false>
+template <int T, bool DOWN, bool SHARED, int KT, bool V3 = false, bool PIPE = false>
 __device__ __forceinline__ void expert_stripe(const Gemv2Args& j, int stripe, int stripes,
-                                            uint8_t* buf, uint64_t* bar, float red[][8], int mat_override = -2) {
+                                            uint8_t* buf, uint64_t* bar, float* red, int mat_override = -2) {
     constexpr int NX = DOWN ? 16 : 64;
     constexpr int ROWS = DOWN ? 2048 : 512;
+    constexpr int WARPS = PIPE ? EXPERT_PIPE_WARPS : 8;
+    constexpr int STAGES = PIPE ? EXPERT_PIPE_STAGES : 2;
     constexpr int WPR = SHARED && !DOWN ? 2 : 1;
     constexpr int RB = SHARED ? NX * 34 : expert_rb(DOWN, KT);
-    constexpr int TILE = SHARED ? 8 / WPR : (DOWN ? 16 : 8);
-    constexpr int BYTES = TILE * RB;
+    constexpr int TILE = expert_tile_rows(DOWN, SHARED, PIPE);
+    constexpr int BYTES = expert_tile_bytes(DOWN, SHARED, KT, PIPE);
+    static_assert(BYTES % 16 == 0 && TILE % (WARPS / WPR) == 0);
     constexpr bool PACK_UP = V3 && !SHARED && !DOWN;
     constexpr bool CACHE_DOWN = V3 && !SHARED && DOWN;
     const GemvArgs& a = j.a;
@@ -997,14 +1030,29 @@ __device__ __forceinline__ void expert_stripe(const Gemv2Args& j, int stripe, in
     const int first = stripe * (ROWS / TILE) / stripes;
     const int count = (stripe + 1) * (ROWS / TILE) / stripes - first;
     const uint8_t* src = a.w.p + (size_t) mat * a.w.mat_bytes + first * BYTES;
-    auto* x = reinterpret_cast<Q8_1Block*>(buf + 2 * BYTES);
-    auto* packed = reinterpret_cast<ExpertUpX*>(buf + 2 * BYTES);
+    auto* x = reinterpret_cast<Q8_1Block*>(buf + STAGES * BYTES);
+    auto* packed = reinterpret_cast<ExpertUpX*>(x);
     ExpertLaneX cache[2][T];
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     // 融合 swiglu：在 smem 里直接生成 q8_1 输入（与 k_swiglu + quant_warp_q8_1 逐位相同），不再从全局搬 qx
     const bool fused = DOWN && j.sg;
+    const int xb = (!PACK_UP && !fused) ? T * NX * sizeof(Q8_1Block) : 0;
+    if constexpr (PIPE) {
+        if (!nh) return;
+        expert_init_barriers<STAGES>(bar);
+        const int s = threadIdx.x;
+        if (s < STAGES && s < count) {
+            expert_fill(buf + s * BYTES, src + s * BYTES, BYTES, bar + s, x, j.qx, s == 0 ? xb : 0);
+        }
+        if constexpr (PACK_UP) {
+            // Four warps pack the same eight activation superblocks as the old CTA.
+            expert_pack_up<T>(j.qx, packed, warp, lane, nh, rmap);
+            expert_pack_up<T>(j.qx, packed, warp + WARPS, lane, nh, rmap);
+            __syncthreads();
+        }
+    }
     if (DOWN && fused) {
-        for (int idx = warp; idx < T * NX; idx += 8) {
+        for (int idx = warp; idx < T * NX; idx += WARPS) {
             const int t = idx / NX, b = idx % NX;
             const int i = t * (NX * 32) + b * 32 + lane;
             const float v = fu_silu(j.sg[i]) * j.su[i];
@@ -1012,33 +1060,30 @@ __device__ __forceinline__ void expert_stripe(const Gemv2Args& j, int stripe, in
         }
         __syncthreads();
     }
-    // 先投两笔权重搬运；第一阶段同时等 qx。后续复用同一槽前所有读者都已离开。
-    for (int i = 0; i <= count; ++i) {
-        const int s = i & 1;
-        if (i < count && threadIdx.x == 0) {
-            const int xb = (!PACK_UP && i == 0 && !fused) ? T * NX * sizeof(Q8_1Block) : 0;
-            asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
-                         :: "r"(sm_addr(bar + s)), "r"(BYTES + xb) : "memory");
-            expert_copy(buf + s * BYTES, src + i * BYTES, BYTES, bar + s);
-            if (xb) expert_copy(x, j.qx, xb, bar + s);
-        }
-        if constexpr (PACK_UP) { // Pack activations while the first weight tile is in flight.
-            if (i == 0) {
-                expert_pack_up<T>(j.qx, packed, warp, lane, nh, rmap);
-                __syncthreads();
+    // The old path issues one tile ahead. The new path starts with all four slots in flight.
+    for (int tile = PIPE ? 0 : -1; tile < count; ++tile) {
+        if constexpr (!PIPE) {
+            const int next = tile + 1, s = next & 1;
+            if (next < count && threadIdx.x == 0) {
+                expert_fill(buf + s * BYTES, src + next * BYTES, BYTES, bar + s, x, j.qx, next == 0 ? xb : 0);
+            }
+            if (tile < 0) {
+                if constexpr (PACK_UP) {
+                    expert_pack_up<T>(j.qx, packed, warp, lane, nh, rmap);
+                    __syncthreads();
+                }
+                continue;
             }
         }
-        // i=1 时开始消费 tile 0，使下一笔搬运和当前计算重叠。
-        const int tile = i - 1;
-        if (tile < 0) continue;
-        const int slot = tile & 1;
+        const int slot = tile % STAGES;
         asm volatile("{ .reg .pred p; Lwait: mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1;"
-                     " @!p bra Lwait; }" :: "r"(sm_addr(bar + slot)), "r"((tile / 2) & 1) : "memory");
+                     " @!p bra Lwait; }" :: "r"(sm_addr(bar + slot)), "r"((tile / STAGES) & 1) : "memory");
         if constexpr (CACHE_DOWN) {
             if (tile == 0) expert_cache_down<T, KT>(x, lane, cache, rmap);
         }
+        float* tile_red = red + (PIPE ? slot * T * WARPS : 0);
 #pragma unroll 1
-        for (int base = 0; base < TILE; base += 8 / WPR) {
+        for (int base = 0; base < TILE; base += WARPS / WPR) {
             const int r = base + warp / WPR;
             const uint8_t* row = buf + slot * BYTES + r * RB;
             float sum[T] = {};
@@ -1050,7 +1095,7 @@ __device__ __forceinline__ void expert_stripe(const Gemv2Args& j, int stripe, in
             for (int t = 0; t < T; ++t) {
                 sum[t] = warp_sum(sum[t]);
                 if constexpr (WPR == 2) {
-                    if (lane == 0) red[t][warp] = sum[t];
+                    if (lane == 0) tile_red[t * WARPS + warp] = sum[t];
                 }
             }
             if constexpr (WPR == 2) __syncthreads();
@@ -1060,38 +1105,47 @@ __device__ __forceinline__ void expert_stripe(const Gemv2Args& j, int stripe, in
                     if (t >= nh) break;
                     const int tr = rmap[t];   // 压缩下标 -> 原行号
                     float v = sum[t];
-                    if constexpr (WPR == 2) v += red[t][warp + 1];
+                    if constexpr (WPR == 2) v += tile_red[t * WARPS + warp + 1];
                     if (a.y_scale) v = __fmul_rn(v, a.y_scale[tr * j.y_scale_stride + a.y_scale_idx]);
                     a.y[tr * (j.y_stride ? j.y_stride : ROWS) + (first + tile) * TILE + r] = v;
                 }
             }
         }
-        if (tile + 1 < count) {
+        const int next = tile + (PIPE ? STAGES : 1);
+        if (next < count) {
+            // All consumers must leave a slot before the async proxy can overwrite it.
             asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
             __syncthreads();
+            if constexpr (PIPE) {
+                if (threadIdx.x == 0) expert_fill(buf + slot * BYTES, src + next * BYTES, BYTES, bar + slot, x, j.qx, 0);
+            }
         }
     }
 }
 
 // Q5_K down keeps 12 activation registers per token live across tile iterations.
-template <int T, bool DOWN, int KT, bool V3 = false>
-__global__ void __launch_bounds__(256, (V3 && DOWN && KT == 5 && T == 4) ? 3 : 4)
+template <int T, bool DOWN, int KT, bool V3 = false, bool PIPE = false>
+__global__ void __launch_bounds__(PIPE ? 32 * EXPERT_PIPE_WARPS : 256,
+                                 PIPE ? (DOWN ? 5 : 4) : (V3 && DOWN && KT == 5 && T == 4 ? 3 : 4))
 k_expert_gemv(ExpertGemvPlan p, const Gemv2Args* jobs) {
+    constexpr int WARPS = PIPE ? EXPERT_PIPE_WARPS : 8;
+    constexpr int STAGES = PIPE ? EXPERT_PIPE_STAGES : 2;
     extern __shared__ __align__(128) uint8_t buf[];
-    __shared__ uint64_t bar[2];
-    __shared__ float red[T][8];
-    const int kblocks = p.routed * p.stripes, dense_stripes = 2 * p.stripes;
+    __shared__ uint64_t bar[STAGES];
+    __shared__ float red[(PIPE ? STAGES : 1) * T * WARPS];
+    const int kblocks = p.routed * p.stripes, dense_stripes = (PIPE && DOWN ? 1 : 2) * p.stripes;
+    const int dense_blocks = p.shared * dense_stripes;
     const int block = blockIdx.x;
-    const bool routed = block < kblocks;
-    const int job = routed ? block / p.stripes : p.routed + (block - kblocks) / dense_stripes;
-    const Gemv2Args& j = jobs[job];
-    if (threadIdx.x < 2) {
-        asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(sm_addr(bar + threadIdx.x)) : "memory");
-        asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
-    }
-    __syncthreads();
+    // Put the scalar and shared jobs ahead of the union's potentially empty tail.
+    const int dense_block = PIPE ? block - p.scalar : block - kblocks;
+    const int routed_block = PIPE ? dense_block - dense_blocks : block;
+    const bool routed = (unsigned) routed_block < (unsigned) kblocks;
+    const bool dense = (unsigned) dense_block < (unsigned) dense_blocks;
+    const int job = routed ? routed_block / p.stripes : p.routed + (dense ? dense_block / dense_stripes : p.shared);
+    if constexpr (!PIPE) expert_init_barriers<STAGES>(bar);
     pdl_sync();
-    if constexpr (!DOWN && T == 1) {
+    const Gemv2Args& j = jobs[job];
+    if constexpr (!PIPE && !DOWN && T == 1) {
         if (p.rl && routed) {   // 融合路由：每个路由 CTA 自算 top-8；块 0 写回供 down / combine 用
             __shared__ int sid[8]; __shared__ float sw[8];
             fu_router(p.rl, sid, sw);
@@ -1101,9 +1155,9 @@ k_expert_gemv(ExpertGemvPlan p, const Gemv2Args* jobs) {
         }
     }
     if (routed) {
-        expert_stripe<T, DOWN, false, KT, V3>(j, block % p.stripes, p.stripes, buf, bar, red);
-    } else if (job < p.routed + p.shared) {
-        expert_stripe<T, DOWN, true, KT>(j, (block - kblocks) % dense_stripes, dense_stripes, buf, bar, red);
+        expert_stripe<T, DOWN, false, KT, V3, PIPE>(j, routed_block % p.stripes, p.stripes, buf, bar, red);
+    } else if (dense) {
+        expert_stripe<T, DOWN, true, KT, false, PIPE>(j, dense_block % dense_stripes, dense_stripes, buf, bar, red);
     } else {
         // gate_inp_sh：沿用两个 warp 的 FP32 点积和归约。
         const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
@@ -1112,13 +1166,13 @@ k_expert_gemv(ExpertGemvPlan p, const Gemv2Args* jobs) {
             for (int t = 0; t < T; ++t) {
                 float v = row_dot_float(j.a.w.p, WType::F32, 2048, j.a.x + t * 2048, lane, warp, 2);
                 v = warp_sum(v);
-                if (!lane) red[t][warp] = v;
+                if (!lane) red[t * WARPS + warp] = v;
             }
         }
         __syncthreads();
         if (!threadIdx.x) {
 #pragma unroll
-            for (int t = 0; t < T; ++t) j.a.y[t * (j.y_stride ? j.y_stride : 1)] = red[t][0] + red[t][1];
+            for (int t = 0; t < T; ++t) j.a.y[t * (j.y_stride ? j.y_stride : 1)] = red[t * WARPS] + red[t * WARPS + 1];
         }
     }
 }
@@ -1140,6 +1194,11 @@ void launch_gemv2(const Gemv2Args& single, const Gemv2Args* jobs, int n_jobs, in
 }
 
 }  // namespace
+
+static float expert_smul() {
+    static const float smul = [] { const char* e = std::getenv("Q4D_EXPERT_SMUL"); return e ? (float) std::atof(e) : 0.f; }();
+    return smul;
+}
 
 ExpertGemvPlan make_expert_gemv_plan(const Gemv2Args* jobs, int n_jobs) {
     // 默认开启（2026-12-05 实测逐位相同且更快）；Q4D_EXPERT_GEMV=0 退回旧 gemv2_batch
@@ -1183,12 +1242,14 @@ ExpertGemvPlan make_expert_gemv_plan(const Gemv2Args* jobs, int n_jobs) {
     int device, sms;
     Q4D_CK(cudaGetDevice(&device));
     Q4D_CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device));
+    static const bool pipe = [] { const char* e = std::getenv("Q4D_EXPERT_PIPE"); return !e || e[0] != '0'; }();
+    if (pipe) p.pipe_sms = sms;
     // 并集常有空槽，按至多 16 个活跃专家估算网格；每槽至少留一条流水。
     const int cap = p.down ? 16 : 32;
     // 验证（并集表 ≥ 16 槽）按上限估算，保持按 T 裁剪任务表之前的条带数（实测更多更小的条带在 T=2 时慢约 60 µs）
     const int units = (p.routed >= 16 ? cap : (p.routed < cap ? p.routed : cap)) + 2 * p.shared;
     // 验证（并集表 ≥ 16 槽）条带数加倍：每个 SM 更多块、更多在途读取。实测验证 T=2/3/4 分别 −83/−150/−240 µs；T=1 解码无变化，保持 1 倍。
-    static const float smul_env = [] { const char* e = std::getenv("Q4D_EXPERT_SMUL"); return e ? (float) std::atof(e) : 0.f; }();
+    const float smul_env = expert_smul();
     const float smul = smul_env > 0.f ? smul_env : (p.routed >= 16 ? 2.f : 1.f);
     const int stripes = (int) (smul * ((2 * sms + units / 2) / units));
     const int tiles = p.down ? 128 : 64;
@@ -1203,19 +1264,42 @@ void expert_plan_set_router(ExpertGemvPlan& p, const float* rl, int32_t* ids, fl
     p.rl = rl; p.ids_out = ids; p.rw_out = rw;
 }
 
-template <int T>
-static void launch_expert(ExpertGemvPlan p, const Gemv2Args* jobs, cudaStream_t st) {
-    const int blocks = p.stripes * (p.routed + 2 * p.shared) + p.scalar;
-    const int bytes = 2 * (p.down ? 16 : 8) * expert_rb(p.down, p.kt) + T * (p.down ? 16 : 64) * sizeof(Q8_1Block);
-    auto k = p.down ? (p.kt == 6 ? k_expert_gemv<T, true, 6> : k_expert_gemv<T, true, 5>)
-                    : (p.kt == 5 ? k_expert_gemv<T, false, 5> : k_expert_gemv<T, false, 4>);
+template <int T, bool PIPE>
+static void launch_expert_impl(ExpertGemvPlan p, const Gemv2Args* jobs, cudaStream_t st) {
+    constexpr int stages = PIPE ? EXPERT_PIPE_STAGES : 2;
+    const int dense_multiplier = PIPE && p.down ? 1 : 2;
+    const int routed_bytes = expert_tile_bytes(p.down, false, p.kt, PIPE);
+    const int tile_bytes = p.shared ? std::max(routed_bytes, expert_tile_bytes(p.down, true, p.kt, PIPE)) : routed_bytes;
+    const int bytes = stages * tile_bytes + T * (p.down ? 16 : 64) * sizeof(Q8_1Block);
+    if constexpr (PIPE) {
+        // Allow for empty union slots. Start near a resident wave on SM120 (100 KiB/SM),
+        // leaving room for static shared memory and allocation rounding.
+        const int units = std::min(p.routed, (p.down ? 1 : 2) * TOPK * std::min(T, 2)) + dense_multiplier * p.shared;
+        const int resident = std::min(4, (100 * 1024) / (bytes + 1024));
+        const int tiles = (p.down ? 2048 : 512) / expert_tile_rows(p.down, false, true);
+        const float smul = expert_smul();
+        const int stripes = (p.pipe_sms * resident - p.scalar) / units;
+        p.stripes = std::clamp(smul > 0.f ? (int) (smul * stripes) : stripes, 1, tiles);
+    }
+    const int blocks = p.stripes * (p.routed + dense_multiplier * p.shared) + p.scalar;
+    auto k = p.down ? (p.kt == 6 ? k_expert_gemv<T, true, 6, false, PIPE> : k_expert_gemv<T, true, 5, false, PIPE>)
+                    : (p.kt == 5 ? k_expert_gemv<T, false, 5, false, PIPE> : k_expert_gemv<T, false, 4, false, PIPE>);
     if constexpr (T >= 2 && T <= 4) {
         if (p.v3) {
-            k = p.down ? (p.kt == 6 ? k_expert_gemv<T, true, 6, true> : k_expert_gemv<T, true, 5, true>)
-                       : (p.kt == 5 ? k_expert_gemv<T, false, 5, true> : k_expert_gemv<T, false, 4, true>);
+            k = p.down ? (p.kt == 6 ? k_expert_gemv<T, true, 6, true, PIPE> : k_expert_gemv<T, true, 5, true, PIPE>)
+                       : (p.kt == 5 ? k_expert_gemv<T, false, 5, true, PIPE> : k_expert_gemv<T, false, 4, true, PIPE>);
         }
     }
-    q4d_launch(k, blocks, 256, bytes, st, p, jobs);
+    q4d_launch(k, blocks, PIPE ? 32 * EXPERT_PIPE_WARPS : 256, bytes, st, p, jobs);
+}
+
+template <int T>
+static void launch_expert(ExpertGemvPlan p, const Gemv2Args* jobs, cudaStream_t st) {
+    if constexpr (T <= 4) {
+        // The fused router uses one thread per expert and needs the 256-thread CTA.
+        if (p.pipe_sms && !p.rl) return launch_expert_impl<T, true>(p, jobs, st);
+    }
+    launch_expert_impl<T, false>(p, jobs, st);
 }
 
 void gemv2_expert_batch(ExpertGemvPlan plan, const Gemv2Args* jobs, int n_jobs, int blocks,
