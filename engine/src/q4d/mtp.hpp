@@ -7,10 +7,13 @@
 // 可选草稿子词表：头只算子词表的行（打包的 Q6_K），argmax 后映射回词表 id。草稿只影响接受率，不影响输出正确性。
 #include "model.hpp"
 #include "gemv.hpp"
+#include <memory>
 #include <string>
 #include <vector>
 
 namespace q4d {
+
+struct HcRows;
 
 class Mtp {
 public:
@@ -33,7 +36,14 @@ private:
     const int32_t* dev_tok_in_ = nullptr; const float* dev_h_in_ = nullptr; int32_t* dev_tok_out_ = nullptr;
     float* dev_prob_out_ = nullptr;   // 非空时写草稿 top-1 概率（测量用）
     void forward(bool with_head);
-    bool hc_mix(const HcW& hw, bool head, int slot);   // 返回 true 表示 q_mix_ 已由 up_mix 写好
+    void forward_head(const float* xw, const float* ss);
+    bool hc_mix(const HcW& hw, int slot);   // 返回 true 表示 q_mix_ 已由 up_mix 写好
+    bool hc_mix(const WView& dn, const WView& up, const float* xw, const float* ss,
+                float* P, float* v, float* mixed, Q8_1Block* qm, const HcRows& ro);
+    void alloc_merge();
+    void forward_merge(int rows, const int32_t* draft, const int32_t* next, const float* h);
+    struct MergeBuffers;
+    std::unique_ptr<MergeBuffers> merge_;
     const ModelW& w_;
     MtpW m_;   // 值拷贝：HC 矩阵在构造时换成 Q8_0 版本（P3a）
     int max_ctx_;

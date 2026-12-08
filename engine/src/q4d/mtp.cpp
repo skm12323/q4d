@@ -5,14 +5,41 @@
 #include "qsa_idx.cuh"
 #include "spec_kernels.cuh"
 #include "ggml.h"
+#include <algorithm>
 #include <cstring>
+#include <utility>
 #include <vector>
 
 namespace q4d {
 
 namespace {
 float* dz(size_t n) { float* p; Q4D_CK(cudaMalloc(&p, n * 4)); Q4D_CK(cudaMemset(p, 0, n * 4)); return p; }
+constexpr int SR = HC * N_EMBD, SX = 2 * SR, SP = HC * 512, SV = 512;
+constexpr int SO = N_HEAD * HEAD_DIM, SK = N_HEAD_KV * HEAD_DIM, SI = IDX_HEADS * IDX_DIM;
 }
+
+struct Mtp::MergeBuffers {
+    float *e, *X, *R, *xw, *ss, *P, *v, *mixed, *y;
+    float *qg, *k, *vv, *kraw, *qraw, *qi, *score, *qn, *agate, *o;
+    float *rl, *rw, *shg, *ye;
+    float *ge, *ue, *he, *yd, *uw;
+    int32_t *cells, *ncells, *ids, *uids, *umap;
+    Q8_1Block *qX, *qmix, *qo, *qhe;
+    B2 attn;
+    Gemv2Args out;
+    std::vector<B2> gu, down;
+    std::vector<void*> allocations;
+
+    template <class T> T* alloc(size_t n) {
+        T* p;
+        Q4D_CK(cudaMalloc(&p, n * sizeof(T)));
+        allocations.push_back(p);
+        return p;
+    }
+    ~MergeBuffers() {
+        for (void* p : allocations) cudaFree(p);
+    }
+};
 
 namespace {
 // P3a：把 MTP 的 HC 矩阵（GGUF 里是 Q5_K）转成 Q8_0，以便走主模型的两段 HC 路径（split / up_mix 只支持 Q8_0）。
@@ -106,6 +133,69 @@ void Mtp::build_batches() {
     b_head_ = make_b2({J(w_.output, d_mixed_, q_mix_, d_logits_)});
 }
 
+void Mtp::alloc_merge() {
+    if (merge_) return;
+    constexpr int max_rows = RECUR_SLOTS - 1;
+    auto& b = *(merge_ = std::make_unique<MergeBuffers>());
+    auto f = [&](size_t stride) { return b.alloc<float>(max_rows * stride); };
+    auto i = [&](size_t stride) { return b.alloc<int32_t>(max_rows * stride); };
+    auto q = [&](size_t stride) { return b.alloc<Q8_1Block>(max_rows * stride / 32); };
+    b.e = f(N_EMBD); b.X = f(SX); b.R = f(SR); b.xw = f(SR); b.ss = f(32); b.P = f(SP); b.v = f(SV);
+    b.mixed = f(N_EMBD); b.y = f(N_EMBD);
+    b.qg = f(2 * SO); b.k = f(SK); b.vv = f(SK); b.kraw = f(IDX_DIM); b.qraw = f(SI);
+    b.qi = f(SI); b.score = f(IDX_MAX_POOLS); b.qn = f(SO); b.agate = f(SO); b.o = f(SO);
+    b.cells = i(IDX_CELL_STRIDE); b.ncells = i(IDX_COUNT_STRIDE);
+    b.rl = f(N_EXPERT); b.ids = i(TOPK); b.rw = f(TOPK); b.shg = f(1);
+    b.ye = b.alloc<float>((TOPK + max_rows) * N_EMBD); // hc_combine_ss 仍从 ye[TOPK] 取共享专家
+    const int umax = max_rows * TOPK;
+    b.uids = b.alloc<int32_t>(umax); b.umap = i(TOPK); b.uw = f(umax);
+    b.ge = f((umax + 1) * FF_EXP); b.ue = f((umax + 1) * FF_EXP); b.he = f((umax + 1) * FF_EXP);
+    // swiglu 也覆盖未使用的并集槽，给首次读取的槽一个初值。
+    Q4D_CK(cudaMemset(b.ge, 0, (size_t) max_rows * (umax + 1) * FF_EXP * sizeof(float)));
+    Q4D_CK(cudaMemset(b.ue, 0, (size_t) max_rows * (umax + 1) * FF_EXP * sizeof(float)));
+    b.yd = f(umax * N_EMBD);
+    b.qX = q(SX); b.qmix = q(N_EMBD); b.qo = q(SO); b.qhe = q((umax + 1) * FF_EXP);
+
+    const LayerW& L = m_.L;
+    auto job = [](const WView& w, const float* x, const Q8_1Block* qx, float* y, size_t ys) {
+        Gemv2Args j; j.a.w = w; j.a.x = x; j.qx = qx; j.a.y = y; j.y_stride = ys; return j;
+    };
+    auto mix_job = [&](const WView& w, float* y, size_t ys) { return job(w, b.mixed, b.qmix, y, ys); };
+    b.attn = make_b2({mix_job(L.attn_q, b.qg, 2 * SO), mix_job(L.attn_k, b.k, SK), mix_job(L.attn_v, b.vv, SK),
+                      mix_job(L.idx_k, b.kraw, IDX_DIM), mix_job(L.idx_q, b.qraw, SI)});
+    b.allocations.push_back(b.attn.d);
+    b.out = job(L.attn_out, b.o, b.qo, b.y, N_EMBD);
+
+    b.gu.resize(max_rows + 1);
+    b.down.resize(max_rows + 1);
+    for (int rows = 2; rows <= max_rows; ++rows) {
+        const int slots = rows * TOPK;
+        std::vector<Gemv2Args> gu, down;
+        for (int u = 0; u <= slots; ++u) {
+            const bool shared = u == slots;
+            const size_t off = (size_t) u * rows * FF_EXP;
+            auto g = mix_job(shared ? L.gate_sh : L.gate_exps, b.ge + off, FF_EXP);
+            auto up = mix_job(shared ? L.up_sh : L.up_exps, b.ue + off, FF_EXP);
+            auto d = job(shared ? L.down_sh : L.down_exps, b.he + off, b.qhe + off / 32,
+                         shared ? b.ye + TOPK * N_EMBD : b.yd + (size_t) u * rows * N_EMBD, N_EMBD);
+            if (!shared) {
+                g.a.mat_ids = up.a.mat_ids = d.a.mat_ids = b.uids;
+                g.a.mat_slot = up.a.mat_slot = d.a.mat_slot = u;
+                g.skip_neg = up.skip_neg = d.skip_neg = 1;
+                d.a.y_scale = b.uw + u * rows;
+                d.y_scale_stride = 1;
+            }
+            if (moe_fuse_enabled()) { d.sg = b.ge + off; d.su = b.ue + off; }
+            gu.push_back(g); gu.push_back(up); down.push_back(d);
+        }
+        gu.push_back(mix_job(L.gate_inp_sh, b.shg, 1));
+        b.gu[rows] = make_b2(std::move(gu));
+        b.down[rows] = make_b2(std::move(down));
+        b.allocations.push_back(b.gu[rows].d);
+        b.allocations.push_back(b.down[rows].d);
+    }
+}
+
 void Mtp::set_subvocab(const std::vector<int32_t>& ids) {
     if (g_head_) { std::fprintf(stderr, "q4d: set_subvocab after head graph capture\n"); std::abort(); }
     if (ids.empty()) return;
@@ -134,23 +224,46 @@ void Mtp::set_pos(int pos) {
 }
 
 // 通用 HC_MIX：xw/ss 已由上一步写好；head 时用独立的 down（无 inject）
-bool Mtp::hc_mix(const HcW& hw, bool head, int slot) {
-    float* ss = d_ss_ + slot * 32;
-    const WView& dn = head ? hw.down : hw.down_inject;
+bool Mtp::hc_mix(const HcW& hw, int slot) {
+    return hc_mix(hw.down_inject, hw.up, d_xw_, d_ss_ + slot * 32, d_P_, d_v_, d_mixed_, q_mix_, HcRows{});
+}
+
+bool Mtp::hc_mix(const WView& dn, const WView& up, const float* xw, const float* ss,
+                 float* P, float* v, float* mixed, Q8_1Block* qm, const HcRows& ro) {
     static const bool old = std::getenv("Q4D_MTP_HC_OLD") != nullptr;
-    if (!old && dn.type == WType::Q8_0 && hw.up.type == WType::Q8_0) {
+    if (!old && dn.type == WType::Q8_0 && up.type == WType::Q8_0) {
         // P3a：与主模型相同的两段路径（split 内按路乘 RMS 缩放 -> up_mix 算 lo/up/混合并直接量化成 q8_1）
-        GemvArgs a; a.w = dn; a.x = d_xw_; a.x3 = ss; a.xmode = XM_HCNORM; a.y = d_v_;
-        gemv_hc_split(a, d_P_, st_);
-        hc_up_mix(hw.up, d_P_, dn.out, ss, d_xw_, d_mixed_, d_v_, st_, q_mix_);
-        return true;   // q_mix_ 已写好
+        GemvArgs a; a.w = dn; a.x = xw; a.x3 = ss; a.xmode = XM_HCNORM; a.y = v;
+        gemv_hc_split(a, P, st_, ro.n, ro.xw, ro.P);
+        hc_up_mix(up, P, dn.out, ss, xw, mixed, v, st_, qm, ro);
+        return true;
     }
-    hc_xn(d_xw_, ss, d_xn_, st_);
-    GemvArgs a; a.w = head ? hw.down : hw.down_inject; a.x = d_xn_; a.y = d_v_; gemv(a, st_);
-    hc_lo(d_v_, HC_LR, d_lo_, nullptr, st_);
-    GemvArgs b; b.w = hw.up; b.x = d_lo_; b.y = d_gate_; gemv(b, st_);
-    hc_mix_out_ss(d_xw_, ss, d_gate_, d_mixed_, st_);
+    for (int r = 0; r < ro.n; ++r) {
+        const float* xr = xw + r * ro.xw;
+        const float* sr = ss + r * ro.ss;
+        float* vr = v + r * ro.v;
+        hc_xn(xr, sr, d_xn_, st_);
+        GemvArgs a; a.w = dn; a.x = d_xn_; a.y = vr; gemv(a, st_);
+        hc_lo(vr, HC_LR, d_lo_, nullptr, st_);
+        GemvArgs b; b.w = up; b.x = d_lo_; b.y = d_gate_; gemv(b, st_);
+        hc_mix_out_ss(xr, sr, d_gate_, mixed + r * ro.mixed, st_);
+    }
     return false;
+}
+
+void Mtp::forward_head(const float* xw, const float* ss) {
+    if (!hc_mix(m_.head_down, m_.head_up, xw, ss, d_P_, d_v_, d_mixed_, q_mix_, HcRows{}))
+        gemv2_quantize(d_mixed_, q_mix_, N_EMBD, 1, st_);
+    run_b2(b_head_, 1);
+    if (dev_mode_ && !std::getenv("Q4D_MTP_OLD_ARGMAX")) {
+        argmax_prob(d_logits_, n_head_, d_tv_, d_ti_, d_ts_, d_subids_, d_tok_, dev_tok_out_, dev_prob_out_, st_);
+    } else {
+        argmax(d_logits_, n_head_, d_tok_, d_tv_, d_ti_, st_);
+        if (d_subids_) remap_index(d_tok_, d_subids_, st_);
+        if (dev_mode_ && dev_prob_out_) top1_prob(d_logits_, n_head_, dev_prob_out_, st_);
+        if (dev_mode_) copy_i32(dev_tok_out_, d_tok_, st_);
+        else Q4D_CK(cudaMemcpyAsync(h_tok_, d_tok_, 4, cudaMemcpyDeviceToHost, st_));
+    }
 }
 
 void Mtp::forward(bool with_head) {
@@ -166,7 +279,7 @@ void Mtp::forward(bool with_head) {
     run_b2(b_eh_, HC);   // eh_proj 逐路：4096 -> 2048，4 路当 4 列
     hc_ss(d_R_, d_ss_, L.hc_attn.norm, d_xw_, st_);
     // QSA（base 为空，全部在自有缓存里）
-    if (!hc_mix(L.hc_attn, false, 0)) gemv2_quantize(d_mixed_, q_mix_, N_EMBD, 1, st_);
+    if (!hc_mix(L.hc_attn, 0)) gemv2_quantize(d_mixed_, q_mix_, N_EMBD, 1, st_);
     run_b2(b_attn_, 1);
     idx_prep(d_kraw_, d_qraw_, L.idx_q_norm, L.idx_k_norm, d_posn_, nullptr, 0, idx_, d_qi_, st_);
     idx_score(d_qi_, d_posn_, nullptr, 0, idx_, max_ctx_ / KPOOL, d_score_, st_);
@@ -175,7 +288,7 @@ void Mtp::forward(bool with_head) {
     qsa_attn(d_qn_, nullptr, nullptr, 0, kv_k_, kv_v_, d_cells_, d_ncells_, d_agate_, d_o_, st_, nullptr, q_o_);
     run_b2(b_out_, 1);
     hc_combine_ss(d_R_, d_y_, nullptr, nullptr, d_v_, d_ss_ + 32, L.hc_ffn.norm, d_xw_, st_);
-    const bool qm_ffn = hc_mix(L.hc_ffn, false, 1);
+    const bool qm_ffn = hc_mix(L.hc_ffn, 1);
     // MoE
     { GemvArgs a; a.w = L.gate_inp; a.x = d_mixed_; a.y = d_rl_; gemv(a, st_); }
     if (!b_gu_.plan.rl) router_top8(d_rl_, d_ids_, d_rw_, st_);   // 融合时在 gate/up 专家 kernel 里做
@@ -184,21 +297,69 @@ void Mtp::forward(bool with_head) {
     if (!b_down_.plan.fuse_swiglu) swiglu(d_ge_, d_ue_, d_he_, (TOPK + 1) * FF_EXP, st_, q_he_);
     run_b2(b_down_, 1);
     hc_combine_ss(d_R_, nullptr, d_ye_, d_shg_, d_v_, d_ss_ + 64, m_.head_norm, d_xw_, st_);
-    if (with_head) {
-        HcW hh; hh.norm = m_.head_norm; hh.down = m_.head_down; hh.up = m_.head_up;
-        if (!hc_mix(hh, true, 2)) gemv2_quantize(d_mixed_, q_mix_, N_EMBD, 1, st_);
-        run_b2(b_head_, 1);
-        if (dev_mode_ && !std::getenv("Q4D_MTP_OLD_ARGMAX")) {   // argmax + 映射 + 写出 + 概率合成两个 kernel
-            argmax_prob(d_logits_, n_head_, d_tv_, d_ti_, d_ts_, d_subids_, d_tok_, dev_tok_out_, dev_prob_out_, st_);
-        } else {
-            argmax(d_logits_, n_head_, d_tok_, d_tv_, d_ti_, st_);
-            if (d_subids_) remap_index(d_tok_, d_subids_, st_);
-            if (dev_mode_ && dev_prob_out_) top1_prob(d_logits_, n_head_, dev_prob_out_, st_);
-            if (dev_mode_) copy_i32(dev_tok_out_, d_tok_, st_);
-            else Q4D_CK(cudaMemcpyAsync(h_tok_, d_tok_, 4, cudaMemcpyDeviceToHost, st_));
-        }
-    }
+    if (with_head) forward_head(d_xw_, d_ss_ + 64);
     advance_pos(d_posn_, st_);
+}
+
+void Mtp::forward_merge(int rows, const int32_t* draft, const int32_t* next, const float* h) {
+    auto& b = *merge_;
+    const LayerW& L = m_.L;
+    // Read all old draft tokens before forward_head writes draft[0] for the next round.
+    embed_iq4nl_rows(tok_embd_dev_, tok_row_bytes_, draft, rows, N_EMBD, b.e, st_, next);
+    mtp_input(b.e, h, m_.enorm, m_.hnorm, b.X, st_, rows);
+    // eh_proj treats each HC route as a column. GEMV2 can take up to eight columns per launch.
+    constexpr int rows_per_eh = 8 / HC;
+    for (int r = 0; r < rows; r += rows_per_eh) {
+        const int cols = HC * std::min(rows_per_eh, rows - r);
+        Gemv2Args eh; eh.a.w = m_.eh_proj; eh.a.x = b.X + r * SX; eh.qx = b.qX + r * (SX / 32);
+        eh.a.y = b.R + r * SR; eh.y_stride = N_EMBD;
+        gemv2_quantize(eh.a.x, b.qX + r * (SX / 32), 2 * N_EMBD, cols, st_);
+        gemv2(eh, cols, st_);
+    }
+    hc_ss(b.R, b.ss, L.hc_attn.norm, b.xw, st_, rows);
+    HcRows ro;
+    ro.n = rows; ro.R = ro.xw = SR; ro.P = SP; ro.ss = 32; ro.v = SV;
+    ro.mixed = ro.y = ro.ye = N_EMBD; ro.qm = N_EMBD / 32; ro.shg = 1;
+    if (!hc_mix(L.hc_attn.down_inject, L.hc_attn.up, b.xw, b.ss, b.P, b.v, b.mixed, b.qmix, ro))
+        gemv2_quantize(b.mixed, b.qmix, N_EMBD, rows, st_);
+    gemv2_batch(b.attn.d, b.attn.n, b.attn.total, rows, st_);
+
+    // Empty base. Each row selects cells using pos + r, including earlier writes from this batch.
+    idx_prep(b.kraw, b.qraw, L.idx_q_norm, L.idx_k_norm, d_posn_, nullptr, 0, idx_, b.qi, st_, rows);
+    idx_score(b.qi, d_posn_, nullptr, 0, idx_, max_ctx_ / KPOOL, b.score, st_, rows);
+    idx_select(b.score, d_posn_, b.cells, b.ncells, st_, rows);
+    qsa_prep(b.qg, b.k, b.vv, L.q_norm, L.k_norm, d_posn_, b.qn, b.agate, kv_k_, kv_v_, st_, nullptr, rows);
+    qsa_attn(b.qn, nullptr, nullptr, 0, kv_k_, kv_v_, b.cells, b.ncells, b.agate, b.o, st_, nullptr, b.qo, rows);
+    gemv2(b.out, rows, st_);
+    hc_combine_ss(b.R, b.y, nullptr, nullptr, b.v, b.ss, L.hc_ffn.norm, b.xw, st_, ro);
+    const bool qm_ffn = hc_mix(L.hc_ffn.down_inject, L.hc_ffn.up, b.xw, b.ss, b.P, b.v, b.mixed, b.qmix, ro);
+
+    const int slots = rows * TOPK;
+    if (L.gate_inp.type == WType::F32 && !std::getenv("Q4D_NO_GATE_ROUTER")) {
+        gate_router(L.gate_inp, b.mixed, N_EMBD, b.rl, b.ids, b.rw, rows, rows, slots, b.uids, b.umap, b.uw, st_);
+    } else {
+        GemvArgs g; g.w = L.gate_inp; g.x = b.mixed; g.y = b.rl;
+        if (gemv_emulate_q8() && L.gate_inp.type != WType::F32) {
+            for (int r = 0; r < rows; ++r) {
+                g.x = b.mixed + r * N_EMBD; g.y = b.rl + r * N_EXPERT; gemv(g, st_);
+            }
+        } else {
+            gemv_rows(g, rows, N_EMBD, N_EXPERT, st_);
+        }
+        router_union(b.rl, b.ids, b.rw, rows, rows, slots, b.uids, b.umap, b.uw, st_);
+    }
+    if (!qm_ffn) gemv2_quantize(b.mixed, b.qmix, N_EMBD, rows, st_);
+    run_b2(b.gu[rows], rows);
+    if (!b.down[rows].plan.fuse_swiglu)
+        swiglu(b.ge, b.ue, b.he, (slots + 1) * rows * FF_EXP, st_, b.qhe);
+    run_b2(b.down[rows], rows);
+    ro.umap = b.umap; ro.yd = b.yd; ro.vmax = rows;
+    hc_combine_ss(b.R, nullptr, b.ye, b.shg, b.v, b.ss, m_.head_norm, b.xw, st_, ro);
+
+    const int last = rows - 1;
+    Q4D_CK(cudaMemcpyAsync(d_R_, b.R + last * SR, SR * sizeof(float), cudaMemcpyDeviceToDevice, st_));
+    forward_head(b.xw + last * SR, b.ss + last * 32);
+    advance_pos(d_posn_, st_, false, rows);
 }
 
 int32_t Mtp::step(int32_t token, const float* h_dev, bool with_head) {

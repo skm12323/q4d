@@ -7,7 +7,7 @@ namespace q4d {
 // IQ4_NL 行（GGUF 原样字节，每 32 元素 18B）-> float，与 ggml dequantize_row_iq4_nl 逐位一致
 // out[i][0..n_embd) = row(tokens[i])
 void embed_iq4nl_rows(const uint8_t* table, size_t row_bytes, const int32_t* tokens, int n, int n_embd, float* out,
-                      cudaStream_t st);
+                      cudaStream_t st, const int32_t* last_token = nullptr);
 
 struct PleParams {
     const uint8_t* table = nullptr;   // 设备可访问指针（映射的主机内存）
@@ -46,7 +46,7 @@ void build_vtok(int32_t* dst, const int32_t* x, const int32_t* draft, int D, cud
 void copy_i32(int32_t* dst, const int32_t* src, cudaStream_t st);
 // 条件节点控制（CUDA graph IF/WHILE）：h[i] = (*a >= i+1)，i < n
 // M4 P2b 自适应深度
-void adapt_reset(int32_t* draft, float* probs, int D, int32_t* deff, cudaStream_t st);
+void adapt_reset(int32_t* draft, float* probs, int D, int32_t* deff, bool keep_first, cudaStream_t st);
 void set_draft_cond(cudaGraphConditionalHandle h, const float* probs, float td, int k, int32_t* deff, cudaStream_t st);
 void set_verify_conds(const cudaGraphConditionalHandle* h, int n, int32_t* deff, const float* probs, float tv, int32_t* draft,
                       cudaStream_t st);
@@ -54,9 +54,13 @@ void set_catchup_conds(const cudaGraphConditionalHandle* h, int n, const int32_t
 // WHILE 继续条件：!stop && ++ncyc < cap && pos_n[1] + step <= tail_cap && pos_n[0] + step <= ctx_cap
 void set_loop_cond(cudaGraphConditionalHandle h, const int32_t* stop, int32_t* ncyc, int cap, const int32_t* pos_n, int step,
                    int tail_cap, int ctx_cap, cudaStream_t st);
+// Select the IF for a + 1 rows when the WHILE continues. Set MTP's position to pos_n[0] - a even on exit.
+void set_merge_conds(const cudaGraphConditionalHandle* h, int n, const int32_t* a, int32_t* mtp_pos,
+                     cudaGraphConditionalHandle loop, const int32_t* stop, int32_t* ncyc, int cap, const int32_t* pos_n,
+                     int tail_cap, int ctx_cap, cudaStream_t st);
 
 // ---- 测量（Q4D_SPEC_LOG）：GPU globaltimer 时间戳、MTP 草稿 top-1 概率、每轮日志
-void stamp(uint64_t* buf, const int32_t* cyc, int slot, int nslots, int cap, cudaStream_t st);
+void stamp(uint64_t* buf, const int32_t* cyc, int slot, int nslots, int cap, cudaStream_t st, bool prev_cycle = false);
 // out = softmax(logits[0..n))[argmax] = 1 / Σ exp(x - max)
 void top1_prob(const float* logits, int n, float* out, cudaStream_t st);
 // logbuf[(cyc%cap)*(1+D)] = a, 之后 D 个草稿概率；然后 cyc++

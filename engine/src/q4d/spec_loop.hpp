@@ -1,7 +1,7 @@
 #pragma once
 // M3：GPU 常驻投机循环。一轮（草稿 D 步 -> verify(D+1) -> 接受 -> 按设备端 a 提交 -> MTP 追赶 -> 选下一轮 h）
 // 捕获成一个 CUDA graph，主机连续发射若干轮后才同步一次（看 EOS / 取输出）。token 全程在设备上。
-// 整段生成是一个 WHILE 条件节点（一次发射跑到 EOS）；MTP 追赶第 i 步包在 IF(a >= i) 里。
+// 整段生成是一个 WHILE 条件节点（一次发射跑到 EOS）；循环内用 IF(a == j) 选择合并的 MTP 前向。
 #include "decode.hpp"
 #include "mtp.hpp"
 #include <vector>
@@ -42,6 +42,7 @@ private:
     // M4 P2b 自适应深度（默认开，最大深度 ≥ 2 时；Q4D_ADAPT="td,tv" 调阈值，默认 0.65,0.5；Q4D_ADAPT=0 关）：前 k 步 MTP top-1 概率累乘 ≥ td 才起草第 k+1 步；起草后只验证累乘 ≥ tv 的前缀。D_ 为最大深度。
     // 后续草稿步与各 T 的验证子图都包在 IF 节点里，由设备端有效深度 d_deff_ 选择。
     bool adapt_ = false;
+    bool merge_ = true;   // Q4D_MTP_MERGE=0 恢复逐步追赶
     float tau_[4] = {0.f, 0.9f, 0.9f, 0.9f};
     int32_t* d_deff_ = nullptr;
     // 在当前捕获流 st 上加一个 IF 节点，并把 body() 捕获进它的子图（在 st2_ 上）

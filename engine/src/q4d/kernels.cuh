@@ -26,9 +26,9 @@ void hc_combine_ss(float* R, const float* y, const float* ye, const float* shg, 
 // xn = xw * scale_s（物化 HC 归一化后的输入，供通用 GEMV 用；MTP 层的 HC 权重是 Q5_K）
 void hc_xn(const float* xw, const float* ss, float* xn, cudaStream_t st);
 // MTP 输入：X[s] = [rmsnorm(e)*enorm, rmsnorm(h[s])*hnorm[s]]（4 路，每路 4096）
-void mtp_input(const float* e, const float* h, const float* enorm, const float* hnorm, float* X, cudaStream_t st);
+void mtp_input(const float* e, const float* h, const float* enorm, const float* hnorm, float* X, cudaStream_t st, int rows = 1);
 // 只重算分片（调试：teacher forcing 注入 R 之后）
-void hc_ss(const float* R, float* ss, const float* w_next, float* xw, cudaStream_t st);
+void hc_ss(const float* R, float* ss, const float* w_next, float* xw, cudaStream_t st, int rows = 1);
 // HC_MIX 后半合一：lo = silu(Σ_s sc_s P_s / 4) -> gate = up·lo（Q8_0 256→8192）-> mixed[d] = mean_s xw*sc_s*σ(gate)
 // 每块覆盖每行的 32 个 d；块 0 顺带写出 v[0..rows)；qmixed 非空时块内量化成 q8_1
 void hc_up_mix(const WView& up, const float* P, int rows, const float* ss, const float* xw, float* mixed, float* v, cudaStream_t st,
@@ -71,7 +71,7 @@ void qsa_prep(const float* qg, const float* k, const float* v, const float* qnw,
 void qsa_attn(const float* qn, const uint16_t* kb, const uint16_t* vb, int n_base, const uint16_t* kt,
               const uint16_t* vt, const int32_t* cells, const int32_t* n_cells, const float* gate, float* o,
               cudaStream_t st, float* o_pregate = nullptr, Q8_1Block* q = nullptr, int rows = 1);
-void advance_pos(int32_t* pos_n, cudaStream_t st, bool commit_state = false);   // pos++, n_tail++
+void advance_pos(int32_t* pos_n, cudaStream_t st, bool commit_state = false, int rows = 1);
 
 // ---- MoE
 void router_top8(const float* logits, int32_t* ids, float* w, cudaStream_t st, int rows = 1);   // 多行：logits 行距 N_EXPERT，ids/w 行距 8            // softmax + top8 + 归一化
