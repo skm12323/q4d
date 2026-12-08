@@ -44,6 +44,29 @@ def lookup(ctx, min_match, max_match, max_draft):
                 break
     return [], 0
 
+def simulate_ema(it, min_match, max_draft, thr, alpha=0.3, max_match=12):
+    """自适应：查找草稿最近的接受率（EMA，按接受数 / 提议数）≥ thr 才用查找；未用查找的轮次仍"影子"评估查找是否会成功
+    （设备上可以免费算：查找草稿和真实输出都在历史里），用来更新 EMA。草稿长度 = clamp(上一次查找接受数 + 2, 2, max_draft)。"""
+    out, prompt = it["out"], it["prompt"]
+    pos, t_ms, cycles, look_cyc, look_tok = 0, 0.0, 0, 0, 0
+    ema, cap = 0.5, max_draft
+    while int(pos) < len(out) - 1:
+        p = int(pos)
+        ctx = prompt + out[:p + 1]
+        draft, k = lookup(ctx, min_match, max_match, cap)
+        acc = 0
+        while acc < len(draft) and p + 1 + acc < len(out) and draft[acc] == out[p + 1 + acc]: acc += 1
+        use = bool(draft) and ema >= thr
+        if use:
+            t_ms += verify_ms(len(draft) + 1) + C0 + C1 * acc
+            pos = p + acc + 1; look_cyc += 1; look_tok += acc + 1
+            cap = max(2, min(max_draft, acc + 2))
+        else:
+            t_ms += it["mtp_cyc_ms"]; pos += it["mtp_tpc"]
+        if draft: ema = (1 - alpha) * ema + alpha * (acc / len(draft))
+        cycles += 1
+    return len(out) / (t_ms / 1e3), look_cyc / max(cycles, 1), look_tok / max(look_cyc, 1)
+
 def simulate(it, min_match, max_draft, max_match=12, min_draft=1):
     out, prompt = it["out"], it["prompt"]
     pos, t_ms, cycles, look_cyc, look_tok = 0, 0.0, 0, 0, 0
@@ -65,10 +88,22 @@ def simulate(it, min_match, max_draft, max_match=12, min_draft=1):
 
 def main():
     ap = argparse.ArgumentParser(); ap.add_argument("dir"); ap.add_argument("--min-match", type=int, default=3)
-    ap.add_argument("--max-draft", type=int, default=8); ap.add_argument("--sweep", action="store_true")
+    ap.add_argument("--max-draft", type=int, default=8); ap.add_argument("--sweep", action="store_true"); ap.add_argument("--ema", action="store_true")
     a = ap.parse_args()
     items = load(a.dir)
     if not items: print("no data"); return
+    classes = sorted({re.sub(r"_\d+$", "", it["name"]) for it in items})
+    if a.ema:
+        for m in (3, 4):
+            for d in (3, 8, 12):
+                for thr in (0.5, 0.6, 0.7, 0.8):
+                    row = []
+                    for c in classes:
+                        sel = [i for i in items if i["name"].startswith(c)]
+                        tok = sum(len(i["out"]) for i in sel); tsec = sum(len(i["out"]) / simulate_ema(i, m, d, thr)[0] for i in sel)
+                        row.append(f"{c} {tok / tsec:.1f}")
+                    print(f"EMA min_match={m} max_draft={d} thr={thr}: " + "  ".join(row))
+        return
     configs = [(m, d) for m in (2, 3, 4, 6) for d in (3, 4, 6, 8, 12)] if a.sweep else [(a.min_match, a.max_draft)]
     classes = sorted({re.sub(r"_\d+$", "", it["name"]) for it in items})
     print("纯 MTP（实测）：" + "  ".join(f"{c} {sum(len(i['out']) for i in items if i['name'].startswith(c)) / sum(len(i['out']) / i['mtp_tps'] for i in items if i['name'].startswith(c)):.1f}" for c in classes))
