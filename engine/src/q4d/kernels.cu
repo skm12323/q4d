@@ -1725,8 +1725,8 @@ void router_union(const float* logits, int32_t* ids, float* w, int T, int vmax, 
 void gate_router(const WView& w, const float* x, size_t xs, float* logits, int32_t* ids, float* rw, int T, int vmax, int umax,
                  int32_t* uids, int32_t* umap, float* uw, cudaStream_t st) {
     static const int rpb = [] { const char* v = std::getenv("Q4D_GATE_RPB"); return v ? std::atoi(v) : 4; }();
-    static const bool dbg_set = [] { const char* v = std::getenv("Q4D_GATE_DBG"); if (v) { const int d = std::atoi(v); Q4D_CK(cudaMemcpyToSymbol(g_gate_dbg, &d, sizeof d)); } return true; }();
-    (void) dbg_set;
+    static const int dbg_v = [] { const char* v = std::getenv("Q4D_GATE_DBG"); return v ? std::atoi(v) : 0; }();
+    if (dbg_v) Q4D_CK(cudaMemcpyToSymbolAsync(g_gate_dbg, &dbg_v, sizeof dbg_v, 0, cudaMemcpyHostToDevice, st));   // 捕获期间成为 graph 里的拷贝节点
 #define Q4D_GR(R)     if (T == 1) q4d_launch(k_gate_router<false, R>, dim3(N_EXPERT / R, 1), R * 64, 0, st, w.p, w.row_bytes, x, xs, logits, ids, rw,                            1, vmax, umax, uids, umap, uw);     else q4d_launch(k_gate_router<true, R>, dim3(N_EXPERT / R, T), R * 64, 0, st, w.p, w.row_bytes, x, xs, logits, ids, rw,                     T, vmax, umax, uids, umap, uw);
     switch (rpb) {
     case 1: Q4D_GR(1) break;
