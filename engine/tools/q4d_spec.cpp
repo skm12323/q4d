@@ -131,7 +131,7 @@ int main(int argc, char** argv) {
     // 深验证（查找草稿 > VMAX-1）多占约 0.6 GiB。长上下文时 KV 已占满显存，先按深验证建 Decoder，
     // 剩余显存不够后面的 MTP KV + SpecLoop 表 + graph 余量时，退回浅验证（SpecLoop 会把查找上限钳到 VMAX-1）。
     std::unique_ptr<q4d::Decoder> decp(new q4d::Decoder(w, max_tail, verify_check ? q4d::VMAX_DEEP : std::max(D, dl) + 1));
-    if (!verify_check && decp->verify_rows_ > q4d::Decoder::VMAX) {
+    if (!verify_check && decp->verify_rows() > q4d::Decoder::VMAX) {
         size_t fr = 0, tot = 0; Q4D_CK(cudaMemGetInfo(&fr, &tot));
         const size_t mtp_ctx = std::max(8192, N + n_gen + 64);
         size_t reserve = (size_t) 1024 << 20;

@@ -17,6 +17,7 @@ class Decoder {
 public:
     Decoder(const ModelW& w, int max_tail = 4096, int verify_rows = VMAX_DEEP);
     ~Decoder();
+    int verify_rows() const { return verify_rows_; }
 
     // 从 llama.cpp 的 context 拷贝/引用状态。n_past = 已预填充的 token 数；hist = 全部历史 token（PLE 用）
     void attach(llama_context* ctx, int n_past, const std::vector<int32_t>& hist);
