@@ -1669,7 +1669,16 @@ static void launch_expert_impl(ExpertGemvPlan p, const Gemv2Args* jobs, cudaStre
                        : (p.kt == 5 ? k_expert_gemv<T, false, 5, true, PIPE> : k_expert_gemv<T, false, 4, true, PIPE>);
         }
     }
+    static const bool mdbg = std::getenv("Q4D_MEM_DBG") && std::getenv("Q4D_NO_GRAPH");
+    size_t s0 = 0;
+    if (mdbg) { Q4D_CK(cudaStreamSynchronize(st)); Q4D_CK(cudaDeviceGetLimit(&s0, cudaLimitStackSize)); }
     q4d_launch(k, blocks, PIPE ? 32 * EXPERT_PIPE_WARPS : 256, bytes, st, p, jobs);
+    if (mdbg) {
+        Q4D_CK(cudaStreamSynchronize(st)); size_t s1 = 0; Q4D_CK(cudaDeviceGetLimit(&s1, cudaLimitStackSize));
+        cudaFuncAttributes fa; Q4D_CK(cudaFuncGetAttributes(&fa, (const void*) k));
+        if (s1 != s0) std::fprintf(stderr, "q4d stack grew %zu -> %zu at expert T=%d down=%d kt=%d v3=%d rl=%d pipe=%d local=%zu\n",
+                                   s0, s1, T, (int) p.down, p.kt, (int) p.v3, p.rl != nullptr, (int) PIPE, fa.localSizeBytes);
+    }
 }
 
 template <int T>
