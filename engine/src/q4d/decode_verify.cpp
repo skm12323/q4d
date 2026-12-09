@@ -77,6 +77,11 @@ void Decoder::alloc_verify() {
         u_ge_ = vz(nu * FF_EXP); u_ue_ = vz(nu * FF_EXP); u_he_ = vz(nu * FF_EXP); u_yd_ = vz(nu * N_EMBD); u_w_ = vz(nu);
         alloc(&u_qhe_, nu * (FF_EXP / 32) * sizeof(Q8_1Block));
         u_ids_ = vzi(uu_max + 1); u_map_ = vzi(uv_max * TOPK);
+        const char* old = std::getenv("Q4D_EXPERT_DEEP_OLD");
+        const char* gate_debug = std::getenv("Q4D_GATE_DBG");
+        if (V > VMAX && !(old && old[0] == '1') && !std::getenv("Q4D_GATE_DEEP_OLD")
+            && !std::getenv("Q4D_EXPERT_ALLROWS") && !(gate_debug && std::atoi(gate_debug)))
+            alloc(&u_tasks_, sizeof(DeepExpertTasks));
     }
     Q4D_CK(cudaMallocHost(&h_vx0_, V * SM * 4)); Q4D_CK(cudaMallocHost(&h_vpemb_, V * SM * 4)); Q4D_CK(cudaMallocHost(&h_vtok_, V * 4));
 
@@ -245,17 +250,20 @@ void Decoder::verify_forward(int T) {
             const int ut = T * TOPK;
             const auto& gu = deep_gu_[il][T];
             const auto& dn = deep_down_[il][T];
-            gate_router(L.gate_inp, v_mixed_, SM, v_rl_, v_ids_, v_rw_, T, T, ut, u_ids_, u_map_, u_w_, st_);
-            run2(gu, T);
-            if (std::getenv("Q4D_DBG_EXPERT_TWICE")) run2(gu, T);
+            // 任务表版专家 kernel 只在 T 大时更快（实测 T ≤ 10 时共享专家按 4 行分组重读权重反而慢）；Q4D_EXPERT_GROUPS_T 调阈值
+            static const int groups_t = [] { const char* e = std::getenv("Q4D_EXPERT_GROUPS_T"); return e ? std::atoi(e) : 11; }();
+            DeepExpertTasks* tasks = (T >= groups_t && (gu.plan.v3 || dn.plan.v3)) ? u_tasks_ : nullptr;
+            gate_router(L.gate_inp, v_mixed_, SM, v_rl_, v_ids_, v_rw_, T, T, ut, u_ids_, u_map_, u_w_, st_, tasks);
+            run2(gu, T, tasks);
+            if (std::getenv("Q4D_DBG_EXPERT_TWICE")) run2(gu, T, tasks);
             if (!dn.plan.fuse_swiglu || !dn.plan.v3) {   // 深窗非 v3 回退到 gemv2_batch，不消费 sg/su，必须先跑 SwiGLU
                 if (gu.plan.stripes && dn.plan.stripes && dn.plan.v3 && !std::getenv("Q4D_EXPERT_ALLROWS"))
                     swiglu_umap(u_ge_, u_ue_, u_he_, u_map_, T, T, ut, st_, u_qhe_);
                 else
                     swiglu(u_ge_, u_ue_, u_he_, (ut + 1) * T * FF_EXP, st_, u_qhe_);
             }
-            run2(dn, T);
-            if (std::getenv("Q4D_DBG_EXPERT_TWICE")) run2(dn, T);
+            run2(dn, T, tasks);
+            if (std::getenv("Q4D_DBG_EXPERT_TWICE")) run2(dn, T, tasks);
             HcRows rm = rc; rm.n = T; rm.umap = u_map_; rm.yd = u_yd_; rm.vmax = T;
             hc_combine_ss(v_R_, nullptr, v_ye_, v_shg_, v_v_, SS(0, 2 * il + 2),
                           il + 1 < N_LAYER ? w_.L[il + 1].hc_attn.norm : w_.hc_head.norm, v_xw_, st_, rm);

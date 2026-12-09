@@ -100,7 +100,7 @@ void Decoder::make_batch2(Batch2& b, std::vector<Gemv2Args> jobs) {
     Q4D_CK(cudaMemcpy(b.d, b.h.data(), b.h.size() * sizeof(Gemv2Args), cudaMemcpyHostToDevice));
 }
 
-void Decoder::run2(const Batch2& b, int tokens) { gemv2_expert_batch(b.plan, b.d, (int) b.h.size(), b.total, tokens, st_); }
+void Decoder::run2(const Batch2& b, int tokens, const DeepExpertTasks* tasks) { gemv2_expert_batch(b.plan, b.d, (int) b.h.size(), b.total, tokens, st_, tasks); }
 
 void Decoder::build_batches() {
     auto J2 = [](const WView& w, const float* x, const Q8_1Block* qx, float* y) {
