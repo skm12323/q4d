@@ -71,18 +71,6 @@ static void memdbg(const char* where) {
     std::fprintf(stderr, "q4d mem: %s free %zu MiB\n", where, fr >> 20);
 }
 
-static void stack_trim(const char* where) {
-    // 首次发射某些专家 kernel 后驱动把设备栈上限从 1 KiB 自动抬到 ~14 KiB，按全部常驻线程预留约 3.4 GiB 显存；
-    // kernel 本身不需要栈（静态栈 ≤ 128 B）。Q4D_STACK_TRIM=0 关闭回收。
-    static const bool on = [] { const char* e = std::getenv("Q4D_STACK_TRIM"); return !e || e[0] != '0'; }();
-    size_t st = 0; Q4D_CK(cudaDeviceGetLimit(&st, cudaLimitStackSize));
-    if (on && st > 1024) { Q4D_CK(cudaDeviceSynchronize()); Q4D_CK(cudaDeviceSetLimit(cudaLimitStackSize, 1024)); }
-    if (std::getenv("Q4D_MEM_DBG")) {
-        size_t fr = 0, tot = 0, st2 = 0; Q4D_CK(cudaMemGetInfo(&fr, &tot)); Q4D_CK(cudaDeviceGetLimit(&st2, cudaLimitStackSize));
-        std::fprintf(stderr, "q4d stack: %s limit %zu -> %zu, free %zu MiB\n", where, st, st2, fr >> 20);
-    }
-}
-
 // Fixed-window verify timing (Q4D_VERIFY_BENCH=reps): realistic tokens from greedy decoding, same start state,
 // each T timed reps times. With nsys (Q4D_NO_PDL=1, graph node trace) this gives a per-kernel breakdown by T.
 static void bench_verify(q4d::Decoder& dec, llama_context* ctx, const std::vector<int32_t>& hist, int32_t first, int reps) {
@@ -178,6 +166,9 @@ int main(int argc, char** argv) {
     }
     // 深验证（查找草稿 > VMAX-1）多占约 0.6 GiB。长上下文时 KV 已占满显存，先按深验证建 Decoder，
     // 剩余显存不够后面的 SpecLoop 表 + graph 余量时，退回浅验证（SpecLoop 会把查找上限钳到 VMAX-1）。
+    // 专家 kernel（cp.async.bulk + mbarrier）首次发射时驱动把设备栈上限自动抬到 ~14.6 KiB，按全部常驻线程预留约 3.4 GiB；
+    // 每次重置都会在下次发射时重新抬高（实测还拖慢 6%）。所以先一次性设好，让下面的显存检查看到真实余量。
+    Q4D_CK(cudaDeviceSetLimit(cudaLimitStackSize, 16384));
     memdbg("before decoder");
     std::unique_ptr<q4d::Decoder> decp(new q4d::Decoder(w, max_tail, verify_check ? q4d::VMAX_DEEP : std::max(D, dl) + 1));
     if (!verify_check && decp->verify_rows() > q4d::Decoder::VMAX) {
@@ -204,13 +195,11 @@ int main(int argc, char** argv) {
     memdbg("after attach");
     dec.step(x);
     memdbg("after first step");
-    stack_trim("after first step");
     dec.attach(ctx, N, hist);   // 预热（捕获 graph）后重置
     auto t0 = std::chrono::steady_clock::now();
     for (int i = 0; i < n_gen; ++i) { ref.push_back(x); if (llama_vocab_is_eog(vocab, x)) break; x = dec.step(x); }
     const double t_ref = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     memdbg("after ref greedy");
-    stack_trim("after ref greedy");
     if (const char* dp = std::getenv("Q4D_DUMP_TOKENS")) {   // 离线回放用：第 1 行提示 token id，第 2 行贪心输出 token id（空格分隔）
         if (FILE* f = std::fopen(dp, "w")) {
             for (int t : toks) std::fprintf(f, "%d ", t);
@@ -284,7 +273,7 @@ int main(int argc, char** argv) {
                 cycles ? t_commit * 1e3 / cycles : 0.0, cycles ? t_catch * 1e3 / cycles : 0.0);
     std::printf("identical prefix: %zu / %zu %s\n", same, n, same == n ? "(SPEC == GREEDY)" : "(MISMATCH)");
 
-    stack_trim("before gpu loop");
+    memdbg("before gpu loop");
     // ---- GPU 常驻循环（同一起点重来一遍）
     if (D >= 1 && !std::getenv("Q4D_NO_GPULOOP")) {
         auto prep = [&]() {
@@ -302,14 +291,12 @@ int main(int argc, char** argv) {
         const int batch = std::getenv("Q4D_BATCH") ? std::atoi(std::getenv("Q4D_BATCH")) : 8;
         q4d::SpecLoop loop(dec, mtp, w, D, n_gen, eog);
         prep(); loop.start(hist, first, dh); loop.run(batch);   // 预热（graph 捕获与上传）
-        stack_trim("after gpu warmup");
-        prep(); loop.start(hist, first, dh);
+            prep(); loop.start(hist, first, dh);
         Q4D_CK(cudaDeviceSynchronize());
         const auto g0 = std::chrono::steady_clock::now();
         const std::vector<int32_t> gout = loop.run(batch);
         const double t_gpu = std::chrono::duration<double>(std::chrono::steady_clock::now() - g0).count();
-        stack_trim("after gpu run");
-        size_t gs = 0; while (gs < ref.size() && gs < gout.size() && ref[gs] == gout[gs]) ++gs;
+            size_t gs = 0; while (gs < ref.size() && gs < gout.size() && ref[gs] == gout[gs]) ++gs;
         const size_t gn = std::min(ref.size(), gout.size());
         std::printf("gpu loop : %zu tokens in %.3f s -> %.1f tok/s | cycles %d, tokens/cycle %.2f, batch %d\n", gout.size(), t_gpu,
                     gout.size() / t_gpu, loop.cycles(), loop.cycles() ? (double) gout.size() / loop.cycles() : 0.0, batch);

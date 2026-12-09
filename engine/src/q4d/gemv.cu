@@ -1669,16 +1669,7 @@ static void launch_expert_impl(ExpertGemvPlan p, const Gemv2Args* jobs, cudaStre
                        : (p.kt == 5 ? k_expert_gemv<T, false, 5, true, PIPE> : k_expert_gemv<T, false, 4, true, PIPE>);
         }
     }
-    static const bool mdbg = std::getenv("Q4D_MEM_DBG") && std::getenv("Q4D_NO_GRAPH");
-    size_t s0 = 0;
-    if (mdbg) { Q4D_CK(cudaStreamSynchronize(st)); Q4D_CK(cudaDeviceGetLimit(&s0, cudaLimitStackSize)); }
     q4d_launch(k, blocks, PIPE ? 32 * EXPERT_PIPE_WARPS : 256, bytes, st, p, jobs);
-    if (mdbg) {
-        Q4D_CK(cudaStreamSynchronize(st)); size_t s1 = 0; Q4D_CK(cudaDeviceGetLimit(&s1, cudaLimitStackSize));
-        cudaFuncAttributes fa; Q4D_CK(cudaFuncGetAttributes(&fa, (const void*) k));
-        if (s1 != s0) std::fprintf(stderr, "q4d stack grew %zu -> %zu at expert T=%d down=%d kt=%d v3=%d rl=%d pipe=%d local=%zu\n",
-                                   s0, s1, T, (int) p.down, p.kt, (int) p.v3, p.rl != nullptr, (int) PIPE, fa.localSizeBytes);
-    }
 }
 
 template <int T>
@@ -1703,22 +1694,6 @@ static void launch_expert_deep(ExpertGemvPlan p, const Gemv2Args* jobs, int toke
     auto k = p.down ? (p.kt == 6 ? k_expert_gemv_deep<MAX_T, true, 6> : k_expert_gemv_deep<MAX_T, true, 5>)
                     : (p.kt == 5 ? k_expert_gemv_deep<MAX_T, false, 5> : k_expert_gemv_deep<MAX_T, false, 4>);
     q4d_launch(k, blocks, 256, bytes, st, p, jobs, tokens);
-}
-
-void expert_debug_attrs() {
-    auto pr = [](const char* n, const void* f) {
-        cudaFuncAttributes a; Q4D_CK(cudaFuncGetAttributes(&a, f));
-        std::fprintf(stderr, "q4d attr %s: local %zu regs %d static_smem %zu\n", n, a.localSizeBytes, a.numRegs, a.sharedSizeBytes);
-    };
-    pr("expert<1,gu,q4>", (const void*) k_expert_gemv<1, false, 4, false, false>);
-    pr("expert<1,gu,q5>", (const void*) k_expert_gemv<1, false, 5, false, false>);
-    pr("expert<1,dn,q5>", (const void*) k_expert_gemv<1, true, 5, false, false>);
-    pr("expert<1,dn,q6>", (const void*) k_expert_gemv<1, true, 6, false, false>);
-    pr("deep<13,gu,q4>", (const void*) k_expert_gemv_deep<13, false, 4>);
-    pr("deep<13,dn,q6>", (const void*) k_expert_gemv_deep<13, true, 6>);
-    size_t st = 0, heap = 0, pf = 0; Q4D_CK(cudaDeviceGetLimit(&st, cudaLimitStackSize));
-    Q4D_CK(cudaDeviceGetLimit(&heap, cudaLimitMallocHeapSize)); Q4D_CK(cudaDeviceGetLimit(&pf, cudaLimitPrintfFifoSize));
-    std::fprintf(stderr, "q4d limits: stack %zu heap %zu printf %zu\n", st, heap, pf);
 }
 
 void gemv2_expert_batch(ExpertGemvPlan plan, const Gemv2Args* jobs, int n_jobs, int blocks,

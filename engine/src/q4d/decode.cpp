@@ -273,13 +273,6 @@ void Decoder::hc_mix(const HcW& hw, bool head, int slot, int il) {
     if (!head) emit("hc_mixed-" + std::to_string(il), d_mixed_, N_EMBD);
 }
 
-static void memp0(cudaStream_t st, const char* w, int il) {
-    static const bool on = std::getenv("Q4D_MEM_DBG") && std::getenv("Q4D_NO_GRAPH");
-    if (!on || il != 0) return;
-    Q4D_CK(cudaStreamSynchronize(st)); size_t fr, tot; Q4D_CK(cudaMemGetInfo(&fr, &tot));
-    std::fprintf(stderr, "q4d mem L0: %s free %zu MiB\n", w, fr >> 20);
-}
-
 void Decoder::layer(int il) {
     const LayerW& L = w_.L[il];
     const std::string sfx = "-" + std::to_string(il);
@@ -296,17 +289,14 @@ void Decoder::layer(int il) {
                   L.ple_conv1d, hist, st_, ss(2 * il), L.hc_attn.norm, d_xn_, fused ? recur_slot_dev() : nullptr);
     }
     hc_mix(L.hc_attn, false, 2 * il, il);
-    memp0(st_, "hc_mix_attn", il);
     if (!is_qsa(il)) {
         if (gemv_emulate_q8()) run(b_attn_[il]);
         else run2(b2_attn_[il]);
-    memp0(st_, "b2_attn", il);
         auto* qon = gemv_emulate_q8() ? nullptr : qx_on_;
         if (fused) {
             gdn_fused(d_S_[il], d_cs_[il], d_qkvz_, L.ssm_conv1d, d_ba_, L.ssm_dt, L.ssm_a, L.ssm_norm,
                       on_tensor ? d_o_ : nullptr, d_on_, qon, recur_slot_dev(), 1, st_);
             emit("attn_output" + sfx, d_o_, GDN_INNER);
-    memp0(st_, "gdn_fused", il);
         } else {
             float* cs = d_cs_[il] + recur_slot_ * GDN_CONV_HISTORY_SIZE;
             float* S = d_S_[il] + recur_slot_ * GDN_STATE_SIZE;
@@ -318,7 +308,6 @@ void Decoder::layer(int il) {
         if (gemv_emulate_q8()) { GemvArgs c; c.w = L.ssm_out; c.x = d_on_; c.y = d_y_; gemv(c, st_); }
         else gemv2(j2_out_[il], 1, st_);
         emit("linear_attn_out" + sfx, d_y_, N_EMBD);
-    memp0(st_, "ssm_out", il);
     } else {
         if (gemv_emulate_q8()) run(b_attn_[il]);
         else run2(b2_attn_[il]);
@@ -344,7 +333,6 @@ void Decoder::layer(int il) {
         if (on_inject("hc_combine" + sfx, d_R_, HC * N_EMBD)) hc_ss(d_R_, ss(2 * il + 1), L.hc_ffn.norm, d_xn_, st_);
     }
     hc_mix(L.hc_ffn, false, 2 * il + 1, il);
-    memp0(st_, "hc_mix_ffn", il);
     // MoE
     // 融合时路由在 gate/up 专家 kernel 里做（调试 / 仿真路径仍单独跑）。T=1 默认用门控路由 v2（P3a）；Q4D_GATE_OLD=1 回到 gemv + router_top8
     if (!b2_gu_[il].plan.rl || on_tensor || gemv_emulate_q8()) {
@@ -370,11 +358,9 @@ void Decoder::layer(int il) {
         run(b_ffn_down_[il]);
     } else {
         run2(b2_gu_[il]);
-    memp0(st_, "expert_gu", il);
         if (std::getenv("Q4D_DBG_EXPERT_TWICE")) run2(b2_gu_[il]);   // 调试：L2 命中上限
         if (!b2_down_[il].plan.fuse_swiglu) swiglu(d_ge_, d_ue_, d_he_, (TOPK + 1) * FF_EXP, st_, qx_he_);   // 融合时在 down kernel 里做
         run2(b2_down_[il]);
-    memp0(st_, "expert_down", il);
         if (std::getenv("Q4D_DBG_EXPERT_TWICE")) run2(b2_down_[il]);
     }
     if (on_tensor) moe_combine(d_ye_, d_ye_ + TOPK * N_EMBD, d_shg_, d_y_, st_);   // 仅调试时物化 ffn_out
@@ -388,17 +374,8 @@ void Decoder::forward() {
     Q4D_CK(cudaMemcpyAsync(d_x0_, h_x0_, N_EMBD * 4, cudaMemcpyHostToDevice, st_));
     Q4D_CK(cudaMemcpyAsync(d_pemb_, h_pemb_, N_EMBD * 4, cudaMemcpyHostToDevice, st_));
     emit("ple_embd", d_pemb_, N_EMBD);
-    auto memp = [&](const char* w, int il) {
-        static const bool on = std::getenv("Q4D_MEM_DBG") && std::getenv("Q4D_NO_GRAPH");
-        if (!on) return;
-        Q4D_CK(cudaStreamSynchronize(st_)); size_t fr, tot; Q4D_CK(cudaMemGetInfo(&fr, &tot));
-        std::fprintf(stderr, "q4d mem fwd: %s %d free %zu MiB\n", w, il, fr >> 20);
-    };
-    memp("start", 0);
     hc_init_ss(d_R_, d_x0_, ss(0), w_.L[0].hc_attn.norm, d_xn_, st_);
-    memp("init", 0);
-    for (int il = 0; il < N_LAYER; ++il) { layer(il); if (il < 4) memp("layer", il); }
-    memp("layers", N_LAYER);
+    for (int il = 0; il < N_LAYER; ++il) layer(il);
     emit("h_nextn", d_R_, HC * N_EMBD);
     Q4D_CK(cudaMemcpyAsync(d_hlast_, d_R_, HC * N_EMBD * 4, cudaMemcpyDeviceToDevice, st_));
     hc_mix(w_.hc_head, true, 2 * N_LAYER, -1);
@@ -406,9 +383,7 @@ void Decoder::forward() {
     if (gemv_emulate_q8()) { GemvArgs o; o.w = w_.output; o.x = d_mixed_; o.y = d_logits_; gemv(o, st_); }
     else gemv2(j2_head_, 1, st_);
     emit("result_output", d_logits_, N_VOCAB);
-    memp("head", 0);
     argmax(d_logits_, N_VOCAB, d_tok_, d_tv_, d_ti_, st_);
-    memp("argmax", 0);
     Q4D_CK(cudaMemcpyAsync(h_tok_, d_tok_, 4, cudaMemcpyDeviceToHost, st_));
     advance_pos(d_posn_, st_, gdn_fused_enabled());
 }
