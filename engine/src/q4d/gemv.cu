@@ -319,6 +319,57 @@ gemv_hc_split_rows(WView w, const float* x, float* P, size_t xs, size_t ps) {
     }
 }
 
+// v3: like v2 but two warps per token, one per parity chain (even blocks -> acc0, odd -> acc1), combined as
+// warp_sum(acc0) + warp_sum(acc1) exactly like gemv_hc_split_kernel<1>. Halves each warp's serial chain, doubles warps.
+template <int R>
+__global__ void __launch_bounds__(1024)
+gemv_hc_split_rows2(WView w, const float* x, float* P, size_t xs, size_t ps) {
+    const int r0 = blockIdx.x * R, route = blockIdx.y;
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int token = warp >> 1, part = warp & 1;
+    __shared__ __align__(16) uint8_t tile[R][HC_ROUTE_BYTES];
+    __shared__ float odd[R][VMAX_DEEP + 3];
+    constexpr int CHUNKS = HC_ROUTE_BYTES / 16;   // 136
+    for (int i = threadIdx.x; i < R * CHUNKS; i += blockDim.x) {
+        const int rr = i / CHUNKS, c = i % CHUNKS;
+        if (r0 + rr < w.out) {
+            const uint8_t* src = w.p + (size_t) (r0 + rr) * w.row_bytes + route * HC_ROUTE_BYTES + c * 16;
+            const unsigned dst = (unsigned) __cvta_generic_to_shared(&tile[rr][c * 16]);
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(dst), "l"(src) : "memory");
+        }
+    }
+    asm volatile("cp.async.commit_group;" ::: "memory");
+    pdl_sync();
+    asm volatile("cp.async.wait_group 0;" ::: "memory");
+    __syncthreads();
+
+    x += (size_t) token * xs + route * N_EMBD + lane;
+    P += (size_t) token * ps;
+    float acc[R];
+#pragma unroll
+    for (int rr = 0; rr < R; ++rr) acc[rr] = 0.f;
+#pragma unroll 8
+    for (int b = part; b < HC_ROUTE_BLOCKS; b += 2) {
+        const float xv = x[b * 32];
+#pragma unroll
+        for (int rr = 0; rr < R; ++rr) {
+            const uint8_t* blk = tile[rr] + b * HC_Q8_BLOCK_BYTES;
+            acc[rr] += h2f(*(const uint16_t*) blk) * (float) ((const int8_t*) (blk + 2))[lane] * xv;
+        }
+    }
+#pragma unroll
+    for (int rr = 0; rr < R; ++rr) {
+        acc[rr] = warp_sum(acc[rr]);
+        if (part == 1 && lane == 0) odd[rr][token] = acc[rr];
+    }
+    __syncthreads();
+    if (part == 0 && lane == 0) {
+#pragma unroll
+        for (int rr = 0; rr < R; ++rr)
+            if (r0 + rr < w.out) P[route * w.out + r0 + rr] = acc[rr] + odd[rr][token];
+    }
+}
+
 void gemv_hc_split(const GemvArgs& a, float* P, cudaStream_t st, int rows, size_t x_stride, size_t p_stride) {
     if ((reinterpret_cast<uintptr_t>(a.w.p) | a.w.row_bytes) & 15) {
         return gemv_hc_split_legacy(a, P, st, rows, x_stride, p_stride);
@@ -340,9 +391,12 @@ void gemv_hc_split(const GemvArgs& a, float* P, cudaStream_t st, int rows, size_
     }
     default:
         if (!deep_chunk_old() && rows >= 5 && rows <= 16) {
-            // Q4D_HCS_R：每 CTA 输出行数（默认 4）；0 = v1（每 CTA 1 行）
-            static const int R = [] { const char* e = std::getenv("Q4D_HCS_R"); return e ? std::atoi(e) : 4; }();
+            // Q4D_HCS_R：每 CTA 输出行数（默认 2）；0 = v1（每 CTA 1 行）；1x = 每 token 两个 warp（奇偶链各一）、x 行
+            static const int R = [] { const char* e = std::getenv("Q4D_HCS_R"); return e ? std::atoi(e) : 2; }();
             switch (R) {
+            case 11: q4d_launch(gemv_hc_split_rows2<1>, dim3(a.w.out, HC), 64 * rows, 0, st, a.w, a.x, P, x_stride, p_stride); return;
+            case 12: q4d_launch(gemv_hc_split_rows2<2>, dim3((a.w.out + 1) / 2, HC), 64 * rows, 0, st, a.w, a.x, P, x_stride, p_stride); return;
+            case 14: q4d_launch(gemv_hc_split_rows2<4>, dim3((a.w.out + 3) / 4, HC), 64 * rows, 0, st, a.w, a.x, P, x_stride, p_stride); return;
             case 2: q4d_launch(gemv_hc_split_rows<2>, dim3((a.w.out + 1) / 2, HC), 32 * rows, 0, st, a.w, a.x, P, x_stride, p_stride); return;
             case 4: q4d_launch(gemv_hc_split_rows<4>, dim3((a.w.out + 3) / 4, HC), 32 * rows, 0, st, a.w, a.x, P, x_stride, p_stride); return;
             case 8: q4d_launch(gemv_hc_split_rows<8>, dim3((a.w.out + 7) / 8, HC), 32 * rows, 0, st, a.w, a.x, P, x_stride, p_stride); return;
