@@ -768,8 +768,10 @@ __device__ __forceinline__ void dp_q6_K(const uint8_t* row, const Q8_1Block* x, 
 #ifndef Q4D_GEMV2_MINB
 #define Q4D_GEMV2_MINB 8   // 压寄存器提高驻留 warp 数（sm_120 上实测 56–64 寄存器）；实测比不加快 2–4%
 #endif
-template <int T>
-__global__ void __launch_bounds__(32 * GEMV_WARPS, T <= 8 ? Q4D_GEMV2_MINB : 4) k_gemv2(const __grid_constant__ Gemv2Args single,
+// DK（深验证，T ≥ 5）：独立实例，多行 K-quant 走 kq_bouter（激活每超块读一次、R 行复用），DK = 最小驻留块数（放宽寄存器）。
+// 必须是独立实例：把该路径加进 DK = 0 的 k_gemv2<5..8> 会让其整体溢出寄存器（实测 T=7/8 慢约 1.9 ms）。
+template <int T, int DK = 0>
+__global__ void __launch_bounds__(32 * GEMV_WARPS, DK ? DK : (T <= 8 ? Q4D_GEMV2_MINB : 4)) k_gemv2(const __grid_constant__ Gemv2Args single,
                                                          const Gemv2Args* jobs, int n_jobs) {
     int block = blockIdx.x;
     int job = 0;
@@ -826,6 +828,11 @@ __global__ void __launch_bounds__(32 * GEMV_WARPS, T <= 8 ? Q4D_GEMV2_MINB : 4) 
         if (R == 4) { if (q5) kq_rows<T, true, 4>(j, rbase, nr, lane); else kq_rows<T, false, 4>(j, rbase, nr, lane); }
         else { if (q5) kq_rows<T, true, 2>(j, rbase, nr, lane); else kq_rows<T, false, 2>(j, rbase, nr, lane); }
 #else
+        if constexpr (DK != 0) {
+            if (R == 4) { if (q5) kq_bouter<T, true, 4>(j, rbase, nr, lane); else kq_bouter<T, false, 4>(j, rbase, nr, lane); }
+            else { if (q5) kq_bouter<T, true, 2>(j, rbase, nr, lane); else kq_bouter<T, false, 2>(j, rbase, nr, lane); }
+            return;
+        }
         // 逐行循环（不展开）：寄存器与单行版相同，序言（定位 job、读 mat_ids）摊到 R 行上
         const int mat = a.mat_ids ? a.mat_ids[a.mat_slot] : a.mat;
         const uint8_t* base = a.w.p + (size_t) mat * a.w.mat_bytes + (size_t) a.r0 * a.w.row_bytes;
@@ -1827,6 +1834,17 @@ void launch_gemv2(const Gemv2Args& single, const Gemv2Args* jobs, int n_jobs, in
                   int tokens, cudaStream_t st) {
     if (blocks <= 0) return;
     const int threads = 32 * GEMV_WARPS;
+    // Q4D_DENSE_DK：深验证（T ≥ 5）稠密 K-quant 独立实例的最小驻留块数（默认 2；0 = 关，用普通 k_gemv2）
+    static const int dk = [] { const char* e = std::getenv("Q4D_DENSE_DK"); return e ? std::atoi(e) : 2; }();
+    if (tokens >= 5 && dk) {
+#define Q4D_DKL(TT) do { if (dk == 4) q4d_launch(k_gemv2<TT, 4>, blocks, threads, 0, st, single, jobs, n_jobs);                          else if (dk == 1) q4d_launch(k_gemv2<TT, 1>, blocks, threads, 0, st, single, jobs, n_jobs);                          else q4d_launch(k_gemv2<TT, 2>, blocks, threads, 0, st, single, jobs, n_jobs); return; } while (0)
+        switch (tokens) {
+        case 5: Q4D_DKL(5); case 6: Q4D_DKL(6); case 7: Q4D_DKL(7); case 8: Q4D_DKL(8); case 9: Q4D_DKL(9);
+        case 10: Q4D_DKL(10); case 11: Q4D_DKL(11); case 12: Q4D_DKL(12); case 13: Q4D_DKL(13);
+        default: break;
+        }
+#undef Q4D_DKL
+    }
     switch (tokens) {
     case 1: q4d_launch(k_gemv2<1>, blocks, threads, 0, st, single, jobs, n_jobs); break;
     case 2: q4d_launch(k_gemv2<2>, blocks, threads, 0, st, single, jobs, n_jobs); break;
