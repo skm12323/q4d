@@ -1885,8 +1885,8 @@ static void launch_expert_deep_groups(ExpertGemvPlan p, const Gemv2Args* jobs, i
                                       const DeepExpertTasks* tasks, cudaStream_t st) {
     const int tile = std::max(expert_tile_bytes(p.down, false, p.kt, false),
                               expert_tile_bytes(p.down, true, p.kt, false));
-    // Q4D_EXPERT_SHT：共享专家每块行数（4 = Codex 原版；8；0 = 整窗：T ≤ 8 用 8，否则 13）。默认整窗
-    static const int sht_env = [] { const char* e = std::getenv("Q4D_EXPERT_SHT"); return e ? std::atoi(e) : 0; }();
+    // Q4D_EXPERT_SHT：共享专家每块行数（4 = Codex 原版；8 = 默认，T=13 实测最快；0 = 整窗：T ≤ 8 用 8，否则 13，13 行实例反而慢）
+    static const int sht_env = [] { const char* e = std::getenv("Q4D_EXPERT_SHT"); return e ? std::atoi(e) : 8; }();
     const int sht = sht_env == 4 ? 4 : sht_env == 8 ? 8 : (tokens <= 8 ? 8 : VMAX_DEEP);
     const int act_rows = std::max(DEEP_GROUP_CAP, p.down ? sht : std::min(sht, 8));   // 与 expert_stripe_deep 的 PACK_CAP 一致（路由组最多 DEEP_GROUP_CAP 行）
     const int bytes = 2 * tile + act_rows * (p.down ? 16 : 64) * sizeof(Q8_1Block);
