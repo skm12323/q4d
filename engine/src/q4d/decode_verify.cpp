@@ -294,7 +294,7 @@ void Decoder::verify_forward(int T) {
     }
     Q4D_CK(cudaMemcpyAsync(d_vhrow_, v_R_, (size_t) T * SR * 4, cudaMemcpyDeviceToDevice, st_));
     hc_mix_v(w_.hc_head, true, 2 * N_LAYER, T);
-    verify_dense(jv_head_, T, st_);
+    if (!gemv2_head_q6k(jv_head_, T, st_)) verify_dense(jv_head_, T, st_);
     argmax_rows(v_logits_, N_VOCAB, N_VOCAB, T, v_tok_, v_tv_, v_ti_, st_);   // T 行一次发射（tv/ti 行距 256，同原布局）
     if (!dev_mode_) Q4D_CK(cudaMemcpyAsync(h_vtok_, v_tok_, (size_t) T * 4, cudaMemcpyDeviceToHost, st_));
 }

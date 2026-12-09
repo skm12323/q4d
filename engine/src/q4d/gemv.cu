@@ -908,6 +908,97 @@ __global__ void __launch_bounds__(32 * GEMV_WARPS, T <= 8 ? Q4D_GEMV2_MINB : 4) 
     }
 }
 
+// ---- Deep verify LM head (Q6_K, in = 2048, T = 5..13): each warp handles R rows and reuses every activation load for
+// all R rows (k_gemv2 reloads the T activations from L1 for every row; at T = 13 that is ~18x the weight bytes).
+// Per row: the same lane split, superblock order b = 0..7, dp4a / scale / fmaf sequence as dp_q6_K and the same
+// warp_sum -> bitwise identical to k_gemv2<T> (and thus to T = 1).
+template <int T, int R>
+__global__ void __launch_bounds__(256)
+k_head_q6k(const __grid_constant__ Gemv2Args j) {
+    const GemvArgs& a = j.a;
+    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    const int nrows = a.w.out;
+    const int r0 = (blockIdx.x * 8 + warp) * R;
+    {   // PDL: weights are static -> prefetch this CTA's rows into L2 before waiting for the producer of qx
+        const int cr0 = blockIdx.x * 8 * R, n = min(8 * R, nrows - cr0);
+        if (n > 0) {
+            const char* p = (const char*) (a.w.p + (size_t) cr0 * a.w.row_bytes);
+            const size_t bytes = (size_t) n * a.w.row_bytes;
+            for (size_t o = (size_t) threadIdx.x * 128; o < bytes; o += 256 * 128) asm volatile("prefetch.global.L2 [%0];" :: "l"(p + o));
+        }
+    }
+    pdl_sync();
+    if (r0 >= nrows) return;
+    constexpr int NX = 2048 / 32;
+    const int word = lane & 7, half = lane / 16, pair = (lane / 8) & 1;
+    const int group = 4 * half + pair;
+    const int scale = 8 * half + 2 * pair + word / 4;
+    constexpr uint32_t LO4 = 0x0f0f0f0fu, HI2 = 0x30303030u;
+    const uint8_t* rowp[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) rowp[r] = a.w.p + (size_t) min(r0 + r, nrows - 1) * a.w.row_bytes;
+    float sum[R][T];
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int t = 0; t < T; ++t) sum[r][t] = 0.f;
+#pragma unroll 1
+    for (int b = 0; b < NX / 8; ++b) {
+        int w0[R], w1[R], s0[R], s1[R]; float d[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const uint8_t* blk = rowp[r] + b * 210;
+            const uint32_t ql = load_word_u16(blk + 4 * lane);
+            const uint32_t qh = load_word_u16(blk + 128 + half * 32 + 4 * word) >> (2 * pair);
+            w0[r] = (int) __vsub4((ql & LO4) | ((qh << 4) & HI2), 0x20202020u);
+            w1[r] = (int) __vsub4(((ql >> 4) & LO4) | (qh & HI2), 0x20202020u);
+            const int8_t* sc = (const int8_t*) (blk + 192);
+            s0[r] = sc[scale]; s1[r] = sc[scale + 4];
+            d[r] = h2f(*(const uint16_t*) (blk + 208));
+        }
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            const Q8_1Block* x = j.qx + t * NX + b * 8 + group;
+            const int q0 = x[0].qs[word], q2 = x[2].qs[word];
+            const float d0 = x[0].d, d2 = x[2].d;
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const int i0 = s0[r] * __dp4a(w0[r], q0, 0);
+                const int i1 = s1[r] * __dp4a(w1[r], q2, 0);
+                const float dot = __fmaf_rn(d2, (float) i1, d0 * i0);
+                sum[r][t] = __fmaf_rn(d[r], dot, sum[r][t]);
+            }
+        }
+    }
+    const size_t stride = j.y_stride ? j.y_stride : nrows;
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            const float v = warp_sum(sum[r][t]);
+            if (lane == 0 && r0 + r < nrows) a.y[t * stride + r0 + r] = v;
+        }
+    }
+}
+
+template <int R>
+static bool launch_head_q6k_r(const Gemv2Args& j, int T, cudaStream_t st) {
+    const int blocks = (j.a.w.out + 8 * R - 1) / (8 * R);
+    switch (T) {
+    case 5: q4d_launch(k_head_q6k<5, R>, blocks, 256, 0, st, j); return true;
+    case 6: q4d_launch(k_head_q6k<6, R>, blocks, 256, 0, st, j); return true;
+    case 7: q4d_launch(k_head_q6k<7, R>, blocks, 256, 0, st, j); return true;
+    case 8: q4d_launch(k_head_q6k<8, R>, blocks, 256, 0, st, j); return true;
+    case 9: q4d_launch(k_head_q6k<9, R>, blocks, 256, 0, st, j); return true;
+    case 10: q4d_launch(k_head_q6k<10, R>, blocks, 256, 0, st, j); return true;
+    case 11: q4d_launch(k_head_q6k<11, R>, blocks, 256, 0, st, j); return true;
+    case 12: q4d_launch(k_head_q6k<12, R>, blocks, 256, 0, st, j); return true;
+    case 13: q4d_launch(k_head_q6k<13, R>, blocks, 256, 0, st, j); return true;
+    default: return false;
+    }
+}
+
+
 // 一个 CTA 只解一次路由，随后在同一矩阵上流水处理连续的整行。
 __device__ __forceinline__ unsigned sm_addr(const void* p) {
     return (unsigned) __cvta_generic_to_shared(p);
@@ -1959,6 +2050,18 @@ void gemv2(const Gemv2Args& j, int tokens, cudaStream_t st) {
 
 void gemv2_batch(const Gemv2Args* d_jobs, int n_jobs, int total_blocks, int tokens, cudaStream_t st) {
     if (n_jobs > 0) launch_gemv2({}, d_jobs, n_jobs, total_blocks, tokens, st);
+}
+
+bool gemv2_head_q6k(const Gemv2Args& j, int T, cudaStream_t st) {
+    // Q4D_HEAD_R：每 warp 行数（默认 4，实测略优于 2；0 = 关闭，走 k_gemv2）
+    static const int R = [] { const char* e = std::getenv("Q4D_HEAD_R"); return e ? std::atoi(e) : 4; }();
+    const GemvArgs& a = j.a;
+    if (!R || a.w.type != WType::Q6_K || a.w.in != 2048 || a.mode != 0 || a.y_scale || a.mat_ids || a.r0 != 0 || a.nrows >= 0
+        || a.mat != 0 || !j.qx || T < 5 || T > VMAX_DEEP)
+        return false;
+    if (R == 1) return launch_head_q6k_r<1>(j, T, st);
+    if (R == 4) return launch_head_q6k_r<4>(j, T, st);
+    return launch_head_q6k_r<2>(j, T, st);
 }
 
 }  // namespace q4d
