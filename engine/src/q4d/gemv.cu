@@ -1715,10 +1715,8 @@ k_expert_gemv_deep_groups(ExpertGemvPlan p, const Gemv2Args* jobs, int tokens, c
         expert_stripe_deep<1, DOWN, false, KT, true>(j, stripe, stripes, 1, buf, bar, red, rows);
     else if (nh == 2)
         expert_stripe_deep<2, DOWN, false, KT, true>(j, stripe, stripes, 2, buf, bar, red, rows);
-    else if (nh <= 4)
-        expert_stripe_deep<4, DOWN, false, KT, true>(j, stripe, stripes, nh, buf, bar, red, rows);
     else
-        expert_stripe_deep<DEEP_GROUP_CAP, DOWN, false, KT, true>(j, stripe, stripes, nh, buf, bar, red, rows);
+        expert_stripe_deep<4, DOWN, false, KT, true>(j, stripe, stripes, nh, buf, bar, red, rows);
 }
 
 void launch_gemv2(const Gemv2Args& single, const Gemv2Args* jobs, int n_jobs, int blocks,
@@ -1888,7 +1886,7 @@ static void launch_expert_deep_groups(ExpertGemvPlan p, const Gemv2Args* jobs, i
     // Q4D_EXPERT_SHT：共享专家每块行数（4 = Codex 原版；8 = 默认，T=13 实测最快；0 = 整窗：T ≤ 8 用 8，否则 13，13 行实例反而慢）
     static const int sht_env = [] { const char* e = std::getenv("Q4D_EXPERT_SHT"); return e ? std::atoi(e) : 8; }();
     const int sht = sht_env == 4 ? 4 : sht_env == 8 ? 8 : (tokens <= 8 ? 8 : VMAX_DEEP);
-    const int act_rows = std::max(DEEP_GROUP_CAP, p.down ? sht : std::min(sht, 8));   // 与 expert_stripe_deep 的 PACK_CAP 一致（路由组最多 DEEP_GROUP_CAP 行）
+    const int act_rows = std::max(4, p.down ? sht : std::min(sht, 8));   // 与 expert_stripe_deep 的 PACK_CAP 一致
     const int bytes = 2 * tile + act_rows * (p.down ? 16 : 64) * sizeof(Q8_1Block);
     // p.routed is also an upper bound on group jobs (one group per hit).
     // Keep at least that many workers even with a small Q4D_EXPERT_SMUL.

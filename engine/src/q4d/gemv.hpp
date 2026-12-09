@@ -77,11 +77,10 @@ void gemv2_batch(const Gemv2Args* d_jobs, int n_jobs, int total_blocks, int toke
 
 // Device-only work list produced alongside the deep router's union table.
 struct DeepExpertGroup {
-    uint32_t rows;  // source token indices in ascending order, four bits each (up to DEEP_GROUP_CAP)
-    uint8_t hits, slot, pad0, pad1;
+    uint16_t rows;  // source token indices in ascending order, four bits each
+    uint8_t hits, slot;
 };
-constexpr int DEEP_GROUP_CAP = 8;   // 每条任务最多命中行数（Codex 原版 4；热专家超过 4 行时拆分会重读权重）
-static_assert(VMAX_DEEP <= 16 && VMAX_DEEP * TOPK <= 256 && sizeof(DeepExpertGroup) == 8);
+static_assert(VMAX_DEEP <= 16 && VMAX_DEEP * TOPK <= 256 && sizeof(DeepExpertGroup) == 4);
 struct DeepExpertTasks {
     int count;
     DeepExpertGroup groups[VMAX_DEEP * TOPK];
