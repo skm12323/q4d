@@ -102,7 +102,7 @@ static void bench_verify(q4d::Decoder& dec, llama_context* ctx, const std::vecto
 int main(int argc, char** argv) {
     if (argc < 2) return 1;
     const int n_gen = argc > 2 ? std::atoi(argv[2]) : 256;
-    const int D = argc > 3 ? std::atoi(argv[3]) : 2;
+    int D = argc > 3 ? std::atoi(argv[3]) : 5;   // MTP 最大草稿深度（12-10：5 比 3 智能体复述 / 多轮 +4–5%，代码 +3%；自适应深度逐轮决定实际深度）
     std::string user = argc > 4 ? argv[4] : "Write a calm paragraph about a harbour town at dusk.";
     if (!user.empty() && user[0] == '@') {   // @文件：提示从文件读（长上下文测试）
         FILE* f = std::fopen(user.c_str() + 1, "rb");
@@ -185,6 +185,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "q4d: free %zu MiB < need %zu MiB after deep-verify decoder; falling back to shallow verify (lookup <= %d)\n",
                          fr >> 20, need >> 20, q4d::Decoder::VMAX - 1);
             decp.reset();
+            D = std::min(D, q4d::Decoder::VMAX - 1);   // 浅验证容量内：MTP 深度也钳到 VMAX-1
             decp.reset(new q4d::Decoder(w, max_tail, std::max(D, std::min(dl, q4d::Decoder::VMAX - 1)) + 1));
         }
     }
