@@ -998,17 +998,6 @@ static bool launch_head_q6k_r(const Gemv2Args& j, int T, cudaStream_t st) {
     }
 }
 
-bool gemv2_head_q6k(const Gemv2Args& j, int T, cudaStream_t st) {
-    // Q4D_HEAD_R：每 warp 行数（默认 2；0 = 关闭，走 k_gemv2）
-    static const int R = [] { const char* e = std::getenv("Q4D_HEAD_R"); return e ? std::atoi(e) : 2; }();
-    const GemvArgs& a = j.a;
-    if (!R || a.w.type != WType::Q6_K || a.w.in != 2048 || a.mode != 0 || a.y_scale || a.mat_ids || a.r0 != 0 || a.nrows >= 0
-        || a.mat != 0 || !j.qx || T < 5 || T > VMAX_DEEP)
-        return false;
-    if (R == 1) return launch_head_q6k_r<1>(j, T, st);
-    if (R == 4) return launch_head_q6k_r<4>(j, T, st);
-    return launch_head_q6k_r<2>(j, T, st);
-}
 
 // 一个 CTA 只解一次路由，随后在同一矩阵上流水处理连续的整行。
 __device__ __forceinline__ unsigned sm_addr(const void* p) {
@@ -2061,6 +2050,18 @@ void gemv2(const Gemv2Args& j, int tokens, cudaStream_t st) {
 
 void gemv2_batch(const Gemv2Args* d_jobs, int n_jobs, int total_blocks, int tokens, cudaStream_t st) {
     if (n_jobs > 0) launch_gemv2({}, d_jobs, n_jobs, total_blocks, tokens, st);
+}
+
+bool gemv2_head_q6k(const Gemv2Args& j, int T, cudaStream_t st) {
+    // Q4D_HEAD_R：每 warp 行数（默认 2；0 = 关闭，走 k_gemv2）
+    static const int R = [] { const char* e = std::getenv("Q4D_HEAD_R"); return e ? std::atoi(e) : 2; }();
+    const GemvArgs& a = j.a;
+    if (!R || a.w.type != WType::Q6_K || a.w.in != 2048 || a.mode != 0 || a.y_scale || a.mat_ids || a.r0 != 0 || a.nrows >= 0
+        || a.mat != 0 || !j.qx || T < 5 || T > VMAX_DEEP)
+        return false;
+    if (R == 1) return launch_head_q6k_r<1>(j, T, st);
+    if (R == 4) return launch_head_q6k_r<4>(j, T, st);
+    return launch_head_q6k_r<2>(j, T, st);
 }
 
 }  // namespace q4d
