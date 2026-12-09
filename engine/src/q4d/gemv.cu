@@ -272,6 +272,53 @@ gemv_hc_split_shared(WView w, const float* x, float* P, size_t xs, size_t ps) {
     if (lane == 0) P[route * w.out + r] = acc0 + acc1;
 }
 
+// Deep verify v2: R output rows x 1 route per CTA, T warps (one per token). Each warp loads its x pair once per block pair
+// and reuses it for all R rows (x L2 traffic / R; v1 re-read x per output row and was L2-bound). Per row the even/odd
+// accumulation, the h2f(d) * q * x expression and the warp_sum order are those of gemv_hc_split_kernel<1> -> bitwise identical.
+template <int R>
+__global__ void __launch_bounds__(512)
+gemv_hc_split_rows(WView w, const float* x, float* P, size_t xs, size_t ps) {
+    const int r0 = blockIdx.x * R, route = blockIdx.y;
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    __shared__ __align__(16) uint8_t tile[R][HC_ROUTE_BYTES];
+    constexpr int CHUNKS = HC_ROUTE_BYTES / 16;   // 136
+    for (int i = threadIdx.x; i < R * CHUNKS; i += blockDim.x) {
+        const int rr = i / CHUNKS, c = i % CHUNKS;
+        if (r0 + rr < w.out) {
+            const uint8_t* src = w.p + (size_t) (r0 + rr) * w.row_bytes + route * HC_ROUTE_BYTES + c * 16;
+            const unsigned dst = (unsigned) __cvta_generic_to_shared(&tile[rr][c * 16]);
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(dst), "l"(src) : "memory");
+        }
+    }
+    asm volatile("cp.async.commit_group;" ::: "memory");
+    pdl_sync();
+    asm volatile("cp.async.wait_group 0;" ::: "memory");
+    __syncthreads();
+
+    const size_t t = (size_t) warp;
+    x += t * xs + route * N_EMBD + lane;
+    P += t * ps;
+    float acc0[R], acc1[R];
+#pragma unroll
+    for (int rr = 0; rr < R; ++rr) acc0[rr] = acc1[rr] = 0.f;
+#pragma unroll 4
+    for (int b = 0; b < HC_ROUTE_BLOCKS; b += 2) {
+        const float xe = x[b * 32], xo = x[(b + 1) * 32];
+#pragma unroll
+        for (int rr = 0; rr < R; ++rr) {
+            const uint8_t* even = tile[rr] + b * HC_Q8_BLOCK_BYTES;
+            const uint8_t* odd = even + HC_Q8_BLOCK_BYTES;
+            acc0[rr] += h2f(*(const uint16_t*) even) * (float) ((const int8_t*) (even + 2))[lane] * xe;
+            acc1[rr] += h2f(*(const uint16_t*) odd) * (float) ((const int8_t*) (odd + 2))[lane] * xo;
+        }
+    }
+#pragma unroll
+    for (int rr = 0; rr < R; ++rr) {
+        const float a0 = warp_sum(acc0[rr]), a1 = warp_sum(acc1[rr]);
+        if (lane == 0 && r0 + rr < w.out) P[route * w.out + r0 + rr] = a0 + a1;
+    }
+}
+
 void gemv_hc_split(const GemvArgs& a, float* P, cudaStream_t st, int rows, size_t x_stride, size_t p_stride) {
     if ((reinterpret_cast<uintptr_t>(a.w.p) | a.w.row_bytes) & 15) {
         return gemv_hc_split_legacy(a, P, st, rows, x_stride, p_stride);
@@ -293,6 +340,14 @@ void gemv_hc_split(const GemvArgs& a, float* P, cudaStream_t st, int rows, size_
     }
     default:
         if (!deep_chunk_old() && rows >= 5 && rows <= 16) {
+            // Q4D_HCS_R：每 CTA 输出行数（默认 4）；0 = v1（每 CTA 1 行）
+            static const int R = [] { const char* e = std::getenv("Q4D_HCS_R"); return e ? std::atoi(e) : 4; }();
+            switch (R) {
+            case 2: q4d_launch(gemv_hc_split_rows<2>, dim3((a.w.out + 1) / 2, HC), 32 * rows, 0, st, a.w, a.x, P, x_stride, p_stride); return;
+            case 4: q4d_launch(gemv_hc_split_rows<4>, dim3((a.w.out + 3) / 4, HC), 32 * rows, 0, st, a.w, a.x, P, x_stride, p_stride); return;
+            case 8: q4d_launch(gemv_hc_split_rows<8>, dim3((a.w.out + 7) / 8, HC), 32 * rows, 0, st, a.w, a.x, P, x_stride, p_stride); return;
+            default: break;
+            }
             q4d_launch(gemv_hc_split_shared, dim3(a.w.out, HC), 32 * rows, 0, st, a.w, a.x, P, x_stride, p_stride);
             return;
         }
