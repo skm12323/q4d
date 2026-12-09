@@ -31,7 +31,7 @@ EOF
 }
 run() {  # arm
   local arm=$1 extra="" envs=""
-  # nospec：从配置里删掉 --spec / --spec-min-p / --mtp（追加 --spec 0 不生效，服务层仍起 MTP），测不投机的单步速度
+  # nospec：运行配置写 "drafting": "off"（追加 --spec 0 不生效；直接删 --mtp 引擎起不来），测不投机的单步速度
   if [ "$arm" = draftvocab ]; then
     extra=", \"--mtp-draft-vocab\", \"$TREE/terminal/data/draft_vocab_en.bin\""
     envs="STRATA_HC_Q8=1 STRATA_SPEC_COST=1"
@@ -39,11 +39,7 @@ run() {  # arm
   local cfg="$HOME/models/strata/$TAG-$arm.json"; mkcfg "$cfg" "$extra"
   if [ "$arm" = nospec ]; then "$PY" - "$cfg" <<'PYX'
 import json, sys
-c = json.load(open(sys.argv[1])); a = c["args"]; out = []; i = 0
-while i < len(a):
-    if a[i] in ("--spec", "--spec-min-p", "--mtp"): i += 2; continue
-    out.append(a[i]); i += 1
-c["args"] = out; json.dump(c, open(sys.argv[1], "w"), indent=1)
+c = json.load(open(sys.argv[1])); c["drafting"] = "off"; json.dump(c, open(sys.argv[1], "w"), indent=1)
 PYX
   fi
   flock "$HOME/gpu.lock" systemd-run --user --scope -q -p MemoryMax=56G bash -c "
