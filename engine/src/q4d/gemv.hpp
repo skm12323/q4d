@@ -75,6 +75,17 @@ void gemv2(const Gemv2Args& j, int tokens, cudaStream_t st);
 // job 表、输入与输出均由调用方持有，可在同一 stream 上量化后直接发射或捕获进 graph。
 void gemv2_batch(const Gemv2Args* d_jobs, int n_jobs, int total_blocks, int tokens, cudaStream_t st);
 
+// Device-only work list produced alongside the deep router's union table.
+struct DeepExpertGroup {
+    uint16_t rows;  // source token indices in ascending order, four bits each
+    uint8_t hits, slot;
+};
+static_assert(VMAX_DEEP <= 16 && VMAX_DEEP * TOPK <= 256 && sizeof(DeepExpertGroup) == 4);
+struct DeepExpertTasks {
+    int count;
+    DeepExpertGroup groups[VMAX_DEEP * TOPK];
+};
+
 // 默认在捕图前建 plan（Q4D_EXPERT_GEMV=0 关闭）。表中先放 K-quant，再放共享 Q8，最后可放单行 F32。
 struct ExpertGemvPlan {
     int stripes = 0, routed = 0, shared = 0, scalar = 0;
@@ -93,6 +104,6 @@ bool moe_fuse_enabled();
 ExpertGemvPlan make_expert_gemv_plan(const Gemv2Args* jobs, int n_jobs);
 // 空 plan 或 T 超出 1..VMAX_DEEP 自动走 gemv2_batch；plan 必须与 d_jobs 对应。
 void gemv2_expert_batch(ExpertGemvPlan plan, const Gemv2Args* d_jobs, int n_jobs,
-                        int total_blocks, int tokens, cudaStream_t st);
+                        int total_blocks, int tokens, cudaStream_t st, const DeepExpertTasks* tasks = nullptr);
 
 }  // namespace q4d

@@ -2462,7 +2462,7 @@ __device__ int g_gate3_cnt;
 __global__ void __launch_bounds__(512)
 k_gate_router3_deep(const uint8_t* W, size_t row_bytes, const float* x, size_t xs, float* l,
                     int32_t* ids, float* wout, int T, int vmax, int umax,
-                    int32_t* uids, int32_t* umap, float* uw) {
+                    int32_t* uids, int32_t* umap, float* uw, DeepExpertTasks* tasks) {
     constexpr int NT = 512, RPB = NT / 64, NW = NT / 32;
     constexpr int XCHUNK = 4, MAX_T = 16;
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
@@ -2593,7 +2593,7 @@ k_gate_router3_deep(const uint8_t* W, size_t row_bytes, const float* x, size_t x
     __syncthreads();
     __shared__ int sfirst[MAX_T * TOPK], sm[MAX_T * TOPK], su[MAX_T * TOPK];
     __shared__ unsigned wfm[4];
-    __shared__ int woff[4], sn;
+    __shared__ int woff[4], sn, task_count;
     if (threadIdx.x < n_in) {
         const int i = threadIdx.x, my = sid[i / TOPK][i % TOPK];
         int first = i;
@@ -2613,6 +2613,7 @@ k_gate_router3_deep(const uint8_t* W, size_t row_bytes, const float* x, size_t x
         int acc = 0;
         for (int w = 0; w < 4; ++w) { woff[w] = acc; acc += __popc(wfm[w]); }
         sn = acc;
+        task_count = 0;
         atomicAdd(&g_union_stat[0], (unsigned long long) acc); atomicAdd(&g_union_stat[1], 1ull);   // 深路由并集大小统计（调试读）
     }
     __syncthreads();
@@ -2621,6 +2622,7 @@ k_gate_router3_deep(const uint8_t* W, size_t row_bytes, const float* x, size_t x
         const int fw = first >> 5, fl = first & 31;
         const int slot = woff[fw] + __popc(wfm[fw] & ((1u << fl) - 1u));
         sm[i] = slot;
+        if (tasks) sfirst[i] = 0;  // reuse after each thread consumed its own first index
         if (first == i) su[slot] = sid[i / TOPK][i % TOPK];
     }
     __syncthreads();
@@ -2633,6 +2635,28 @@ k_gate_router3_deep(const uint8_t* W, size_t row_bytes, const float* x, size_t x
         const int i = threadIdx.x;
         umap[i] = sm[i];
         uw[sm[i] * vmax + i / TOPK] = swn[i];
+    }
+    if (tasks) {
+        if (threadIdx.x < n_in) atomicOr(sfirst + sm[threadIdx.x], 1 << (threadIdx.x / TOPK));
+        __syncthreads();
+        // Slot order in the work queue only affects scheduling. Every record owns
+        // up to four ascending token rows of one slot. Capacity is n_in records.
+        const int slot = threadIdx.x;
+        if (slot < sn) {
+            unsigned mask = sfirst[slot];
+            int dst = atomicAdd(&task_count, (__popc(mask) + 3) / 4);
+            while (mask) {
+                const int nh = min(__popc(mask), 4);
+                unsigned rows = 0;
+                for (int h = 0; h < nh; ++h) {
+                    rows |= (__ffs(mask) - 1) << (4 * h);
+                    mask &= mask - 1;
+                }
+                tasks->groups[dst++] = {uint16_t(rows), uint8_t(nh), uint8_t(slot)};
+            }
+        }
+        __syncthreads();
+        if (!threadIdx.x) tasks->count = task_count;
     }
 }
 
@@ -2664,7 +2688,7 @@ double deep_union_avg_reset() {
 }
 
 void gate_router(const WView& w, const float* x, size_t xs, float* logits, int32_t* ids, float* rw, int T, int vmax, int umax,
-                 int32_t* uids, int32_t* umap, float* uw, cudaStream_t st) {
+                 int32_t* uids, int32_t* umap, float* uw, cudaStream_t st, DeepExpertTasks* tasks) {
     static const int rpb = [] { const char* v = std::getenv("Q4D_GATE_RPB"); return v ? std::atoi(v) : 4; }();
     static const int dbg_v = [] { const char* v = std::getenv("Q4D_GATE_DBG"); return v ? std::atoi(v) : 0; }();
     static bool dbg_done = false;   // 只在第一次未捕获的调用时写入（调用方先做一次不捕获的预热）
@@ -2678,7 +2702,7 @@ void gate_router(const WView& w, const float* x, size_t xs, float* logits, int32
             static const bool deep_old = std::getenv("Q4D_GATE_DEEP_OLD") != nullptr;   // 回退 Gemini 版（64 CTA、尾部 8 warp）
             if (!deep_old)
                 q4d_launch(k_gate_router3_deep, dim3(N_EXPERT / 8, (T + 3) / 4), 512, (size_t) std::min(T, 4) * N_EMBD * 4, st,
-                           w.p, w.row_bytes, x, xs, logits, ids, rw, T, vmax, umax, uids, umap, uw);
+                           w.p, w.row_bytes, x, xs, logits, ids, rw, T, vmax, umax, uids, umap, uw, tasks);
             else
                 q4d_launch(k_gate_router2_deep, dim3(N_EXPERT / 4, 1), 256, (size_t) std::min(T, 4) * N_EMBD * 4, st,
                            w.p, w.row_bytes, x, xs, logits, ids, rw, T, vmax, umax, uids, umap, uw);

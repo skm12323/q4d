@@ -77,7 +77,7 @@ private:
     // M2：int8 GEMV（gemv2，Codex 版）路径
     struct Batch2 { std::vector<Gemv2Args> h; Gemv2Args* d = nullptr; int total = 0; ExpertGemvPlan plan; };
     void make_batch2(Batch2& b, std::vector<Gemv2Args> jobs);
-    void run2(const Batch2& b, int tokens = 1);
+    void run2(const Batch2& b, int tokens = 1, const DeepExpertTasks* tasks = nullptr);
     Batch2 b2_attn_[N_LAYER], b2_gu_[N_LAYER], b2_down_[N_LAYER];
     Gemv2Args j2_out_[N_LAYER], j2_head_;
     // M3 verify 批量表：稠密投影/输出投影/LM head 按 T 列；专家按行
@@ -92,6 +92,7 @@ private:
     static constexpr int UMAX = VMAX * TOPK;
     float *u_ge_ = nullptr, *u_ue_ = nullptr, *u_he_ = nullptr, *u_yd_ = nullptr, *u_w_ = nullptr;
     Q8_1Block* u_qhe_ = nullptr; int32_t *u_ids_ = nullptr, *u_map_ = nullptr;
+    DeepExpertTasks* u_tasks_ = nullptr;
     Gemv2Args jv_out_[N_LAYER], jv_head_;
     Q8_1Block *qx_mixed_ = nullptr, *qx_on_ = nullptr, *qx_o_ = nullptr, *qx_he_ = nullptr;
     void hc_mix(const HcW& hw, bool head, int slot, int il);
