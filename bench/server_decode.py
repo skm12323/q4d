@@ -53,8 +53,18 @@ def main():
             xs = [one(a.url, p, a.n) for _ in range(a.runs)]
             med = statistics.median(x[0] for x in xs)
             name = pathlib.Path(f).stem
-            res[name] = {"median_tps": med, "runs": [x[0] for x in xs]}
+            res[name] = {"median_tps": med, "runs": [x[0] for x in xs], "ntok": statistics.median(x[1] for x in xs)}
             print(f"{name:10s} median {med:7.1f} tok/s  " + " ".join(f"{x[0]:.1f}" for x in xs))
+        # 按文件名前缀聚类（agent_edit_0 -> agent_edit）：总 token / 总时间，与 bench/agent24.sh 同口径
+        cls = {}
+        for name, r in res.items():
+            k = name.rsplit("_", 1)[0]
+            if r["median_tps"]: cls.setdefault(k, []).append((r["ntok"], r["ntok"] / r["median_tps"]))
+        for k, v in cls.items():
+            if len(v) > 1:
+                agg = sum(n for n, _ in v) / sum(t for _, t in v)
+                res["agg_" + k] = agg
+                print(f"{k:12s} agg {agg:7.1f} tok/s  ({len(v)} prompts, {sum(n for n, _ in v):.0f} tokens)")
         out = pathlib.Path(__file__).parent / "results" / f"{datetime.date.today()}-{a.tag}-long.json"
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(json.dumps({"tag": a.tag, "n": a.n, "results": res}, indent=1))
