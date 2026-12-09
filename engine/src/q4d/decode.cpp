@@ -374,8 +374,17 @@ void Decoder::forward() {
     Q4D_CK(cudaMemcpyAsync(d_x0_, h_x0_, N_EMBD * 4, cudaMemcpyHostToDevice, st_));
     Q4D_CK(cudaMemcpyAsync(d_pemb_, h_pemb_, N_EMBD * 4, cudaMemcpyHostToDevice, st_));
     emit("ple_embd", d_pemb_, N_EMBD);
+    auto memp = [&](const char* w, int il) {
+        static const bool on = std::getenv("Q4D_MEM_DBG") && std::getenv("Q4D_NO_GRAPH");
+        if (!on) return;
+        Q4D_CK(cudaStreamSynchronize(st_)); size_t fr, tot; Q4D_CK(cudaMemGetInfo(&fr, &tot));
+        std::fprintf(stderr, "q4d mem fwd: %s %d free %zu MiB\n", w, il, fr >> 20);
+    };
+    memp("start", 0);
     hc_init_ss(d_R_, d_x0_, ss(0), w_.L[0].hc_attn.norm, d_xn_, st_);
-    for (int il = 0; il < N_LAYER; ++il) layer(il);
+    memp("init", 0);
+    for (int il = 0; il < N_LAYER; ++il) { layer(il); if (il < 4) memp("layer", il); }
+    memp("layers", N_LAYER);
     emit("h_nextn", d_R_, HC * N_EMBD);
     Q4D_CK(cudaMemcpyAsync(d_hlast_, d_R_, HC * N_EMBD * 4, cudaMemcpyDeviceToDevice, st_));
     hc_mix(w_.hc_head, true, 2 * N_LAYER, -1);
@@ -383,7 +392,9 @@ void Decoder::forward() {
     if (gemv_emulate_q8()) { GemvArgs o; o.w = w_.output; o.x = d_mixed_; o.y = d_logits_; gemv(o, st_); }
     else gemv2(j2_head_, 1, st_);
     emit("result_output", d_logits_, N_VOCAB);
+    memp("head", 0);
     argmax(d_logits_, N_VOCAB, d_tok_, d_tv_, d_ti_, st_);
+    memp("argmax", 0);
     Q4D_CK(cudaMemcpyAsync(h_tok_, d_tok_, 4, cudaMemcpyDeviceToHost, st_));
     advance_pos(d_posn_, st_, gdn_fused_enabled());
 }
