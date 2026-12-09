@@ -39,12 +39,13 @@ int SpecLoop::lookup_depth(int mtp_depth) {
 
 SpecLoop::SpecLoop(Decoder& dec, Mtp& mtp, const ModelW& w, int depth, int max_out, const std::vector<int32_t>& eog)
     : dec_(dec), mtp_(mtp), w_(w), D_(depth), dl_(lookup_depth(depth)), max_out_(max_out) {
-    const int rows = std::max(D_, dl_) + 1;
     if (D_ < 1 || D_ + 1 > Decoder::VMAX) { std::fprintf(stderr, "q4d: SpecLoop depth must be 1..%d\n", Decoder::VMAX - 1); std::abort(); }
-    if (rows > dec.verify_rows_) {
-        std::fprintf(stderr, "q4d: SpecLoop requires a decoder with verify capacity %d\n", rows);
-        std::abort();
+    if (std::max(D_, dl_) + 1 > dec.verify_rows_) {
+        // 长上下文显存不足时 Decoder 只建了浅验证：查找草稿上限钳到其容量内
+        dl_ = std::min(dl_, dec.verify_rows_ - 1);
+        std::fprintf(stderr, "q4d: lookup depth clamped to %d (decoder verify capacity %d)\n", dl_, dec.verify_rows_);
     }
+    const int rows = std::max(D_, dl_) + 1;
     // token 嵌入表整张放显存（IQ4_NL 原样字节）
     const ggml_tensor* te = w.tok_embd;
     if (te->type != GGML_TYPE_IQ4_NL) { std::fprintf(stderr, "q4d: token_embd type %d, expected IQ4_NL\n", (int) te->type); std::abort(); }
