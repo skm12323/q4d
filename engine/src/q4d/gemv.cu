@@ -1554,6 +1554,7 @@ void launch_gemv2(const Gemv2Args& single, const Gemv2Args* jobs, int n_jobs, in
     case 11: q4d_launch(k_gemv2<11>, blocks, threads, 0, st, single, jobs, n_jobs); break;
     case 12: q4d_launch(k_gemv2<12>, blocks, threads, 0, st, single, jobs, n_jobs); break;
     case 13: q4d_launch(k_gemv2<13>, blocks, threads, 0, st, single, jobs, n_jobs); break;
+    default: std::fprintf(stderr, "q4d: gemv2 supports 1..13 tokens, got %d\n", tokens); std::abort();
     }
 }
 

@@ -65,6 +65,33 @@ static bool check_verify(q4d::Decoder& dec, llama_context* ctx, const std::vecto
     return true;
 }
 
+static void memdbg(const char* where) {
+    if (!std::getenv("Q4D_MEM_DBG")) return;
+    size_t fr = 0, tot = 0; Q4D_CK(cudaMemGetInfo(&fr, &tot));
+    std::fprintf(stderr, "q4d mem: %s free %zu MiB\n", where, fr >> 20);
+}
+
+// Fixed-window verify timing (Q4D_VERIFY_BENCH=reps): realistic tokens from greedy decoding, same start state,
+// each T timed reps times. With nsys (Q4D_NO_PDL=1, graph node trace) this gives a per-kernel breakdown by T.
+static void bench_verify(q4d::Decoder& dec, llama_context* ctx, const std::vector<int32_t>& hist, int32_t first, int reps) {
+    constexpr int V = q4d::VMAX_DEEP;
+    int32_t tokens[V + 1] = {first}, out[V];
+    dec.attach(ctx, (int)hist.size(), hist);
+    for (int p = 0; p < V; ++p) tokens[p + 1] = dec.step(tokens[p]);
+    dec.attach(ctx, (int)hist.size(), hist);
+    for (int t = 1; t <= dec.verify_rows(); ++t) dec.verify(tokens, t, out);   // capture
+    std::vector<float> ms(reps);
+    for (int t = 1; t <= dec.verify_rows(); ++t) {
+        for (int i = 0; i < reps; ++i) {
+            const auto t0 = std::chrono::steady_clock::now();
+            dec.verify(tokens, t, out);
+            ms[i] = std::chrono::duration<float, std::micro>(std::chrono::steady_clock::now() - t0).count();
+        }
+        std::sort(ms.begin(), ms.end());
+        std::printf("verify_bench T %2d median_us %.1f min_us %.1f\n", t, ms[reps / 2], ms[0]);
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) return 1;
     const int n_gen = argc > 2 ? std::atoi(argv[2]) : 256;
@@ -126,7 +153,7 @@ int main(int argc, char** argv) {
 
     q4d::ModelW w; q4d::load_model_views(model, w);
     const int dl = ple_pinned ? q4d::SpecLoop::lookup_depth(D) : 0;
-    const bool verify_check = std::getenv("Q4D_VERIFY_CHECK") != nullptr;
+    const bool verify_check = std::getenv("Q4D_VERIFY_CHECK") != nullptr || std::getenv("Q4D_VERIFY_BENCH") != nullptr;
     if (verify_check && max_tail < 2 * q4d::VMAX_DEEP) return 1;
     // MTP（KV + 子词表 head）先于 Decoder 分配，深验证的显存检查只需留 SpecLoop 表与 graph 余量
     q4d::Mtp mtp(w, std::max(8192, N + n_gen + 64));
@@ -154,6 +181,7 @@ int main(int argc, char** argv) {
         }
     }
     q4d::Decoder& dec = *decp;
+    if (const char* vb = std::getenv("Q4D_VERIFY_BENCH")) { bench_verify(dec, ctx, hist, first, std::max(3, std::atoi(vb))); return 0; }
     if (verify_check) return check_verify(dec, ctx, hist, first) ? 0 : 1;
     auto piece = [&](int t) { char pc[128] = {0}; llama_token_to_piece(vocab, t, pc, 127, 0, true); return std::string(pc); };
 
@@ -164,6 +192,7 @@ int main(int argc, char** argv) {
     auto t0 = std::chrono::steady_clock::now();
     for (int i = 0; i < n_gen; ++i) { ref.push_back(x); if (llama_vocab_is_eog(vocab, x)) break; x = dec.step(x); }
     const double t_ref = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    memdbg("after ref greedy");
     if (const char* dp = std::getenv("Q4D_DUMP_TOKENS")) {   // 离线回放用：第 1 行提示 token id，第 2 行贪心输出 token id（空格分隔）
         if (FILE* f = std::fopen(dp, "w")) {
             for (int t : toks) std::fprintf(f, "%d ", t);
@@ -185,6 +214,7 @@ int main(int argc, char** argv) {
     const float* hprev = dh;
     // 预热：各个 T 的 graph 先捕获一次，再重置状态
     { int32_t o[4]; int32_t tt[4] = {first, first, first, first}; for (int T = 1; T <= D + 1; ++T) dec.verify(tt, T, o); }
+    memdbg("after host verify warmup");
     dec.attach(ctx, N, hist);
     std::vector<int> spec; int P = N; x = first; int cycles = 0; long acc_total = 0;
     double t_draft = 0, t_verify = 0, t_catch = 0, t_commit = 0;
@@ -236,6 +266,7 @@ int main(int argc, char** argv) {
                 cycles ? t_commit * 1e3 / cycles : 0.0, cycles ? t_catch * 1e3 / cycles : 0.0);
     std::printf("identical prefix: %zu / %zu %s\n", same, n, same == n ? "(SPEC == GREEDY)" : "(MISMATCH)");
 
+    memdbg("before gpu loop");
     // ---- GPU 常驻循环（同一起点重来一遍）
     if (D >= 1 && !std::getenv("Q4D_NO_GPULOOP")) {
         auto prep = [&]() {

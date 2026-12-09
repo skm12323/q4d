@@ -2483,6 +2483,7 @@ void gate_router(const WView& w, const float* x, size_t xs, float* logits, int32
     static const int nt = [] { const char* v = std::getenv("Q4D_GATE_NT"); return v ? std::atoi(v) : 256; }();   // 尾部每行一个 warp：需 NT/32 ≥ T
     if (!use_old) {
         if (T > 4) {
+            if (T > VMAX_DEEP) { std::fprintf(stderr, "q4d: gate_router deep path supports T <= %d, got %d\n", VMAX_DEEP, T); std::abort(); }
             q4d_launch(k_gate_router2_deep, dim3(N_EXPERT / 4, 1), 256, (size_t) std::min(T, 4) * N_EMBD * 4, st,
                        w.p, w.row_bytes, x, xs, logits, ids, rw, T, vmax, umax, uids, umap, uw);
             return;

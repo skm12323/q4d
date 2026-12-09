@@ -248,7 +248,7 @@ void Decoder::verify_forward(int T) {
             gate_router(L.gate_inp, v_mixed_, SM, v_rl_, v_ids_, v_rw_, T, T, ut, u_ids_, u_map_, u_w_, st_);
             run2(gu, T);
             if (std::getenv("Q4D_DBG_EXPERT_TWICE")) run2(gu, T);
-            if (!dn.plan.fuse_swiglu) {
+            if (!dn.plan.fuse_swiglu || !dn.plan.v3) {   // 深窗非 v3 回退到 gemv2_batch，不消费 sg/su，必须先跑 SwiGLU
                 if (gu.plan.stripes && dn.plan.stripes && dn.plan.v3 && !std::getenv("Q4D_EXPERT_ALLROWS"))
                     swiglu_umap(u_ge_, u_ue_, u_he_, u_map_, T, T, ut, st_, u_qhe_);
                 else
