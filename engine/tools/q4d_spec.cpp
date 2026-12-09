@@ -113,7 +113,7 @@ int main(int argc, char** argv) {
         user = s;
     }
     const std::string prompt = "<|im_start|>user\n" + user + "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
-    if (D < 0 || D + 1 > q4d::Decoder::VMAX) { std::fprintf(stderr, "depth must be 0..%d\n", q4d::Decoder::VMAX - 1); return 1; }
+    if (D < 0 || D + 1 > q4d::VMAX_DEEP) { std::fprintf(stderr, "depth must be 0..%d\n", q4d::VMAX_DEEP - 1); return 1; }
 
     llama_backend_init();
     llama_model_params mp = llama_model_default_params();
@@ -225,7 +225,7 @@ int main(int argc, char** argv) {
     Q4D_CK(cudaMemcpy(dh, hrows.data() + (size_t) (N - 1) * HW, (size_t) HW * 4, cudaMemcpyHostToDevice));
     const float* hprev = dh;
     // 预热：各个 T 的 graph 先捕获一次，再重置状态
-    { int32_t o[4]; int32_t tt[4] = {first, first, first, first}; for (int T = 1; T <= D + 1; ++T) dec.verify(tt, T, o); }
+    { int32_t o[q4d::VMAX_DEEP]; int32_t tt[q4d::VMAX_DEEP]; std::fill_n(tt, q4d::VMAX_DEEP, first); for (int T = 1; T <= D + 1; ++T) dec.verify(tt, T, o); }
     memdbg("after host verify warmup");
     dec.attach(ctx, N, hist);
     std::vector<int> spec; int P = N; x = first; int cycles = 0; long acc_total = 0;
@@ -241,7 +241,7 @@ int main(int argc, char** argv) {
         }
         auto tb = std::chrono::steady_clock::now();
         std::vector<int32_t> tt(D + 1); tt[0] = x; for (int k = 0; k < D; ++k) tt[k + 1] = d[k];
-        int32_t out[q4d::Decoder::VMAX];
+        int32_t out[q4d::VMAX_DEEP];
         dec.verify(tt.data(), D + 1, out);
         auto tv = std::chrono::steady_clock::now();
         int a = 0; while (a < D && d[a] == out[a]) ++a;
