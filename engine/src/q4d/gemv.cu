@@ -914,7 +914,9 @@ __device__ __forceinline__ unsigned sm_addr(const void* p) {
 }
 
 __device__ __forceinline__ void expert_copy(void* dst, const void* src, int bytes, uint64_t* bar) {
-    asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
+    // 目的地必须写 shared::cta：写 shared::cluster 时驱动在首次发射把设备栈上限自动抬到 14608 B，
+    // 按全部常驻线程预留约 3.4 GB 显存（microbench/stack_repro.cu 复现）。非 cluster 发射下两者语义相同。
+    asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
                  :: "r"(sm_addr(dst)), "l"(src), "r"(bytes), "r"(sm_addr(bar)) : "memory");
 }
 
