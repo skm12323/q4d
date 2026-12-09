@@ -54,6 +54,24 @@ __global__ void k_bulk_cta(const uint8_t* src, float* o) {   // 目的地写 sha
     o[threadIdx.x] = buf[threadIdx.x];
 }
 
+__global__ void k_bulk_cta_fence(const uint8_t* src, float* o) {   // bulk_cta + fence.mbarrier_init.release.cluster（引擎同款）
+    extern __shared__ __align__(128) uint8_t buf[];
+    __shared__ uint64_t bar;
+    if (threadIdx.x == 0) {
+        asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(sm_addr(&bar)) : "memory");
+        asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" :: "r"(sm_addr(&bar)), "r"(4096) : "memory");
+        asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
+                     :: "r"(sm_addr(buf)), "l"(src), "r"(4096), "r"(sm_addr(&bar)) : "memory");
+    }
+    asm volatile("{ .reg .pred p; Lw: mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1; @!p bra Lw; }"
+                 :: "r"(sm_addr(&bar)), "r"(0) : "memory");
+    o[threadIdx.x] = buf[threadIdx.x];
+}
+
 __global__ void k_pdl(float* o) {
     asm volatile("griddepcontrol.wait;" ::: "memory");
     o[threadIdx.x] = 3.f;
@@ -91,6 +109,7 @@ int main() {
     k_mbar_wait<<<1, 256>>>(o); report("mbar_wait");
     k_bulk<<<1, 256, 8192>>>(src, o); report("bulk_cluster");
     k_bulk_cta<<<1, 256, 8192>>>(src, o); report("bulk_cta");
+    k_bulk_cta_fence<<<1, 256, 8192>>>(src, o); report("bulk_cta_fence");
     {
         cudaLaunchConfig_t cfg = {}; cfg.gridDim = 1; cfg.blockDim = 256;
         cudaLaunchAttribute at[1]; at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
