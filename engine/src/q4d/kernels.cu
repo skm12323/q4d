@@ -2644,15 +2644,15 @@ k_gate_router3_deep(const uint8_t* W, size_t row_bytes, const float* x, size_t x
         const int slot = threadIdx.x;
         if (slot < sn) {
             unsigned mask = sfirst[slot];
-            int dst = atomicAdd(&task_count, (__popc(mask) + 3) / 4);
+            int dst = atomicAdd(&task_count, (__popc(mask) + DEEP_GROUP_CAP - 1) / DEEP_GROUP_CAP);
             while (mask) {
-                const int nh = min(__popc(mask), 4);
+                const int nh = min(__popc(mask), DEEP_GROUP_CAP);
                 unsigned rows = 0;
                 for (int h = 0; h < nh; ++h) {
                     rows |= (__ffs(mask) - 1) << (4 * h);
                     mask &= mask - 1;
                 }
-                tasks->groups[dst++] = {uint16_t(rows), uint8_t(nh), uint8_t(slot)};
+                tasks->groups[dst++] = {uint32_t(rows), uint8_t(nh), uint8_t(slot), 0, 0};
             }
         }
         __syncthreads();
