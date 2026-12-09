@@ -5,6 +5,7 @@
 #include "q4d/spec_loop.hpp"
 #include "q4d/qsa_idx.cuh"
 #include "llama.h"
+#include <cuda_profiler_api.h>
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
 #include "ggml-cuda.h"
@@ -81,7 +82,9 @@ static void bench_verify(q4d::Decoder& dec, llama_context* ctx, const std::vecto
     dec.attach(ctx, (int)hist.size(), hist);
     for (int t = 1; t <= dec.verify_rows(); ++t) dec.verify(tokens, t, out);   // capture
     std::vector<float> ms(reps);
-    for (int t = 1; t <= dec.verify_rows(); ++t) {
+    const int only = std::getenv("Q4D_VB_ONLY") ? std::atoi(std::getenv("Q4D_VB_ONLY")) : 0;   // 只测这个 T（配合 ncu --profile-from-start off）
+    if (only) Q4D_CK(cudaProfilerStart());
+    for (int t = only ? only : 1; t <= (only ? only : dec.verify_rows()); ++t) {
         for (int i = 0; i < reps; ++i) {
             const auto t0 = std::chrono::steady_clock::now();
             dec.verify(tokens, t, out);
