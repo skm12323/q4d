@@ -39,7 +39,7 @@ int SpecLoop::lookup_depth(int mtp_depth) {
 
 SpecLoop::SpecLoop(Decoder& dec, Mtp& mtp, const ModelW& w, int depth, int max_out, const std::vector<int32_t>& eog)
     : dec_(dec), mtp_(mtp), w_(w), D_(depth), dl_(lookup_depth(depth)), max_out_(max_out) {
-    if (D_ < 1 || D_ + 1 > Decoder::VMAX) { std::fprintf(stderr, "q4d: SpecLoop depth must be 1..%d\n", Decoder::VMAX - 1); std::abort(); }
+    if (D_ < 1 || D_ + 1 > VMAX_DEEP) { std::fprintf(stderr, "q4d: SpecLoop depth must be 1..%d\n", VMAX_DEEP - 1); std::abort(); }
     if (std::max(D_, dl_) + 1 > dec.verify_rows_) {
         // 长上下文显存不足时 Decoder 只建了浅验证：查找草稿上限钳到其容量内
         dl_ = std::min(dl_, dec.verify_rows_ - 1);

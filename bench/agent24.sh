@@ -12,7 +12,7 @@ for cls in ${CLASSES:-edit quote multi}; do
     b=$(basename "$f" .txt)
     rm -f "$OUT/$b.log"
     r=$(flock ~/gpu.lock systemd-run --user --scope -q -p MemoryMax=56G env Q4D_SUBVOCAB=${Q4D_SUBVOCAB:-engine/data/sub64k_p1.i32} \
-        Q4D_DUMP_TOKENS="$OUT/$b.tok" Q4D_SPEC_LOG="$OUT/$b.log" timeout 600 "$BIN" $M $N 3 "@$f" 2>&1)
+        Q4D_DUMP_TOKENS="$OUT/$b.tok" Q4D_SPEC_LOG="$OUT/$b.log" timeout 600 "$BIN" $M $N ${DEPTH:-3} "@$f" 2>&1)
     echo "$r" > "$OUT/$b.out"
     l=$(echo "$r" | grep '^gpu loop')
     [ -z "$l" ] && { echo "$b: no gpu loop line"; continue; }
