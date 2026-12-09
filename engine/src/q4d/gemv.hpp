@@ -106,4 +106,6 @@ ExpertGemvPlan make_expert_gemv_plan(const Gemv2Args* jobs, int n_jobs);
 void gemv2_expert_batch(ExpertGemvPlan plan, const Gemv2Args* d_jobs, int n_jobs,
                         int total_blocks, int tokens, cudaStream_t st, const DeepExpertTasks* tasks = nullptr);
 
+// 深验证 LM head（Q6_K、in = 2048、T = 5..13）专用 kernel；不适用时返回 false，由调用方走 gemv2
+bool gemv2_head_q6k(const Gemv2Args& j, int T, cudaStream_t st);
 }  // namespace q4d
