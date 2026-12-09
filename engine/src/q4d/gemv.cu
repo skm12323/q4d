@@ -1905,10 +1905,13 @@ static void launch_expert_deep_groups(ExpertGemvPlan p, const Gemv2Args* jobs, i
     // Keep at least that many workers even with a small Q4D_EXPERT_SMUL.
     const int slots = tokens * TOPK;
     const int estimated_groups = 24 + (slots - 32) * 3 / 8;
-    static const float wmul = [] { const char* e = std::getenv("Q4D_EXPERT_GWMUL"); return e ? (float) std::atof(e) : 1.f; }();   // 实验：工作 CTA 数倍率
+    // 工作 CTA 数倍率（实测：T ≤ 8 取 1.25、T ≥ 9 取 2 最快）；Q4D_EXPERT_GWMUL 覆盖
+    static const float wenv = [] { const char* e = std::getenv("Q4D_EXPERT_GWMUL"); return e ? (float) std::atof(e) : 0.f; }();
+    const float wmul = wenv > 0.f ? wenv : (tokens <= 8 ? 1.25f : 2.f);
     const int workers = std::max(p.routed, (int) (wmul * estimated_groups * (p.down ? 1 : 2) * p.stripes));
     const int blocks = workers + p.shared * ((tokens + sht - 1) / sht) * 2 * p.stripes + p.scalar;
-    static const int var = [] { const char* e = std::getenv("Q4D_EXPERT_GVAR"); return e ? std::atoi(e) : 0; }();
+    // 默认 VAR=2：同一任务的条带排在相邻 CTA（Codex 原版跨专家交错排，T=5..10 比旧深窗 kernel 慢约 10%，实测是 DRAM 局部性）
+    static const int var = [] { const char* e = std::getenv("Q4D_EXPERT_GVAR"); return e ? std::atoi(e) : 2; }();
 #define Q4D_KG(S, V) (p.down ? (p.kt == 6 ? k_expert_gemv_deep_groups<true, 6, S, V> : k_expert_gemv_deep_groups<true, 5, S, V>)                              : (p.kt == 5 ? k_expert_gemv_deep_groups<false, 5, S, V> : k_expert_gemv_deep_groups<false, 4, S, V>))
     auto k = sht == 4 ? Q4D_KG(4, 0) : sht != 8 ? Q4D_KG(VMAX_DEEP, 0)
            : var == 1 ? Q4D_KG(8, 1) : var == 2 ? Q4D_KG(8, 2) : var == 4 ? Q4D_KG(8, 4) : var == 7 ? Q4D_KG(8, 7) : Q4D_KG(8, 0);

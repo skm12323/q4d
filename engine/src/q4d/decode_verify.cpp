@@ -250,8 +250,8 @@ void Decoder::verify_forward(int T) {
             const int ut = T * TOPK;
             const auto& gu = deep_gu_[il][T];
             const auto& dn = deep_down_[il][T];
-            // 任务表版专家 kernel 只在 T 大时更快（实测 T ≤ 10 时路由部分比旧深窗 kernel 慢约 10%，原因未查明；不是共享专家分组，也不是热专家拆分）；Q4D_EXPERT_GROUPS_T 调阈值
-            static const int groups_t = [] { const char* e = std::getenv("Q4D_EXPERT_GROUPS_T"); return e ? std::atoi(e) : 11; }();
+            // 任务表版专家 kernel（同任务条带相邻排列后 T = 5..13 都比旧深窗 kernel 快）；Q4D_EXPERT_GROUPS_T 调起用的最小 T，Q4D_EXPERT_DEEP_OLD=1 回退
+            static const int groups_t = [] { const char* e = std::getenv("Q4D_EXPERT_GROUPS_T"); return e ? std::atoi(e) : 5; }();
             DeepExpertTasks* tasks = (T >= groups_t && (gu.plan.v3 || dn.plan.v3)) ? u_tasks_ : nullptr;
             gate_router(L.gate_inp, v_mixed_, SM, v_rl_, v_ids_, v_rw_, T, T, ut, u_ids_, u_map_, u_w_, st_, tasks);
             run2(gu, T, tasks);
