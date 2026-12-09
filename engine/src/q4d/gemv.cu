@@ -1659,14 +1659,15 @@ k_expert_gemv_deep(ExpertGemvPlan p, const Gemv2Args* jobs, int tokens) {
 }
 
 // Redistribute the fixed graph grid across the actual groups on each replay.
-template <bool DOWN, int KT>
+// SHT = shared-expert token chunk (4: Codex original; 8 / 13: one pass over up to 8 / 13 rows, same per-row arithmetic).
+template <bool DOWN, int KT, int SHT = 4>
 __global__ void __launch_bounds__(256, 4)
 k_expert_gemv_deep_groups(ExpertGemvPlan p, const Gemv2Args* jobs, int tokens, const DeepExpertTasks* tasks) {
     extern __shared__ __align__(128) uint8_t buf[];
     __shared__ uint64_t bar[2];
-    __shared__ float red[4 * 8];
+    __shared__ float red[(SHT > 4 ? SHT : 4) * 8];   // 共享 gate/up 的双 warp 合并按 t * 8 + warp 存
     constexpr int JOBS_PER_SLOT = DOWN ? 1 : 2;
-    const int chunks = (tokens + 3) / 4;
+    const int chunks = (tokens + SHT - 1) / SHT;
     const int dense_stripes = 2 * p.stripes;
     const int dense_blocks = p.shared * chunks * dense_stripes;
     const int block = blockIdx.x;
@@ -1693,9 +1694,9 @@ k_expert_gemv_deep_groups(ExpertGemvPlan p, const Gemv2Args* jobs, int tokens, c
     const int dense = block - p.scalar;
     if (dense < dense_blocks) {
         const int group = dense / dense_stripes;
-        const int first = (group % chunks) * 4;
-        expert_stripe_deep<4, DOWN, true, KT, true>(jobs[p.routed + group / chunks], dense % dense_stripes,
-            dense_stripes, min(4, tokens - first), buf, bar, red, 0, first);
+        const int first = (group % chunks) * SHT;
+        expert_stripe_deep<SHT, DOWN, true, KT, true>(jobs[p.routed + group / chunks], dense % dense_stripes,
+            dense_stripes, min(SHT, tokens - first), buf, bar, red, 0, first);
         return;
     }
 
@@ -1708,7 +1709,7 @@ k_expert_gemv_deep_groups(ExpertGemvPlan p, const Gemv2Args* jobs, int tokens, c
     const int stripes = min(tiles, (workers - 1 - group_job) / jobs_now + 1);
     if (stripe >= stripes) return;
     const DeepExpertGroup group = tasks->groups[group_job / JOBS_PER_SLOT];
-    const int nh = group.hits, rows = group.rows;
+    const int nh = group.hits; const unsigned rows = group.rows;
     const Gemv2Args& j = jobs[group.slot * JOBS_PER_SLOT + group_job % JOBS_PER_SLOT];
     if (nh == 1)
         expert_stripe_deep<1, DOWN, false, KT, true>(j, stripe, stripes, 1, buf, bar, red, rows);
@@ -1882,15 +1883,20 @@ static void launch_expert_deep_groups(ExpertGemvPlan p, const Gemv2Args* jobs, i
                                       const DeepExpertTasks* tasks, cudaStream_t st) {
     const int tile = std::max(expert_tile_bytes(p.down, false, p.kt, false),
                               expert_tile_bytes(p.down, true, p.kt, false));
-    const int bytes = 2 * tile + 4 * (p.down ? 16 : 64) * sizeof(Q8_1Block);
+    // Q4D_EXPERT_SHT：共享专家每块行数（4 = Codex 原版；8 = 默认，T=13 实测最快；0 = 整窗：T ≤ 8 用 8，否则 13，13 行实例反而慢）
+    static const int sht_env = [] { const char* e = std::getenv("Q4D_EXPERT_SHT"); return e ? std::atoi(e) : 8; }();
+    const int sht = sht_env == 4 ? 4 : sht_env == 8 ? 8 : (tokens <= 8 ? 8 : VMAX_DEEP);
+    const int act_rows = std::max(4, p.down ? sht : std::min(sht, 8));   // 与 expert_stripe_deep 的 PACK_CAP 一致
+    const int bytes = 2 * tile + act_rows * (p.down ? 16 : 64) * sizeof(Q8_1Block);
     // p.routed is also an upper bound on group jobs (one group per hit).
     // Keep at least that many workers even with a small Q4D_EXPERT_SMUL.
     const int slots = tokens * TOPK;
     const int estimated_groups = 24 + (slots - 32) * 3 / 8;
     const int workers = std::max(p.routed, estimated_groups * (p.down ? 1 : 2) * p.stripes);
-    const int blocks = workers + p.shared * ((tokens + 3) / 4) * 2 * p.stripes + p.scalar;
-    auto k = p.down ? (p.kt == 6 ? k_expert_gemv_deep_groups<true, 6> : k_expert_gemv_deep_groups<true, 5>)
-                    : (p.kt == 5 ? k_expert_gemv_deep_groups<false, 5> : k_expert_gemv_deep_groups<false, 4>);
+    const int blocks = workers + p.shared * ((tokens + sht - 1) / sht) * 2 * p.stripes + p.scalar;
+#define Q4D_KG(S) (p.down ? (p.kt == 6 ? k_expert_gemv_deep_groups<true, 6, S> : k_expert_gemv_deep_groups<true, 5, S>)                           : (p.kt == 5 ? k_expert_gemv_deep_groups<false, 5, S> : k_expert_gemv_deep_groups<false, 4, S>))
+    auto k = sht == 4 ? Q4D_KG(4) : sht == 8 ? Q4D_KG(8) : Q4D_KG(VMAX_DEEP);
+#undef Q4D_KG
     q4d_launch(k, blocks, 256, bytes, st, p, jobs, tokens, tasks);
 }
 
