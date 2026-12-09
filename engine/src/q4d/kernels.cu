@@ -1530,6 +1530,7 @@ __global__ void __launch_bounds__(1024) k_router_union(const float* l, int32_t* 
 // 门控 GEMV + 路由（+ T 行并集）合一（M4 P2a）。块 (x, 行)：每块 4 个专家 logit，与 gemv_kernel（F32、in=2048、wpr=2）
 // 同样的 lane 分工与累加 -> logit 逐位相同。每行最后完成的块（计数器）做该行 softmax/top-8（与 k_router 同序列）；
 // 多行时最后完成的行再求并集（与 k_router_union 同顺序）。计数器由最后一个块清零，可被 graph 反复重放。
+__device__ unsigned long long g_union_stat[2];   // 深路由：并集大小累计、调用次数
 __device__ int g_gate_dbg;   // 微基准拆分用：1 = 跳过尾部（top-8 与并集），2 = 连计数器一起跳过，3 = 只跳过并集；正常为 0
 __device__ int g_gate_cnt[8];   // [0..6]：各行计数；[7]：行间计数（T ≤ 6）
 // 尾部（每行最后完成的块）：NT 个线程处理 256 个专家，按"虚拟 warp"（专家 32 个一组）复现 256 线程的 block_max / block_sum
@@ -2431,6 +2432,7 @@ k_gate_router2_deep(const uint8_t* W, size_t row_bytes, const float* x, size_t x
         int acc = 0;
         for (int w = 0; w < 4; ++w) { woff[w] = acc; acc += __popc(wfm[w]); }
         sn = acc;
+        atomicAdd(&g_union_stat[0], (unsigned long long) acc); atomicAdd(&g_union_stat[1], 1ull);   // 深路由并集大小统计（调试读）
     }
     __syncthreads();
     if (threadIdx.x < n_in) {
@@ -2472,6 +2474,14 @@ void router_union(const float* logits, int32_t* ids, float* w, int T, int vmax, 
     if (T > 4) { std::fprintf(stderr, "q4d: router_union supports T <= 4 (use gate_router)\n"); std::abort(); }
     q4d_launch(k_router_union, 1, N_EXPERT * T, 0, st, logits, ids, w, T, vmax, umax, uids, umap, uw);
 }
+double deep_union_avg_reset() {
+    unsigned long long h[2] = {0, 0};
+    Q4D_CK(cudaMemcpyFromSymbol(h, g_union_stat, sizeof h));
+    const unsigned long long z[2] = {0, 0};
+    Q4D_CK(cudaMemcpyToSymbol(g_union_stat, z, sizeof z));
+    return h[1] ? (double) h[0] / (double) h[1] : 0.0;
+}
+
 void gate_router(const WView& w, const float* x, size_t xs, float* logits, int32_t* ids, float* rw, int T, int vmax, int umax,
                  int32_t* uids, int32_t* umap, float* uw, cudaStream_t st) {
     static const int rpb = [] { const char* v = std::getenv("Q4D_GATE_RPB"); return v ? std::atoi(v) : 4; }();

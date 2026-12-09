@@ -1,6 +1,7 @@
 // M3：投机解码端到端（主机驱动的循环）。先跑普通贪心作参考，再跑 MTP 投机，检查逐 token 一致并测速。
 // 用法: q4d_spec <shard1.gguf> [n_gen=256] [depth=2] ["user prompt"]
 #include "q4d/decode.hpp"
+#include "q4d/kernels.cuh"
 #include "q4d/mtp.hpp"
 #include "q4d/spec_loop.hpp"
 #include "q4d/qsa_idx.cuh"
@@ -81,6 +82,7 @@ static void bench_verify(q4d::Decoder& dec, llama_context* ctx, const std::vecto
     for (int p = 0; p < V; ++p) tokens[p + 1] = dec.step(tokens[p]);
     dec.attach(ctx, (int)hist.size(), hist);
     for (int t = 1; t <= dec.verify_rows(); ++t) dec.verify(tokens, t, out);   // capture
+    q4d::deep_union_avg_reset();
     std::vector<float> ms(reps);
     const int only = std::getenv("Q4D_VB_ONLY") ? std::atoi(std::getenv("Q4D_VB_ONLY")) : 0;   // 只测这个 T（配合 ncu --profile-from-start off）
     if (only) Q4D_CK(cudaProfilerStart());
@@ -91,7 +93,8 @@ static void bench_verify(q4d::Decoder& dec, llama_context* ctx, const std::vecto
             ms[i] = std::chrono::duration<float, std::micro>(std::chrono::steady_clock::now() - t0).count();
         }
         std::sort(ms.begin(), ms.end());
-        std::printf("verify_bench T %2d median_us %.1f min_us %.1f\n", t, ms[reps / 2], ms[0]);
+        const double u = q4d::deep_union_avg_reset();
+        std::printf("verify_bench T %2d median_us %.1f min_us %.1f union %.1f\n", t, ms[reps / 2], ms[0], u);
     }
 }
 

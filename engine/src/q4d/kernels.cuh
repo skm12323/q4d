@@ -85,6 +85,7 @@ void moe_union(const int32_t* ids, const float* rw, int T, int vmax, int umax, i
 void router_union(const float* logits, int32_t* ids, float* w, int T, int vmax, int umax, int32_t* uids, int32_t* umap, float* uw,
                   cudaStream_t st);
 // 门控 GEMV（F32 256×2048）+ 路由 + 并集合一（T ≤ 16；T=1 时不求并集）；与 gemv + router_top8 / router_union 逐位相同
+double deep_union_avg_reset();   // 深路由（T > 4）平均并集专家数，读后清零
 void gate_router(const WView& w, const float* x, size_t xs, float* logits, int32_t* ids, float* rw, int T, int vmax, int umax,
                  int32_t* uids, int32_t* umap, float* uw, cudaStream_t st);
 void moe_gather(const float* yd, const int32_t* umap, int T, int vmax, float* ye, size_t ye_stride, cudaStream_t st);
