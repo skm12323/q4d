@@ -392,7 +392,9 @@ void gemv_hc_split(const GemvArgs& a, float* P, cudaStream_t st, int rows, size_
     default:
         if (!deep_chunk_old() && rows >= 5 && rows <= 16) {
             // Q4D_HCS_R：每 CTA 输出行数（默认 2）；0 = v1（每 CTA 1 行）；1x = 每 token 两个 warp（奇偶链各一）、x 行
-            static const int R = [] { const char* e = std::getenv("Q4D_HCS_R"); return e ? std::atoi(e) : 2; }();
+            // 默认按 T 选（实测）：T = 5..8 用双 warp/token、每 CTA 2 行（12），T ≥ 9 用单 warp/token、每 CTA 2 行（2）
+            static const int Renv = [] { const char* e = std::getenv("Q4D_HCS_R"); return e ? std::atoi(e) : -1; }();
+            const int R = Renv >= 0 ? Renv : (rows <= 8 ? 12 : 2);
             switch (R) {
             case 11: q4d_launch(gemv_hc_split_rows2<1>, dim3(a.w.out, HC), 64 * rows, 0, st, a.w, a.x, P, x_stride, p_stride); return;
             case 12: q4d_launch(gemv_hc_split_rows2<2>, dim3((a.w.out + 1) / 2, HC), 64 * rows, 0, st, a.w, a.x, P, x_stride, p_stride); return;
