@@ -2455,6 +2455,187 @@ k_gate_router2_deep(const uint8_t* W, size_t row_bytes, const float* x, size_t x
     }
 }
 
+// v3 deep router (T = 5..13): grid (N_EXPERT / 8, ceil(T / 4)) x 512 threads. Each CTA: 8 experts x one 4-row chunk
+// (more CTAs for the logits GEMV); the last CTA does the tail with 16 warps (one per row, single round).
+// Per-row logits arithmetic and the whole tail are copied from k_gate_router2_deep -> bitwise identical.
+__device__ int g_gate3_cnt;
+__global__ void __launch_bounds__(512)
+k_gate_router3_deep(const uint8_t* W, size_t row_bytes, const float* x, size_t xs, float* l,
+                    int32_t* ids, float* wout, int T, int vmax, int umax,
+                    int32_t* uids, int32_t* umap, float* uw) {
+    constexpr int NT = 512, RPB = NT / 64, NW = NT / 32;
+    constexpr int XCHUNK = 4, MAX_T = 16;
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int r = blockIdx.x * RPB + warp / 2, part = warp % 2;
+    const float* wr = (const float*) (W + (size_t) r * row_bytes);
+    for (int o = threadIdx.x * 128; o < RPB * 8192; o += NT * 128)
+        asm volatile("prefetch.global.L2 [%0];" :: "l"(W + (size_t) blockIdx.x * RPB * row_bytes + o));
+    pdl_sync();
+    {
+        float4 a[8];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) a[k] = *(const float4*) (wr + 4 * (lane + 32 * part) + k * 256);
+        __shared__ float red[XCHUNK][NW];
+        extern __shared__ __align__(16) float xsm[];
+        for (int r0 = blockIdx.y * XCHUNK; r0 < T && r0 < (int) (blockIdx.y + 1) * XCHUNK; r0 += XCHUNK) {
+            const int nr = min(XCHUNK, T - r0);
+            for (int i = threadIdx.x * 4; i < nr * N_EMBD; i += NT * 4) {
+                const int dr = i / N_EMBD, c = i % N_EMBD;
+                *(float4*) (xsm + i) = *(const float4*) (x + (size_t) (r0 + dr) * xs + c);
+            }
+            __syncthreads();
+            for (int dr = 0; dr < nr; ++dr) {
+                const float* xr = xsm + dr * N_EMBD;
+                float4 b[8];
+#pragma unroll
+                for (int k = 0; k < 8; ++k) b[k] = *(const float4*) (xr + 4 * (lane + 32 * part) + k * 256);
+                float s = 0.f;
+#pragma unroll
+                for (int k = 0; k < 8; ++k) s += a[k].x * b[k].x + a[k].y * b[k].y + a[k].z * b[k].z + a[k].w * b[k].w;
+                s = warp_sum(s);
+                if (lane == 0) red[dr][warp] = s;
+            }
+            __syncthreads();
+            if (part == 0 && lane == 0) {
+                for (int dr = 0; dr < nr; ++dr) l[(size_t) (r0 + dr) * N_EXPERT + r] = red[dr][warp] + red[dr][warp + 1];
+            }
+            if (r0 + XCHUNK < T) __syncthreads();
+        }
+    }
+    if (g_gate_dbg == 2) return;
+    __shared__ int last;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        __threadfence();
+        last = atomicAdd(&g_gate3_cnt, 1) == (int) (gridDim.x * gridDim.y) - 1;
+    }
+    __syncthreads();
+    if (!last) return;
+    if (g_gate_dbg == 1) { if (threadIdx.x == 0) g_gate3_cnt = 0; return; }
+    __threadfence();
+
+    __shared__ float cpv[NW][64]; __shared__ int cpi[NW][64];
+    __shared__ int sid[MAX_T][TOPK]; __shared__ float sw[MAX_T][TOPK];
+    if (warp >= T) {
+        for (int i = (warp - T) * 32 + lane; i < umax * vmax; i += (NW - T) * 32) uw[i] = 0.f;
+    }
+    for (int rr = warp; rr < T; rr += NW) {
+        float v[8];
+#pragma unroll
+        for (int g = 0; g < 8; ++g) v[g] = __ldcg(l + (size_t) rr * N_EXPERT + g * 32 + lane);
+        float gm[8];
+#pragma unroll
+        for (int g = 0; g < 8; ++g) gm[g] = v[g];
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1)
+#pragma unroll
+            for (int g = 0; g < 8; ++g) gm[g] = fmaxf(gm[g], __shfl_xor_sync(0xffffffffu, gm[g], o));
+        float mx = -INFINITY;
+#pragma unroll
+        for (int g = 0; g < 8; ++g) mx = fmaxf(mx, gm[g]);
+        float ex[8], gs[8];
+#pragma unroll
+        for (int g = 0; g < 8; ++g) { ex[g] = expf(v[g] - mx); gs[g] = ex[g]; }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1)
+#pragma unroll
+            for (int g = 0; g < 8; ++g) gs[g] += __shfl_xor_sync(0xffffffffu, gs[g], o);
+        float sum = 0.f;
+#pragma unroll
+        for (int g = 0; g < 8; ++g) sum += gs[g];
+        float pv[8]; int pi[8];
+#pragma unroll
+        for (int g = 0; g < 8; ++g) { pv[g] = ex[g] / sum; pi[g] = g * 32 + lane; }
+#pragma unroll
+        for (int k = 2; k <= 32; k <<= 1) {
+#pragma unroll
+            for (int j = k >> 1; j > 0; j >>= 1) {
+                const bool keep_better = ((lane & j) == 0) == ((lane & k) == 0);
+#pragma unroll
+                for (int g = 0; g < 8; ++g) {
+                    const float o = __shfl_xor_sync(0xffffffffu, pv[g], j);
+                    const int oi = __shfl_xor_sync(0xffffffffu, pi[g], j);
+                    if (keep_better == gr_better(o, oi, pv[g], pi[g])) { pv[g] = o; pi[g] = oi; }
+                }
+            }
+        }
+        if (lane < 8) {
+#pragma unroll
+            for (int g = 0; g < 8; ++g) { cpv[warp][g * 8 + lane] = pv[g]; cpi[warp][g * 8 + lane] = pi[g]; }
+        }
+        __syncwarp();
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int c = lane + 32 * h;
+            const float pe = cpv[warp][c]; const int e = cpi[warp][c];
+            int rank = 0;
+#pragma unroll 16
+            for (int j = 0; j < 64; ++j) rank += gr_better(cpv[warp][j], cpi[warp][j], pe, e);
+            if (rank < TOPK) { sid[rr][rank] = e; sw[rr][rank] = pe; }
+        }
+        __syncwarp();
+    }
+    __syncthreads();
+    __shared__ float swn[MAX_T * TOPK];
+    const int n_in = T * TOPK;
+    if (threadIdx.x < n_in) {
+        const int rr = threadIdx.x / TOPK, k = threadIdx.x % TOPK;
+        float ws = 0.f;
+        for (int j = 0; j < TOPK; ++j) ws += sw[rr][j];
+        const float sc = fmaxf(ws, 6.103515625e-05f);
+        const float wn = sw[rr][k] / sc;
+        ids[rr * 8 + k] = sid[rr][k];
+        wout[rr * 8 + k] = wn;
+        swn[rr * 8 + k] = wn;
+    }
+    if (threadIdx.x == 0) g_gate3_cnt = 0;
+    if (g_gate_dbg == 3) return;
+    __syncthreads();
+    __shared__ int sfirst[MAX_T * TOPK], sm[MAX_T * TOPK], su[MAX_T * TOPK];
+    __shared__ unsigned wfm[4];
+    __shared__ int woff[4], sn;
+    if (threadIdx.x < n_in) {
+        const int i = threadIdx.x, my = sid[i / TOPK][i % TOPK];
+        int first = i;
+        for (int j = 0; j < i; ++j) {
+            if (sid[j / TOPK][j % TOPK] == my) { first = j; break; }
+        }
+        sfirst[i] = first;
+    }
+    __syncthreads();
+    if (warp < 4) {
+        const int i = threadIdx.x;
+        const unsigned fm = __ballot_sync(0xffffffffu, i < n_in && sfirst[i] == i);
+        if (lane == 0) wfm[warp] = fm;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        int acc = 0;
+        for (int w = 0; w < 4; ++w) { woff[w] = acc; acc += __popc(wfm[w]); }
+        sn = acc;
+        atomicAdd(&g_union_stat[0], (unsigned long long) acc); atomicAdd(&g_union_stat[1], 1ull);   // 深路由并集大小统计（调试读）
+    }
+    __syncthreads();
+    if (threadIdx.x < n_in) {
+        const int i = threadIdx.x, first = sfirst[i];
+        const int fw = first >> 5, fl = first & 31;
+        const int slot = woff[fw] + __popc(wfm[fw] & ((1u << fl) - 1u));
+        sm[i] = slot;
+        if (first == i) su[slot] = sid[i / TOPK][i % TOPK];
+    }
+    __syncthreads();
+    for (int u = threadIdx.x; u < umax; u += NT) uids[u] = u < sn ? su[u] : -1;
+    if (NW <= T) {
+        for (int i = threadIdx.x; i < umax * vmax; i += NT) uw[i] = 0.f;
+    }
+    __syncthreads();
+    if (threadIdx.x < n_in) {
+        const int i = threadIdx.x;
+        umap[i] = sm[i];
+        uw[sm[i] * vmax + i / TOPK] = swn[i];
+    }
+}
+
 template <bool CommitState> __global__ void k_advance(int32_t* p, int rows) {
     pdl_sync();
     p[0] += rows; p[1] += rows;
@@ -2494,8 +2675,13 @@ void gate_router(const WView& w, const float* x, size_t xs, float* logits, int32
     if (!use_old) {
         if (T > 4) {
             if (T > VMAX_DEEP) { std::fprintf(stderr, "q4d: gate_router deep path supports T <= %d, got %d\n", VMAX_DEEP, T); std::abort(); }
-            q4d_launch(k_gate_router2_deep, dim3(N_EXPERT / 4, 1), 256, (size_t) std::min(T, 4) * N_EMBD * 4, st,
-                       w.p, w.row_bytes, x, xs, logits, ids, rw, T, vmax, umax, uids, umap, uw);
+            static const bool deep_old = std::getenv("Q4D_GATE_DEEP_OLD") != nullptr;   // 回退 Gemini 版（64 CTA、尾部 8 warp）
+            if (!deep_old)
+                q4d_launch(k_gate_router3_deep, dim3(N_EXPERT / 8, (T + 3) / 4), 512, (size_t) std::min(T, 4) * N_EMBD * 4, st,
+                           w.p, w.row_bytes, x, xs, logits, ids, rw, T, vmax, umax, uids, umap, uw);
+            else
+                q4d_launch(k_gate_router2_deep, dim3(N_EXPERT / 4, 1), 256, (size_t) std::min(T, 4) * N_EMBD * 4, st,
+                           w.p, w.row_bytes, x, xs, logits, ids, rw, T, vmax, umax, uids, umap, uw);
             return;
         }
 #define Q4D_GR2(N)     if (T == 1) q4d_launch(k_gate_router2<N, false>, dim3(N_EXPERT / (N / 64), 1), N, N_EMBD * 4, st, w.p, w.row_bytes, x, xs, logits, ids, rw, 1, vmax, umax, uids, umap, uw);     else q4d_launch(k_gate_router2<N, true>, dim3(N_EXPERT / (N / 64), 1), N, (size_t) T * N_EMBD * 4, st, w.p, w.row_bytes, x, xs, logits, ids, rw, T, vmax, umax, uids, umap, uw);
