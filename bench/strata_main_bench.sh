@@ -31,6 +31,7 @@ EOF
 }
 run() {  # arm
   local arm=$1 extra="" envs=""
+  if [ "$arm" = nospec ]; then extra=', "--spec", "0"'; fi   # 后出现的 --spec 覆盖前面的 5：测不投机的单步速度
   if [ "$arm" = draftvocab ]; then
     extra=", \"--mtp-draft-vocab\", \"$TREE/terminal/data/draft_vocab_en.bin\""
     envs="STRATA_HC_Q8=1 STRATA_SPEC_COST=1"
