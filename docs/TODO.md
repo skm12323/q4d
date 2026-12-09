@@ -5,7 +5,7 @@
 ## 建议执行顺序（12-09 晚重排，依据收益 / 场景 / 复杂度 / 耗时，详见对话汇报）
 1. ~~复述类查找草稿策略~~：已完成（见四），默认改为 6 / 0.6 / 16。
 2. ~~MTP 草稿加深到 5~~：已合入（见四），默认深度 5；全套回归进行中。
-3. **新 MTP 上 R2A 式微调**（进行中）：12-10 用户同意下载 CUDA 版 PyTorch（装到 `~/draft-train/venv`），特征需重导（约 8 分钟、约 30 GB），训练约 1.7 GPU 小时，夜间跑。12-10 03:20 已在服务器后台启动无人值守脚本 `~/ft_night.sh`（副本 `docs/draft-train/scripts/ft_night.sh`）：等 PyTorch 与回归 → 编译 tap 版 llama.cpp 与导出工具 → 共享权重 / 初始权重 → 标签与 nextn 特征导出 → R2A 式训练（初始 = 新 MTP）→ 重量化写入 `~/models/mtp-newft` → 智能体 + 原 24 条对比 newft / new / ft2。日志 `~/logs/ft_night.log`，结果 `/tmp/ft_eval/sum.txt`；任一步失败会写 FAIL 并停下。
+3. **新 MTP 上 R2A 式微调**（进行中）：12-10 用户同意下载 CUDA 版 PyTorch（装到 `~/draft-train/venv`），特征需重导（约 8 分钟、约 30 GB），训练约 1.7 GPU 小时，夜间跑。12-10 03:20 已在服务器后台启动无人值守脚本 `~/ft_night.sh`（副本 `docs/draft-train/scripts/ft_night.sh`）：等 PyTorch 与回归 → 编译 tap 版 llama.cpp 与导出工具 → 共享权重 / 初始权重 → 标签与 nextn 特征导出 → R2A 式训练（初始 = 新 MTP）→ 重量化写入 `~/models/mtp-newft` → 智能体 + 原 24 条对比 newft / new / ft2。日志 `~/logs/ft_night.log`，结果 `/tmp/ft_eval/sum.txt`；任一步失败会写 FAIL 并停下。03:30 已提前跑通不占 GPU 的步骤：tap 版 llama.cpp + feat_export / nextn_export 编译、共享权重、新 MTP 初始权重（mtp_train 可正常加载）；PyTorch 2.14.1+cu130 可用。
 4. **MTP 追赶（catch-up）成本**：已从智能体逐轮日志读出约 365–435 µs/轮（约占 4–5%），只算前缀 K/V 最多省 1–2%，降低优先级。
 5. 深验证小项：up_mix 尾组、PLE 投影共享、删无消费者写回（合计约 65–280 µs）。约 1 天。
 6. GDN 深窗去重（100–260 µs）：高复杂度，1–2 天。
