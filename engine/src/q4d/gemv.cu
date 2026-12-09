@@ -1487,7 +1487,7 @@ __device__ __forceinline__ void dp_expert_v3_deep(const uint8_t* row, const Expe
     }
 }
 
-template <int MAX_T, bool DOWN, bool SHARED, int KT, bool GROUP = false>
+template <int MAX_T, bool DOWN, bool SHARED, int KT, int GROUP = 0>
 __device__ __forceinline__ void expert_stripe_deep(const Gemv2Args& j, int stripe, int stripes, int tokens,
                                                    uint8_t* buf, uint64_t* bar, float* red, uint64_t rmap_bits = 0, int row0 = 0) {
     constexpr int NX = DOWN ? 16 : 64;
@@ -1546,7 +1546,7 @@ __device__ __forceinline__ void expert_stripe_deep(const Gemv2Args& j, int strip
 
     const Q8_1Block* qx = j.qx;
     if constexpr (GROUP && SHARED) qx += row0 * NX;
-    constexpr bool CACHE_DOWN = GROUP && DOWN && !SHARED && MAX_T <= 2;
+    constexpr bool CACHE_DOWN = GROUP == 1 && DOWN && !SHARED && MAX_T <= 2;
     ExpertLaneX cache[2][CACHE_DOWN ? MAX_T : 1];
     if (DOWN && fused) {
         for (int idx = warp; idx < nh * NX; idx += WARPS) {
@@ -1660,7 +1660,8 @@ k_expert_gemv_deep(ExpertGemvPlan p, const Gemv2Args* jobs, int tokens) {
 
 // Redistribute the fixed graph grid across the actual groups on each replay.
 // SHT = shared-expert token chunk (4: Codex original; 8 / 13: one pass over up to 8 / 13 rows, same per-row arithmetic).
-template <bool DOWN, int KT, int SHT = 4>
+// VAR（实验）：bit0 = 路由只用 4 行实例；bit1 = 按任务连续排 CTA（同一专家的条带相邻）；bit2 = down 不用寄存器缓存
+template <bool DOWN, int KT, int SHT = 4, int VAR = 0>
 __global__ void __launch_bounds__(256, 4)
 k_expert_gemv_deep_groups(ExpertGemvPlan p, const Gemv2Args* jobs, int tokens, const DeepExpertTasks* tasks) {
     extern __shared__ __align__(128) uint8_t buf[];
@@ -1695,7 +1696,7 @@ k_expert_gemv_deep_groups(ExpertGemvPlan p, const Gemv2Args* jobs, int tokens, c
     if (dense < dense_blocks) {
         const int group = dense / dense_stripes;
         const int first = (group % chunks) * SHT;
-        expert_stripe_deep<SHT, DOWN, true, KT, true>(jobs[p.routed + group / chunks], dense % dense_stripes,
+        expert_stripe_deep<SHT, DOWN, true, KT, 1>(jobs[p.routed + group / chunks], dense % dense_stripes,
             dense_stripes, min(SHT, tokens - first), buf, bar, red, 0, first);
         return;
     }
@@ -1704,19 +1705,31 @@ k_expert_gemv_deep_groups(ExpertGemvPlan p, const Gemv2Args* jobs, int tokens, c
     const int worker = dense - dense_blocks;
     const int jobs_now = tasks->count * JOBS_PER_SLOT;
     if (!jobs_now) return;
-    const int group_job = worker % jobs_now, stripe = worker / jobs_now;
     constexpr int tiles = (DOWN ? 2048 : 512) / expert_tile_rows(DOWN, false, false);
-    const int stripes = min(tiles, (workers - 1 - group_job) / jobs_now + 1);
-    if (stripe >= stripes) return;
+    int group_job, stripe, stripes;
+    if constexpr (VAR & 2) {
+        stripes = min(tiles, max(1, workers / jobs_now));
+        group_job = worker / stripes; stripe = worker % stripes;
+        if (group_job >= jobs_now) return;
+    } else {
+        group_job = worker % jobs_now; stripe = worker / jobs_now;
+        stripes = min(tiles, (workers - 1 - group_job) / jobs_now + 1);
+        if (stripe >= stripes) return;
+    }
     const DeepExpertGroup group = tasks->groups[group_job / JOBS_PER_SLOT];
     const int nh = group.hits; const unsigned rows = group.rows;
     const Gemv2Args& j = jobs[group.slot * JOBS_PER_SLOT + group_job % JOBS_PER_SLOT];
-    if (nh == 1)
-        expert_stripe_deep<1, DOWN, false, KT, true>(j, stripe, stripes, 1, buf, bar, red, rows);
-    else if (nh == 2)
-        expert_stripe_deep<2, DOWN, false, KT, true>(j, stripe, stripes, 2, buf, bar, red, rows);
-    else
-        expert_stripe_deep<4, DOWN, false, KT, true>(j, stripe, stripes, nh, buf, bar, red, rows);
+    constexpr int G = (VAR & 4) ? 2 : 1;
+    if constexpr (VAR & 1) {
+        expert_stripe_deep<4, DOWN, false, KT, G>(j, stripe, stripes, nh, buf, bar, red, rows);
+    } else {
+        if (nh == 1)
+            expert_stripe_deep<1, DOWN, false, KT, G>(j, stripe, stripes, 1, buf, bar, red, rows);
+        else if (nh == 2)
+            expert_stripe_deep<2, DOWN, false, KT, G>(j, stripe, stripes, 2, buf, bar, red, rows);
+        else
+            expert_stripe_deep<4, DOWN, false, KT, G>(j, stripe, stripes, nh, buf, bar, red, rows);
+    }
 }
 
 void launch_gemv2(const Gemv2Args& single, const Gemv2Args* jobs, int n_jobs, int blocks,
@@ -1892,10 +1905,13 @@ static void launch_expert_deep_groups(ExpertGemvPlan p, const Gemv2Args* jobs, i
     // Keep at least that many workers even with a small Q4D_EXPERT_SMUL.
     const int slots = tokens * TOPK;
     const int estimated_groups = 24 + (slots - 32) * 3 / 8;
-    const int workers = std::max(p.routed, estimated_groups * (p.down ? 1 : 2) * p.stripes);
+    static const float wmul = [] { const char* e = std::getenv("Q4D_EXPERT_GWMUL"); return e ? (float) std::atof(e) : 1.f; }();   // 实验：工作 CTA 数倍率
+    const int workers = std::max(p.routed, (int) (wmul * estimated_groups * (p.down ? 1 : 2) * p.stripes));
     const int blocks = workers + p.shared * ((tokens + sht - 1) / sht) * 2 * p.stripes + p.scalar;
-#define Q4D_KG(S) (p.down ? (p.kt == 6 ? k_expert_gemv_deep_groups<true, 6, S> : k_expert_gemv_deep_groups<true, 5, S>)                           : (p.kt == 5 ? k_expert_gemv_deep_groups<false, 5, S> : k_expert_gemv_deep_groups<false, 4, S>))
-    auto k = sht == 4 ? Q4D_KG(4) : sht == 8 ? Q4D_KG(8) : Q4D_KG(VMAX_DEEP);
+    static const int var = [] { const char* e = std::getenv("Q4D_EXPERT_GVAR"); return e ? std::atoi(e) : 0; }();
+#define Q4D_KG(S, V) (p.down ? (p.kt == 6 ? k_expert_gemv_deep_groups<true, 6, S, V> : k_expert_gemv_deep_groups<true, 5, S, V>)                              : (p.kt == 5 ? k_expert_gemv_deep_groups<false, 5, S, V> : k_expert_gemv_deep_groups<false, 4, S, V>))
+    auto k = sht == 4 ? Q4D_KG(4, 0) : sht != 8 ? Q4D_KG(VMAX_DEEP, 0)
+           : var == 1 ? Q4D_KG(8, 1) : var == 2 ? Q4D_KG(8, 2) : var == 4 ? Q4D_KG(8, 4) : var == 7 ? Q4D_KG(8, 7) : Q4D_KG(8, 0);
 #undef Q4D_KG
     q4d_launch(k, blocks, 256, bytes, st, p, jobs, tokens, tasks);
 }
