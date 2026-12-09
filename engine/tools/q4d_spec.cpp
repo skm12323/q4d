@@ -166,6 +166,7 @@ int main(int argc, char** argv) {
     }
     // 深验证（查找草稿 > VMAX-1）多占约 0.6 GiB。长上下文时 KV 已占满显存，先按深验证建 Decoder，
     // 剩余显存不够后面的 SpecLoop 表 + graph 余量时，退回浅验证（SpecLoop 会把查找上限钳到 VMAX-1）。
+    memdbg("before decoder");
     std::unique_ptr<q4d::Decoder> decp(new q4d::Decoder(w, max_tail, verify_check ? q4d::VMAX_DEEP : std::max(D, dl) + 1));
     if (!verify_check && decp->verify_rows() > q4d::Decoder::VMAX) {
         size_t fr = 0, tot = 0; Q4D_CK(cudaMemGetInfo(&fr, &tot));
@@ -188,7 +189,10 @@ int main(int argc, char** argv) {
     // ---- 参考：普通贪心
     dec.attach(ctx, N, hist);
     std::vector<int> ref; int x = first;
-    dec.step(x); dec.attach(ctx, N, hist);   // 预热（捕获 graph）后重置
+    memdbg("after attach");
+    dec.step(x);
+    memdbg("after first step");
+    dec.attach(ctx, N, hist);   // 预热（捕获 graph）后重置
     auto t0 = std::chrono::steady_clock::now();
     for (int i = 0; i < n_gen; ++i) { ref.push_back(x); if (llama_vocab_is_eog(vocab, x)) break; x = dec.step(x); }
     const double t_ref = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
