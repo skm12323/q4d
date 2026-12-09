@@ -31,12 +31,21 @@ EOF
 }
 run() {  # arm
   local arm=$1 extra="" envs=""
-  if [ "$arm" = nospec ]; then extra=', "--spec", "0"'; fi   # 后出现的 --spec 覆盖前面的 5：测不投机的单步速度
+  # nospec：从配置里删掉 --spec / --spec-min-p / --mtp（追加 --spec 0 不生效，服务层仍起 MTP），测不投机的单步速度
   if [ "$arm" = draftvocab ]; then
     extra=", \"--mtp-draft-vocab\", \"$TREE/terminal/data/draft_vocab_en.bin\""
     envs="STRATA_HC_Q8=1 STRATA_SPEC_COST=1"
   fi
   local cfg="$HOME/models/strata/$TAG-$arm.json"; mkcfg "$cfg" "$extra"
+  if [ "$arm" = nospec ]; then "$PY" - "$cfg" <<'PYX'
+import json, sys
+c = json.load(open(sys.argv[1])); a = c["args"]; out = []; i = 0
+while i < len(a):
+    if a[i] in ("--spec", "--spec-min-p", "--mtp"): i += 2; continue
+    out.append(a[i]); i += 1
+c["args"] = out; json.dump(c, open(sys.argv[1], "w"), indent=1)
+PYX
+  fi
   flock "$HOME/gpu.lock" systemd-run --user --scope -q -p MemoryMax=56G bash -c "
     cd '$TREE/terminal' && exec env $envs '$PY' -m serve.server --engine strata --config '$cfg' --port 18080 --no-api-key \
         > '$HOME/logs/$TAG-$arm.log' 2>&1 &   # exec：\$! 就是服务进程
