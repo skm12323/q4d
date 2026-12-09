@@ -108,4 +108,5 @@ void gemv2_expert_batch(ExpertGemvPlan plan, const Gemv2Args* d_jobs, int n_jobs
 
 // 深验证 LM head（Q6_K、in = 2048、T = 5..13）专用 kernel；不适用时返回 false，由调用方走 gemv2
 bool gemv2_head_q6k(const Gemv2Args& j, int T, cudaStream_t st);
+void gemv2_set_kq_bouter(int on);   // 深验证稠密 K-quant 多行复用激活（默认开）
 }  // namespace q4d

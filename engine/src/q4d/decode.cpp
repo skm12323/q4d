@@ -37,6 +37,7 @@ Decoder::Decoder(const ModelW& w, int max_tail, int verify_rows)
     if (verify_rows_ > VMAX_DEEP) { std::fprintf(stderr, "q4d: verify capacity exceeds %d\n", VMAX_DEEP); std::abort(); }
     const int slots = verify_rows_ > VMAX ? DEEP_SLOTS : RECUR_SLOTS;
     Q4D_CK(cudaStreamCreateWithFlags(&st_, cudaStreamNonBlocking));
+    if (const char* e = std::getenv("Q4D_KQ_BOUTER"); e && e[0] == '0') gemv2_set_kq_bouter(0);
     for (int il = 0; il < N_LAYER; ++il) {
         if (!is_qsa(il)) {
             d_S_[il] = dalloc(slots * GDN_STATE_SIZE);

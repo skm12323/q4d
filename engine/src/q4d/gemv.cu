@@ -765,6 +765,7 @@ __device__ __forceinline__ void dp_q6_K(const uint8_t* row, const Q8_1Block* x, 
     }
 }
 
+__device__ int g_kq_bouter = 1;   // 深验证（T ≥ 5）稠密 K-quant 多行复用激活；gemv2_set_kq_bouter 可关
 #ifndef Q4D_GEMV2_MINB
 #define Q4D_GEMV2_MINB 8   // 压寄存器提高驻留 warp 数（sm_120 上实测 56–64 寄存器）；实测比不加快 2–4%
 #endif
@@ -826,6 +827,13 @@ __global__ void __launch_bounds__(32 * GEMV_WARPS, T <= 8 ? Q4D_GEMV2_MINB : 4) 
         if (R == 4) { if (q5) kq_rows<T, true, 4>(j, rbase, nr, lane); else kq_rows<T, false, 4>(j, rbase, nr, lane); }
         else { if (q5) kq_rows<T, true, 2>(j, rbase, nr, lane); else kq_rows<T, false, 2>(j, rbase, nr, lane); }
 #else
+        if constexpr (T >= 5) {   // 深验证：激活每超块读一次、R 行复用（浅路径实测不更快，T ≥ 5 时激活重读是主因）；Q4D_KQ_BOUTER=0 关
+            if (g_kq_bouter) {
+                if (R == 4) { if (q5) kq_bouter<T, true, 4>(j, rbase, nr, lane); else kq_bouter<T, false, 4>(j, rbase, nr, lane); }
+                else { if (q5) kq_bouter<T, true, 2>(j, rbase, nr, lane); else kq_bouter<T, false, 2>(j, rbase, nr, lane); }
+                return;
+            }
+        }
         // 逐行循环（不展开）：寄存器与单行版相同，序言（定位 job、读 mat_ids）摊到 R 行上
         const int mat = a.mat_ids ? a.mat_ids[a.mat_slot] : a.mat;
         const uint8_t* base = a.w.p + (size_t) mat * a.w.mat_bytes + (size_t) a.r0 * a.w.row_bytes;
@@ -2053,8 +2061,8 @@ void gemv2_batch(const Gemv2Args* d_jobs, int n_jobs, int total_blocks, int toke
 }
 
 bool gemv2_head_q6k(const Gemv2Args& j, int T, cudaStream_t st) {
-    // Q4D_HEAD_R：每 warp 行数（默认 2；0 = 关闭，走 k_gemv2）
-    static const int R = [] { const char* e = std::getenv("Q4D_HEAD_R"); return e ? std::atoi(e) : 2; }();
+    // Q4D_HEAD_R：每 warp 行数（默认 4，实测略优于 2；0 = 关闭，走 k_gemv2）
+    static const int R = [] { const char* e = std::getenv("Q4D_HEAD_R"); return e ? std::atoi(e) : 4; }();
     const GemvArgs& a = j.a;
     if (!R || a.w.type != WType::Q6_K || a.w.in != 2048 || a.mode != 0 || a.y_scale || a.mat_ids || a.r0 != 0 || a.nrows >= 0
         || a.mat != 0 || !j.qx || T < 5 || T > VMAX_DEEP)
@@ -2063,5 +2071,7 @@ bool gemv2_head_q6k(const Gemv2Args& j, int T, cudaStream_t st) {
     if (R == 4) return launch_head_q6k_r<4>(j, T, st);
     return launch_head_q6k_r<2>(j, T, st);
 }
+
+void gemv2_set_kq_bouter(int on) { Q4D_CK(cudaMemcpyToSymbol(g_kq_bouter, &on, sizeof on)); }
 
 }  // namespace q4d
