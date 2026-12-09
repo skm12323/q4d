@@ -1,0 +1,112 @@
+{
+ "tag": "strata-main-3c18849d1-UD-Q4_K_XL-base",
+ "url": "http://127.0.0.1:18080",
+ "n": 256,
+ "results": {
+  "code": {
+   "median_tps": 568.1,
+   "runs": [
+    {
+     "tps": 548.4,
+     "n": 256,
+     "draft_n": 249,
+     "draft_n_accepted": 181
+    },
+    {
+     "tps": 568.3,
+     "n": 256,
+     "draft_n": 240,
+     "draft_n_accepted": 183
+    },
+    {
+     "tps": 568.1,
+     "n": 256,
+     "draft_n": 240,
+     "draft_n_accepted": 183
+    },
+    {
+     "tps": 568.1,
+     "n": 256,
+     "draft_n": 240,
+     "draft_n_accepted": 183
+    },
+    {
+     "tps": 568.3,
+     "n": 256,
+     "draft_n": 240,
+     "draft_n_accepted": 183
+    }
+   ]
+  },
+  "prose": {
+   "median_tps": 345.0,
+   "runs": [
+    {
+     "tps": 345.1,
+     "n": 256,
+     "draft_n": 247,
+     "draft_n_accepted": 108
+    },
+    {
+     "tps": 344.9,
+     "n": 256,
+     "draft_n": 247,
+     "draft_n_accepted": 108
+    },
+    {
+     "tps": 345.1,
+     "n": 256,
+     "draft_n": 247,
+     "draft_n_accepted": 108
+    },
+    {
+     "tps": 345.0,
+     "n": 256,
+     "draft_n": 247,
+     "draft_n_accepted": 108
+    },
+    {
+     "tps": 344.9,
+     "n": 256,
+     "draft_n": 247,
+     "draft_n_accepted": 108
+    }
+   ]
+  },
+  "zh": {
+   "median_tps": 333.6,
+   "runs": [
+    {
+     "tps": 333.5,
+     "n": 256,
+     "draft_n": 245,
+     "draft_n_accepted": 100
+    },
+    {
+     "tps": 333.5,
+     "n": 256,
+     "draft_n": 245,
+     "draft_n_accepted": 100
+    },
+    {
+     "tps": 333.6,
+     "n": 256,
+     "draft_n": 245,
+     "draft_n_accepted": 100
+    },
+    {
+     "tps": 333.6,
+     "n": 256,
+     "draft_n": 245,
+     "draft_n_accepted": 100
+    },
+    {
+     "tps": 333.6,
+     "n": 256,
+     "draft_n": 245,
+     "draft_n_accepted": 100
+    }
+   ]
+  }
+ }
+}
