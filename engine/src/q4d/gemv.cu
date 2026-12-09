@@ -1696,6 +1696,22 @@ static void launch_expert_deep(ExpertGemvPlan p, const Gemv2Args* jobs, int toke
     q4d_launch(k, blocks, 256, bytes, st, p, jobs, tokens);
 }
 
+void expert_debug_attrs() {
+    auto pr = [](const char* n, const void* f) {
+        cudaFuncAttributes a; Q4D_CK(cudaFuncGetAttributes(&a, f));
+        std::fprintf(stderr, "q4d attr %s: local %zu regs %d static_smem %zu\n", n, a.localSizeBytes, a.numRegs, a.sharedSizeBytes);
+    };
+    pr("expert<1,gu,q4>", (const void*) k_expert_gemv<1, false, 4, false, false>);
+    pr("expert<1,gu,q5>", (const void*) k_expert_gemv<1, false, 5, false, false>);
+    pr("expert<1,dn,q5>", (const void*) k_expert_gemv<1, true, 5, false, false>);
+    pr("expert<1,dn,q6>", (const void*) k_expert_gemv<1, true, 6, false, false>);
+    pr("deep<13,gu,q4>", (const void*) k_expert_gemv_deep<13, false, 4>);
+    pr("deep<13,dn,q6>", (const void*) k_expert_gemv_deep<13, true, 6>);
+    size_t st = 0, heap = 0, pf = 0; Q4D_CK(cudaDeviceGetLimit(&st, cudaLimitStackSize));
+    Q4D_CK(cudaDeviceGetLimit(&heap, cudaLimitMallocHeapSize)); Q4D_CK(cudaDeviceGetLimit(&pf, cudaLimitPrintfFifoSize));
+    std::fprintf(stderr, "q4d limits: stack %zu heap %zu printf %zu\n", st, heap, pf);
+}
+
 void gemv2_expert_batch(ExpertGemvPlan plan, const Gemv2Args* jobs, int n_jobs, int blocks,
                         int tokens, cudaStream_t st) {
     if (plan.stripes && tokens >= 1 && tokens <= VMAX_DEEP) {

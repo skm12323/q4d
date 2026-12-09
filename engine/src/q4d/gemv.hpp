@@ -95,4 +95,5 @@ ExpertGemvPlan make_expert_gemv_plan(const Gemv2Args* jobs, int n_jobs);
 void gemv2_expert_batch(ExpertGemvPlan plan, const Gemv2Args* d_jobs, int n_jobs,
                         int total_blocks, int tokens, cudaStream_t st);
 
+void expert_debug_attrs();   // 调试：打印专家 kernel 的本地内存与设备栈上限
 }  // namespace q4d
