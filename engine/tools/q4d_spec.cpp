@@ -178,8 +178,10 @@ int main(int argc, char** argv) {
     if (max_tail < n_gen + 2 * q4d::Decoder::VMAX) { std::fprintf(stderr, "prompt %d tokens too long for n_gen %d (indexer limit %d)\n", N, n_gen, q4d::IDX_MAX_POOLS * q4d::KPOOL); return 1; }
     llama_context_params cp = llama_context_default_params();
     // 分段预填充：每个 token 都要输出（取 MTP 用的 h），一次全输出时 logits 缓冲 = N × 词表 × 4 B（64K 提示约 60 GB）
-    constexpr int PCH = 1024;
+    const int PCH = std::getenv("Q4D_UBATCH") ? std::max(1024, std::atoi(std::getenv("Q4D_UBATCH"))) : 1024;
     cp.n_ctx = std::max(4096, N + n_gen + 512); cp.n_batch = 4096; cp.n_ubatch = 512;
+    // Q4D_UBATCH：预填充 ubatch（KV 放主机内存时大 ubatch 摊薄 PCIe 稀疏读取；掩码计算缓冲 ∝ n_ctx × ubatch）
+    if (const char* ub = std::getenv("Q4D_UBATCH")) { cp.n_ubatch = std::max(64, std::atoi(ub)); cp.n_batch = std::max<int>(cp.n_batch, cp.n_ubatch); }
     llama_context* ctx = llama_init_from_model(model, cp);
     llama_set_embeddings_nextn(ctx, true, false);
     const int HW = q4d::HC * q4d::N_EMBD;
