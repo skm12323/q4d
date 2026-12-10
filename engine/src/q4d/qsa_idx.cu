@@ -5,6 +5,7 @@
 #include "qsa_idx.cuh"
 #include <cstdlib>
 #include <cuda_fp16.h>
+#include <cooperative_groups.h>
 #include <cmath>
 
 namespace q4d {
@@ -139,6 +140,73 @@ __global__ void k_idx_score(const float* qi, const int32_t* pos_n, const uint16_
     } else if (first < nv) {
         const auto* pooled = idx_row(ibase, n_base, itail, KPOOL * first + KPOOL - 1) + IDX_DIM;
         idx_score_pool(qi, pooled, score + first);
+    }
+}
+
+// Eight lanes per pool. Lane l computes old lanes l, l+8, l+16, l+24;
+// the first two XOR stages can then run locally in exactly the old tree.
+constexpr int ScoreThreads = 128, ScoreTile = 32;
+static_assert(IDX_DIM == 128 && IDX_HEADS == 4);
+__global__ void k_idx_score_tiled(const float* qi, const int32_t* pos_n, const uint16_t* ibase,
+                                  int n_base, const uint16_t* itail, float* score, int rows) {
+    pdl_sync();
+    extern __shared__ float4 query[];
+    const int t = threadIdx.x, lane = t & 7;
+    const int p0 = pos_n[0], nv_last = (p0 + rows) / KPOOL;
+    const int first_tile = blockIdx.x * ScoreTile;
+    if (nv_last <= IDX_TOPK / KPOOL || first_tile >= nv_last) return;
+    // Only rows that need selection have an initialized query (see k_idx_prep).
+    const int first_row = max(0, (IDX_TOPK / KPOOL + 1) * KPOOL - 1 - p0);
+    for (int i = first_row * IDX_HEADS * 32 + t; i < rows * IDX_HEADS * 32; i += ScoreThreads) {
+        const float* q = qi + (i / 32) * IDX_DIM + (i & 31);
+        query[i] = make_float4(q[0], q[32], q[64], q[96]);
+    }
+    __syncthreads();
+    for (int tile = first_tile; tile < nv_last; tile += gridDim.x * ScoreTile) {
+        const int j = tile + (t >> 5) * 8 + ((t >> 3) & 3);
+        float pk[2][4][4];
+#pragma unroll
+        for (int b = 0; b < 2; ++b) {
+            // Keep the full warp active for the reduction in the last tile.
+            const int pool = min(j + 4 * b, nv_last - 1);
+            const auto* r = idx_row(ibase, n_base, itail, KPOOL * (pool + 1) - 1) + IDX_DIM;
+#pragma unroll
+            for (int l = 0; l < 4; ++l)
+#pragma unroll
+                for (int i = 0; i < 4; ++i) pk[b][l][i] = h2f_(r[lane + 8 * l + 32 * i]);
+        }
+        for (int r = first_row; r < rows; ++r) {
+            float sum[2] = {};
+#pragma unroll
+            for (int h = 0; h < IDX_HEADS; ++h) {
+                float d[2][4];
+#pragma unroll
+                for (int l = 0; l < 4; ++l) {
+                    const float4 q = query[(r * IDX_HEADS + h) * 32 + lane + 8 * l];
+#pragma unroll
+                    for (int b = 0; b < 2; ++b) {
+                        float v = 0.f;
+                        v += q.x * pk[b][l][0];
+                        v += q.y * pk[b][l][1];
+                        v += q.z * pk[b][l][2];
+                        v += q.w * pk[b][l][3];
+                        d[b][l] = v;
+                    }
+                }
+#pragma unroll
+                for (int b = 0; b < 2; ++b) {
+                    float v = (d[b][0] + d[b][2]) + (d[b][1] + d[b][3]);
+#pragma unroll
+                    for (int o = 4; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o, 8);
+                    sum[b] += fmaxf(v, 0.f);
+                }
+            }
+            const int nv = (p0 + r + 1) / KPOOL;
+#pragma unroll
+            for (int b = 0; b < 2; ++b)
+                if (!lane && j + 4 * b < nv)
+                    score[r * IDX_MAX_POOLS + j + 4 * b] = sum[b] * (1.f / sqrtf((float) IDX_DIM));
+        }
     }
 }
 
@@ -282,6 +350,158 @@ __global__ void __launch_bounds__(1024) k_idx_select_rs(const float* score, cons
     if (t == 0) *n_cells = KPOOL * ntop + ntail;
 }
 
+constexpr int SelectCTAs = 8, SelectThreads = 256, SelectWarps = SelectThreads / 32;
+constexpr int GroupsPerCTA = (IDX_MAX_POOLS + SelectCTAs * 32 - 1) / (SelectCTAs * 32);
+static_assert(SelectWarps == SelectCTAs && SelectThreads == 256); // 32 histogram bins per rank
+static_assert(GroupsPerCTA <= SelectThreads && KPOOL == 4);
+static_assert(IDX_CELL_STRIDE % 4 == 0);
+
+__device__ __forceinline__ void emit_pool(int32_t* cells, int slot, int pool) {
+    const int c = pool * KPOOL;
+    reinterpret_cast<int4*>(cells)[slot] = make_int4(c, c + 1, c + 2, c + 3);
+}
+
+__device__ __forceinline__ unsigned select_inclusive(unsigned x, unsigned* warp_sum) {
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        const unsigned y = __shfl_up_sync(0xffffffffu, x, o);
+        if (lane >= o) x += y;
+    }
+    if (lane == 31) warp_sum[w] = x;
+    __syncthreads();
+    return x + __reduce_add_sync(0xffffffffu, lane < w ? warp_sum[lane] : 0u);
+}
+
+// One portable cluster per row. Rank order, then group order, then lane order
+// is exactly pool ID order. Keys stay in local SMEM throughout selection.
+__global__ void __cluster_dims__(SelectCTAs, 1, 1)
+k_idx_select_cluster(const float* score, const int32_t* pos_n, int32_t* cells, int32_t* n_cells) {
+    pdl_sync();
+    auto cluster = cooperative_groups::this_cluster();
+    const int rank = cluster.block_rank(), r = blockIdx.y;
+    const int t = threadIdx.x, w = t >> 5, lane = t & 31;
+    const int p = pos_n[0] + r, nv = (p + 1) / KPOOL, tail = (p + 1) % KPOOL;
+    const int top = min(nv, IDX_TOPK / KPOOL);
+    cells += r * IDX_CELL_STRIDE;
+    score += r * IDX_MAX_POOLS;
+    if (rank == 0) {
+        if (t < tail) cells[top * KPOOL + t] = p - t;
+        if (!t) n_cells[r * IDX_COUNT_STRIDE] = top * KPOOL + tail;
+    }
+    if (nv <= IDX_TOPK / KPOOL) {
+        if (!rank)
+            for (int j = t; j < nv; j += blockDim.x)
+                for (int k = 0; k < KPOOL; ++k) cells[KPOOL * j + k] = KPOOL * j + k;
+        return;
+    }
+
+    __shared__ unsigned keys[32 * GroupsPerCTA], warp_sum[SelectWarps], local_diff;
+    __shared__ unsigned hist[256], merged[4][32], choice, remaining, finished;
+    const int groups = (nv + SelectCTAs * 32 - 1) / (SelectCTAs * 32);
+    const int start = rank * groups * 32;
+    const int length = max(0, min(groups * 32, nv - start));
+    const unsigned anchor = idx_key(score[0]);
+    if (t < 4 * 32) merged[w][lane] = 0;
+    unsigned diff = 0;
+    for (int i = t; i < length; i += SelectThreads) {
+        unsigned key = idx_key(score[start + i]);
+        keys[i] = key;
+        diff |= key ^ anchor;
+    }
+    diff = __reduce_or_sync(0xffffffffu, diff);
+    if (!lane) warp_sum[w] = diff;
+    __syncthreads();
+    if (!w) {
+        diff = __reduce_or_sync(0xffffffffu, lane < SelectWarps ? warp_sum[lane] : 0u);
+        if (!lane) local_diff = diff;
+    }
+    cluster.sync();
+    diff = lane < SelectCTAs ? *cluster.map_shared_rank(&local_diff, lane) : 0u;
+    diff = __reduce_or_sync(0xffffffffu, diff);
+    if (!diff) {
+        cluster.sync(); // peers have finished reading local_diff before any CTA exits
+        for (int j = rank * SelectThreads + t; j < top; j += SelectCTAs * SelectThreads)
+            emit_pool(cells, j, j);
+        return;
+    }
+
+    // Skip all common leading bits. Rank d/32 owns bin d in DSM. A fresh
+    // slice per digit lets us publish with one cluster fence and no reset race.
+    unsigned mask = ~(0xffffffffu >> __clz(diff));
+    unsigned prefix = anchor & mask, quota = top;
+    int shift = max(0, 24 - __clz(diff));
+    for (int pass = 0; ; ++pass) {
+        hist[t] = 0;
+        __syncthreads();
+        for (int base = w * 32; base < length; base += SelectThreads) {
+            const int i = base + lane;
+            const unsigned key = i < length ? keys[i] : 0u;
+            const unsigned live = __ballot_sync(0xffffffffu, i < length && (key & mask) == prefix);
+            if (live & (1u << lane)) {
+                const unsigned digit = (key >> shift) & 255;
+                const unsigned peers = __match_any_sync(live, digit);
+                if (lane == __ffs(peers) - 1) atomicAdd(hist + digit, __popc(peers));
+            }
+        }
+        __syncthreads();
+        const unsigned local = hist[t];
+        if (local) atomicAdd(cluster.map_shared_rank(&merged[pass][lane], w), local);
+        cluster.sync();
+        const int digit = 255 - t;
+        const unsigned count = *cluster.map_shared_rank(&merged[pass][digit & 31], digit >> 5);
+        const unsigned end = select_inclusive(count, warp_sum);
+        if (end - count < quota && quota <= end) {
+            choice = digit;
+            remaining = quota - (end - count);
+            finished = (end == quota || !shift);
+        }
+        __syncthreads();
+        prefix |= choice << shift;
+        quota = remaining;
+        if (finished) break;
+        mask |= 255u << shift;
+        shift = max(0, shift - 8);
+    }
+
+    // For any prefix of IDs, output size = #greater + min(#equal, quota).
+    // Two 16-bit counts fit through the entire exclusive scan: local sums
+    // cover <=8192 pools, and at 65536 the last ID has <=65535 predecessors.
+    __shared__ uint2 flags[GroupsPerCTA];
+    __shared__ unsigned offsets[GroupsPerCTA], local_total, rank_base;
+    const int ng = (length + 31) / 32;
+    for (int g = w; g < ng; g += SelectWarps) {
+        const int i = 32 * g + lane;
+        const unsigned key = i < length ? keys[i] : 0u;
+        const unsigned gt = __ballot_sync(0xffffffffu, i < length && key > prefix);
+        const unsigned eq = __ballot_sync(0xffffffffu, i < length && key == prefix);
+        if (!lane) flags[g] = make_uint2(gt, eq);
+    }
+    __syncthreads();
+    const uint2 f = t < ng ? flags[t] : make_uint2(0, 0);
+    const unsigned pair = __popc(f.x) + (unsigned(__popc(f.y)) << 16);
+    const unsigned end = select_inclusive(pair, warp_sum);
+    if (t < ng) offsets[t] = end - pair;
+    if (t == SelectThreads - 1) local_total = end;
+    cluster.sync();
+    if (!w) {
+        unsigned prior = lane < rank ? *cluster.map_shared_rank(&local_total, lane) : 0u;
+        prior = __reduce_add_sync(0xffffffffu, prior);
+        if (!lane) rank_base = prior;
+    }
+    cluster.sync(); // publish rank_base and finish all remote reads before exit
+    for (int g = w; g < ng; g += SelectWarps) {
+        const uint2 bits = flags[g];
+        const unsigned bit = 1u << lane;
+        const unsigned base = rank_base + offsets[g];
+        const unsigned eq_before = (base >> 16) + __popc(bits.y & (bit - 1));
+        if ((bits.x & bit) || ((bits.y & bit) && eq_before < quota)) {
+            const unsigned gt_before = (base & 65535u) + __popc(bits.x & (bit - 1));
+            emit_pool(cells, gt_before + min(eq_before, quota), start + 32 * g + lane);
+        }
+    }
+}
+
 }  // namespace
 
 void idx_prep(const float* kraw, const float* qraw, const float* qnw, const float* knw, const int32_t* pos_n,
@@ -291,6 +511,15 @@ void idx_prep(const float* kraw, const float* qraw, const float* qnw, const floa
 }
 void idx_score(const float* qi, const int32_t* pos_n, const uint16_t* ibase, int n_base, const uint16_t* itail, int max_pools,
                float* score, cudaStream_t st, int rows) {
+    if (rows > 1 && rows <= VMAX_DEEP) {
+        static const bool old = [] { const char* e = std::getenv("Q4D_IDXSCORE_OLD"); return e && e[0] == '1'; }();
+        if (!old) {
+            const int tiles = (max_pools + ScoreTile - 1) / ScoreTile;
+            q4d_launch(k_idx_score_tiled, tiles, ScoreThreads, rows * IDX_HEADS * IDX_DIM * sizeof(float),
+                       st, qi, pos_n, ibase, n_base, itail, score, rows);
+            return;
+        }
+    }
     int blocks = (max_pools + 7) / 8;
     // 多行原来限制 64 块（全选路径时少些空块），96K 上下文时 2.4 万个池只有 64 块在扫（10 层 269 µs）。空块提前退出，代价很小。
     q4d_launch(rows > 1 ? k_idx_score<true> : k_idx_score<false>, dim3(blocks, rows), 256, 0,
@@ -299,7 +528,13 @@ void idx_score(const float* qi, const int32_t* pos_n, const uint16_t* ibase, int
 void idx_select(const float* score, const int32_t* pos_n, int32_t* cells, int32_t* n_cells, cudaStream_t st, int rows) {
     static const bool old = [] { const char* e = std::getenv("Q4D_IDXSEL_OLD"); return e && e[0] == '1'; }();
     if (old) { q4d_launch(rows > 1 ? k_idx_select<true> : k_idx_select<false>, dim3(1, rows), 1024, 0, st, score, pos_n, cells, n_cells); return; }
-    q4d_launch(rows > 1 ? k_idx_select_rs<true> : k_idx_select_rs<false>, dim3(1, rows), 1024, 0, st, score, pos_n, cells, n_cells);   // 基数选择（默认）
+    static const bool old2 = [] { const char* e = std::getenv("Q4D_IDXSEL_OLD2"); return e && e[0] == '1'; }();
+    if (old2) {
+        q4d_launch(rows > 1 ? k_idx_select_rs<true> : k_idx_select_rs<false>, dim3(1, rows), 1024, 0,
+                   st, score, pos_n, cells, n_cells);
+        return;
+    }
+    q4d_launch(k_idx_select_cluster, dim3(SelectCTAs, rows), SelectThreads, 0, st, score, pos_n, cells, n_cells);
 }
 
 }  // namespace q4d
