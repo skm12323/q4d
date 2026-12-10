@@ -314,6 +314,15 @@ void Decoder::layer(int il) {
         idx_prep(d_kraw_, d_qraw_, L.idx_q_norm, L.idx_k_norm, d_posn_, idx_base_[il], n_base_, idx_tail_[il], d_qi_, st_);
         idx_score(d_qi_, d_posn_, idx_base_[il], n_base_, idx_tail_[il], (n_base_ + max_tail_) / KPOOL, d_score_, st_);
         idx_select(d_score_, d_posn_, d_cells_, d_ncells_, st_);
+        static FILE* dumpf = [] { const char* e = std::getenv("Q4D_DUMP_SEL"); return e ? std::fopen(e, "wb") : nullptr; }();
+        if (dumpf) {
+            // 长上下文测量：逐步逐 QSA 层记录选中的 cell（需 Q4D_NO_GRAPH=1 走即时模式）。记录 = int32 [n_base+n_tail, il, n, cells...]
+            Q4D_CK(cudaStreamSynchronize(st_));
+            int32_t n = 0; Q4D_CK(cudaMemcpy(&n, d_ncells_, 4, cudaMemcpyDeviceToHost));
+            std::vector<int32_t> rec(3 + n); rec[0] = n_base_ + n_tail_; rec[1] = il; rec[2] = n;
+            Q4D_CK(cudaMemcpy(rec.data() + 3, d_cells_, (size_t) n * 4, cudaMemcpyDeviceToHost));
+            std::fwrite(rec.data(), 4, rec.size(), dumpf); std::fflush(dumpf);
+        }
         qsa_prep(d_qg_, d_k_, d_vv_, L.q_norm, L.k_norm, d_posn_, d_qn_, d_agate_, tail_k_[il], tail_v_[il], st_,
                  on_tensor ? d_on_ : nullptr);
         emit("Qcur" + sfx, d_qn_, N_HEAD * HEAD_DIM);
