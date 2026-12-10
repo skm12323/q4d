@@ -127,8 +127,8 @@ int main() {
             Q4D_CK(cudaMemset(d_s0, 0, 4 * IDX_MAX_POOLS * RMAX)); Q4D_CK(cudaMemset(d_s1, 0, 4 * IDX_MAX_POOLS * RMAX));
             const int blocks = (IDX_MAX_POOLS + 7) / 8;
             k_idx_score<true><<<dim3(blocks, rows), 256>>>(d_qi, d_pn, nullptr, 0, d_tail, d_s0);
-            const int b2 = std::min((IDX_MAX_POOLS + 31) / 32, 170 * 6);
-            k_idx_score_rows<4><<<b2, 256>>>(d_qi, d_pn, nullptr, 0, d_tail, d_s1, rows);
+            const int b2 = std::min((IDX_MAX_POOLS + 63) / 64, 170 * 6);
+            k_idx_score_rows<8><<<b2, 256>>>(d_qi, d_pn, nullptr, 0, d_tail, d_s1, rows);
             Q4D_CK(cudaDeviceSynchronize());
             std::vector<float> a(IDX_MAX_POOLS * RMAX), b(IDX_MAX_POOLS * RMAX);
             Q4D_CK(cudaMemcpy(a.data(), d_s0, 4 * a.size(), cudaMemcpyDeviceToHost));
@@ -146,7 +146,7 @@ int main() {
                 cudaEventRecord(e0);
                 for (int it = 0; it < 100; ++it)
                     v == 0 ? (void) k_idx_score<true><<<dim3(blocks, rows), 256>>>(d_qi, d_pn, nullptr, 0, d_tail, d_s0)
-                           : (void) k_idx_score_rows<4><<<b2, 256>>>(d_qi, d_pn, nullptr, 0, d_tail, d_s1, rows);
+                           : (void) k_idx_score_rows<8><<<b2, 256>>>(d_qi, d_pn, nullptr, 0, d_tail, d_s1, rows);
                 cudaEventRecord(e1); cudaEventSynchronize(e1);
                 cudaEventElapsedTime(v == 0 ? &m0 : &m1, e0, e1);
             }

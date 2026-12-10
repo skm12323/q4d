@@ -147,7 +147,7 @@ __global__ void k_idx_score(const float* qi, const int32_t* pos_n, const uint16_
 
 // 多行打分（M4 长上下文，Claude）：一个 warp 一次读 P 个池化键，对所有需要打分的行逐行算（每行的查询读一次、复用到 P 个池），
 // 每个 (行, 池) 的点积、butterfly 归约与头求和次序与 idx_score_pool 完全相同。
-template <int P>
+template <int P>   // P = 8：8 池 × 4 头 = 32 个点积 / warp
 __global__ void __launch_bounds__(256) k_idx_score_rows(const float* qi, const int32_t* pos_n, const uint16_t* ibase, int n_base,
                                                          const uint16_t* itail, float* score, int rows) {
     pdl_sync();
@@ -180,20 +180,34 @@ __global__ void __launch_bounds__(256) k_idx_score_rows(const float* qi, const i
 #pragma unroll
                 for (int i = 0; i < 4; ++i) qv[h][i] = qr[h * IDX_DIM + lane + 32 * i];
             float* sr = score + rr * IDX_MAX_POOLS;
+            // 32 个点积（池 q、头 h → 下标 4q+h）：每 lane 先算自己 4 个元素的部分和，再做"转置" butterfly：
+            // 每步与 lane^n 配对、各留一半点积，配对与加法次序和逐个点积的 xor butterfly 完全相同，最后 lane l 持有点积 l。
+            float v[32];
 #pragma unroll
-            for (int q = 0; q < P; ++q) {
-                float s = 0.f;
+            for (int q = 0; q < P; ++q)
 #pragma unroll
                 for (int h = 0; h < IDX_HEADS; ++h) {
                     float d = 0.f;
 #pragma unroll
                     for (int i = 0; i < 4; ++i) d += qv[h][i] * pk[q][i];
-#pragma unroll
-                    for (int o = 16; o > 0; o >>= 1) d += __shfl_xor_sync(0xffffffffu, d, o);
-                    s += fmaxf(d, 0.f);
+                    v[q * IDX_HEADS + h] = d;
                 }
-                if (lane == 0 && j0 + q < nv) sr[j0 + q] = s * (1.f / sqrtf((float) IDX_DIM));
+#pragma unroll
+            for (int n = 16; n > 0; n >>= 1) {
+                const bool up = lane & n;
+#pragma unroll
+                for (int k = 0; k < n; ++k) {
+                    const float mine = up ? v[k + n] : v[k];
+                    const float oth = up ? v[k] : v[k + n];
+                    v[k] = mine + __shfl_xor_sync(0xffffffffu, oth, n);
+                }
             }
+            const int base = lane & ~3;
+            float s = 0.f;
+#pragma unroll
+            for (int h = 0; h < IDX_HEADS; ++h) s += fmaxf(__shfl_sync(0xffffffffu, v[0], base + h), 0.f);
+            const int jj = j0 + (lane >> 2);
+            if ((lane & 3) == 0 && jj < nv) sr[jj] = s * (1.f / sqrtf((float) IDX_DIM));
         }
     }
 }
@@ -485,7 +499,8 @@ void idx_score(const float* qi, const int32_t* pos_n, const uint16_t* ibase, int
     // 多行原来限制 64 块（全选路径时少些空块），96K 上下文时 2.4 万个池只有 64 块在扫（10 层 269 µs）。空块提前退出，代价很小。
     static const bool old = [] { const char* e = std::getenv("Q4D_IDXSCORE_OLD"); return e && e[0] == '1'; }();
     if (rows > 1 && !old) {   // 多行：一个 warp 读一次池化键为所有行打分
-        constexpr int P = 4;
+        constexpr int P = 8;
+        static_assert(P * IDX_HEADS == 32, "transposed reduction needs 32 dots");
         const int b2 = std::min((max_pools + 8 * P - 1) / (8 * P), 170 * 6);
         q4d_launch(k_idx_score_rows<P>, dim3(b2), 256, 0, st, qi, pos_n, ibase, n_base, itail, score, rows);
         return;
