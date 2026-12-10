@@ -4,7 +4,7 @@
 # 用法：bench/ctl_len.sh [提示目录] [日志目录]
 set -u
 DIR=${1:-/tmp/ctlp}; LOG=${2:-/tmp/ctl_logs}; mkdir -p $LOG
-M=${M:-~/models/mtp-ft2/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf}
+M=${M:-~/models/mtp-newft/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf}
 for name in code prose zh; do
   for k in 2 8 32 64 96; do
     f=$DIR/ctl_${name}_${k}k.txt; o=$LOG/ctl_${name}_${k}k.log

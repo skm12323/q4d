@@ -5,7 +5,7 @@ set -u
 WAIT=${1:-}
 [ -n "$WAIT" ] && until grep -q DONE "$WAIT" 2>/dev/null; do sleep 60; done
 R=~/work/qwen4; O=~/logs/overnight; mkdir -p $O
-export M=$HOME/models/mtp-ft2/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf
+export M=$HOME/models/mtp-newft/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf
 cd $R
 log() { echo "[$(date '+%F %T')] $*" | tee -a $O/progress.log; }
 
