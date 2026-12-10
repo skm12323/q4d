@@ -49,13 +49,44 @@ static bool check_verify(q4d::Decoder& dec, llama_context* ctx, const std::vecto
     for (int t = 1; t <= V; ++t) {
         reset();
         if (!compare(0, t)) return false;
-        for (int a = 0; a < t; ++a) {
+    }
+    // Compare raw S and conv history too: quantization in the downstream
+    // layers can hide a one-bit replay error. Keep one reference prefix in RAM.
+    constexpr size_t S = q4d::GDN_STATE_SIZE, C = q4d::GDN_CONV_HISTORY_SIZE;
+    std::vector<float> expected, scratch(std::max(S, C));
+    auto gdn_state = [&](bool save, int t, int a) {
+        if (save) expected.clear();
+        size_t offset = 0;
+        for (int il = 0; il < q4d::N_LAYER; ++il) {
+            if (q4d::is_qsa(il)) continue;
+            for (bool history : {false, true}) {
+                const size_t n = history ? C : S;
+                const float* src = history ? dec.gdn_history_dev(il) : dec.gdn_state_dev(il);
+                if (save) expected.resize(offset + n);
+                float* dst = save ? expected.data() + offset : scratch.data();
+                Q4D_CK(cudaMemcpy(dst, src, n * sizeof(float), cudaMemcpyDeviceToHost));
+                if (!save && std::memcmp(dst, expected.data() + offset, n * sizeof(float))) {
+                    std::fprintf(stderr, "GDN %s differs after commit: T %d a %d layer %d\n",
+                                 history ? "history" : "S", t, a, il);
+                    return false;
+                }
+                offset += n;
+            }
+        }
+        return true;
+    };
+    for (int a = 0; a < V; ++a) {
+        reset();
+        for (int p = 0; p <= a; ++p) dec.step(tokens[p]);
+        gdn_state(true, 1, a);
+        for (int t = a + 1; t <= V; ++t) {
             reset();
             int32_t trial[V];
             std::copy_n(tokens, t, trial);
             for (int r = a + 1; r < t; ++r) trial[r] = (trial[r] + 1) % W;
             dec.verify(trial, t, out);
             dec.commit(a);
+            if (!gdn_state(false, t, a)) return false;
             // Both windows start at the same committed slot, which may be >= 5.
             if (!compare(a + 1, 4) || !compare(a + 1, V)) {
                 std::fprintf(stderr, "after commit: T %d a %d\n", t, a);
@@ -63,7 +94,19 @@ static bool check_verify(q4d::Decoder& dec, llama_context* ctx, const std::vecto
             }
         }
     }
+    // Start in slot 12: row 0 checkpoints slot 13 and three recorded
+    // updates occupy slots 0..2. Compare the expanded slot directly.
+    reset();
+    for (int p = 0; p < V - 1 + 4; ++p) dec.step(tokens[p]);
+    gdn_state(true, 1, 3);
+    reset();
+    dec.verify(tokens, V - 1, out);
+    dec.commit(V - 2);
+    dec.verify(tokens + V - 1, V, out);
+    dec.commit(3);
+    if (!gdn_state(false, V, 3)) return false;
     std::puts("verify T=1..13: logits, hidden states and all prefix commits match step bitwise");
+    std::puts("committed GDN S and convolution histories match step bitwise (including ring wrap)");
     return true;
 }
 

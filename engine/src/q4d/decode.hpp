@@ -41,6 +41,9 @@ public:
     void commit(int a);
     const float* verify_logits_dev(int r) const { return v_logits_ + (size_t)r * N_VOCAB; }
     const float* hrow_dev(int r) const { return d_vhrow_ + (size_t) r * HC * N_EMBD; }
+    // Raw committed buffers for the host-driven bitwise verification check.
+    const float* gdn_state_dev(int il) const { return d_S_[il] + recur_slot_ * GDN_STATE_SIZE; }
+    const float* gdn_history_dev(int il) const { return d_cs_[il] + recur_slot_ * GDN_CONV_HISTORY_SIZE; }
 
 private:
     friend class SpecLoop;
@@ -57,6 +60,7 @@ private:
     void alloc_verify();
     std::vector<void*> verify_allocations_;
     void verify_forward(int T);
+    void commit_gdn_deep(int rows, const int32_t* device_a, int host_a, cudaStream_t st);
     void hc_mix_v(const HcW& hw, bool head, int slot, int T);
     int vT_ = 0;                                     // 最近一次 verify 的 T
     std::vector<int32_t> vtok_;                      // 最近一次 verify 的 token
