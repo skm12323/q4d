@@ -176,7 +176,72 @@ Decoder::~Decoder() {
     cudaFreeHost(h_vx0_); cudaFreeHost(h_vpemb_); cudaFreeHost(h_vtok_);
     cudaFree(d_ple_hist_);
     cudaFree(d_posn_);
+    if (d_kvc_st_ && std::getenv("Q4D_KVC_STATS")) {
+        KvCacheState h[N_LAYER];
+        if (cudaMemcpy(h, d_kvc_st_, sizeof h, cudaMemcpyDeviceToHost) == cudaSuccess)
+            for (int il = 0; il < N_LAYER; ++il)
+                if (is_qsa(il) && h[il].total_steps)
+                    std::fprintf(stderr, "q4d kv cache layer %d: %.1f missed pools / forward (%llu forwards)\n", il,
+                                 (double) h[il].total_miss / h[il].total_steps, h[il].total_steps);
+    }
+    if (d_kvc_st_) {
+        for (auto& L : kvc_) { cudaFree(L.k); cudaFree(L.v); cudaFree(L.map); cudaFree(L.slot_pool); cudaFree(L.stamp); cudaFree(L.miss); cudaFree(L.miss_slot); }
+        cudaFree(d_kvc_st_);
+    }
     cudaStreamDestroy(st_);
+}
+
+// ---- KV 分层（见 kv_cache.cuh）
+void Decoder::kvc_attach() {
+    for (int il = 0; il < N_LAYER; ++il) { attn_k_[il] = kv_k_[il]; attn_v_[il] = kv_v_[il]; }
+    kvc_mode_ = 0;
+    int qsa0 = -1;
+    for (int il = 0; il < N_LAYER; ++il) if (is_qsa(il)) { qsa0 = il; break; }
+    if (qsa0 < 0) return;
+    cudaPointerAttributes a{};
+    if (cudaPointerGetAttributes(&a, kv_k_[qsa0]) != cudaSuccess) { cudaGetLastError(); return; }
+    if (a.type != cudaMemoryTypeHost) return;   // base 在显存：原路径
+    static const int S = [] { const char* e = std::getenv("Q4D_KV_CACHE_POOLS"); return e ? std::atoi(e) : 8192; }();
+    if (S <= 0) return;
+    const int maxmiss = VMAX_DEEP * (IDX_TOPK / KPOOL + 2);
+    if (S < maxmiss + 64) { std::fprintf(stderr, "q4d: Q4D_KV_CACHE_POOLS %d < %d, KV cache off\n", S, maxmiss + 64); return; }
+    if (!d_kvc_st_) {
+        kvc_S_ = S; kvc_maxmiss_ = maxmiss;
+        Q4D_CK(cudaMalloc(&d_kvc_st_, sizeof(KvCacheState) * N_LAYER));
+        const size_t kvb = (size_t) S * KPOOL * 512 * sizeof(uint16_t);
+        for (int il = 0; il < N_LAYER; ++il) {
+            if (!is_qsa(il)) continue;
+            KvCacheLayer& L = kvc_[il];
+            Q4D_CK(cudaMalloc(&L.k, kvb)); Q4D_CK(cudaMalloc(&L.v, kvb));
+            Q4D_CK(cudaMalloc(&L.map, sizeof(int32_t) * IDX_MAX_POOLS));
+            Q4D_CK(cudaMalloc(&L.slot_pool, sizeof(int32_t) * S));
+            Q4D_CK(cudaMalloc(&L.stamp, sizeof(uint32_t) * S));
+            Q4D_CK(cudaMalloc(&L.miss, sizeof(int32_t) * maxmiss));
+            Q4D_CK(cudaMalloc(&L.miss_slot, sizeof(int32_t) * maxmiss));
+            L.st = d_kvc_st_ + il;
+        }
+        std::fprintf(stderr, "q4d: base KV in host memory -> GPU KV cache %d pools/layer (%.0f MiB total)\n", S,
+                     (double) kvb * 2 * (N_LAYER / 4) / (1 << 20));
+    }
+    const int npool = (n_base_ + KPOOL - 1) / KPOOL;
+    kvc_mode_ = npool <= kvc_S_ ? 1 : 2;
+    for (int il = 0; il < N_LAYER; ++il) {
+        if (!is_qsa(il)) continue;
+        KvCacheLayer& L = kvc_[il];
+        if (kvc_mode_ == 1) {   // base 整份放得下：拷一次，cell 不用改写
+            const size_t bytes = (size_t) n_base_ * 512 * sizeof(uint16_t);
+            Q4D_CK(cudaMemcpyAsync(L.k, kv_k_[il], bytes, cudaMemcpyDefault, st_));
+            Q4D_CK(cudaMemcpyAsync(L.v, kv_v_[il], bytes, cudaMemcpyDefault, st_));
+        } else {                // 预热：最后 S 个池
+            kv_cache_reset(L, kvc_S_, IDX_MAX_POOLS, npool - kvc_S_, kvc_S_, kv_k_[il], kv_v_[il], st_);
+        }
+        attn_k_[il] = L.k; attn_v_[il] = L.v;
+    }
+    Q4D_CK(cudaStreamSynchronize(st_));
+}
+
+void Decoder::kvc_fetch(int il, int32_t* cells, const int32_t* n_cells, int rows) {
+    kv_cache_fetch(kvc_[il], kvc_S_, kvc_maxmiss_, cells, n_cells, rows, n_base_, kv_k_[il], kv_v_[il], st_);
 }
 
 void Decoder::attach(llama_context* ctx, int n_past, const std::vector<int32_t>& hist) {
@@ -215,6 +280,11 @@ void Decoder::attach(llama_context* ctx, int n_past, const std::vector<int32_t>&
     }
     Q4D_CK(cudaMemcpy(d_ple_hist_, rec->p_l[1]->data, PLE_HISTORY_SIZE * sizeof(float), cudaMemcpyDeviceToDevice));
     n_base_ = n_past; n_tail_ = 0; hist_ = hist;
+    {
+        const uint16_t* old_ak[N_LAYER]; std::copy(attn_k_, attn_k_ + N_LAYER, old_ak);
+        kvc_attach();
+        for (int il = 0; il < N_LAYER; ++il) verify_cache_changed |= old_ak[il] != attn_k_[il];
+    }
     recur_slot_ = 0;
     vT_ = 0;
     if ((n_base_ + max_tail_) / KPOOL > IDX_MAX_POOLS) { std::fprintf(stderr, "q4d: indexer supports <= %d cells (n_past %d + tail %d)\n", IDX_MAX_POOLS * KPOOL, n_base_, max_tail_); std::abort(); }
@@ -328,7 +398,8 @@ void Decoder::layer(int il) {
         emit("Qcur" + sfx, d_qn_, N_HEAD * HEAD_DIM);
         emit("Kcur" + sfx, d_on_, N_HEAD_KV * HEAD_DIM);
         emit("Vcur" + sfx, d_vv_, N_HEAD_KV * HEAD_DIM);
-        qsa_attn(d_qn_, kv_k_[il], kv_v_[il], n_base_, tail_k_[il], tail_v_[il], d_cells_, d_ncells_, d_agate_, d_o_, st_,
+        if (kvc_mode_ == 2) kvc_fetch(il, d_cells_, d_ncells_, 1);
+        qsa_attn(d_qn_, attn_k_[il], attn_v_[il], n_base_, tail_k_[il], tail_v_[il], d_cells_, d_ncells_, d_agate_, d_o_, st_,
                  on_tensor ? d_on_ : nullptr, gemv_emulate_q8() ? nullptr : qx_o_);
         emit("kqv_out" + sfx, d_on_, N_HEAD * HEAD_DIM);
         if (gemv_emulate_q8()) { GemvArgs d; d.w = L.attn_out; d.x = d_o_; d.y = d_y_; gemv(d, st_); }

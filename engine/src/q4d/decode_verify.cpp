@@ -244,7 +244,8 @@ void Decoder::verify_forward(int T) {
             idx_score(v_qi_, d_posn_, idx_base_[il], n_base_, idx_tail_[il], (n_base_ + max_tail_) / KPOOL, v_score_, st_, T);
             idx_select(v_score_, d_posn_, v_cells_, v_ncells_, st_, T);
             qsa_prep(v_qg_, v_k_, v_vv_, L.q_norm, L.k_norm, d_posn_, v_qn_, v_agate_, tail_k_[il], tail_v_[il], st_, nullptr, T);
-            qsa_attn(v_qn_, kv_k_[il], kv_v_[il], n_base_, tail_k_[il], tail_v_[il], v_cells_, v_ncells_,
+            if (kvc_mode_ == 2) kvc_fetch(il, v_cells_, v_ncells_, T);
+            qsa_attn(v_qn_, attn_k_[il], attn_v_[il], n_base_, tail_k_[il], tail_v_[il], v_cells_, v_ncells_,
                      v_agate_, v_o_, st_, nullptr, v_qo_, T);
         }
         verify_dense(jv_out_[il], T, st_);

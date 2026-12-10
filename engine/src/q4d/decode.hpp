@@ -2,6 +2,7 @@
 // M1：单 token decode（T=1）。llama.cpp 持有规范状态；本引擎在 attach() 时拷贝 GDN/conv/PLE 状态，
 // KV 的已有部分原地只读，新 token 的 K/V 写进自己的 tail 缓冲。
 #include "model.hpp"
+#include "kv_cache.cuh"
 #include "gemv.hpp"
 #include "spec_kernels.cuh"
 #include <functional>
@@ -117,6 +118,14 @@ private:
     const uint16_t* kv_v_[N_LAYER] = {};
     uint16_t* tail_k_[N_LAYER] = {};
     uint16_t* tail_v_[N_LAYER] = {};
+    // KV 分层（base 在主机内存时）：mode 0 = 直接读 base，1 = base 整份拷进 GPU，2 = GPU 热区缓存 + 每步补未命中
+    int kvc_mode_ = 0, kvc_S_ = 0, kvc_maxmiss_ = 0;
+    KvCacheLayer kvc_[N_LAYER];
+    KvCacheState* d_kvc_st_ = nullptr;
+    const uint16_t* attn_k_[N_LAYER] = {};   // qsa_attn 用的 base（kv_k_ 或缓存）
+    const uint16_t* attn_v_[N_LAYER] = {};
+    void kvc_attach();
+    void kvc_fetch(int il, int32_t* cells, const int32_t* n_cells, int rows);
     const uint16_t* idx_base_[N_LAYER] = {};   // llama.cpp 索引器缓存（只读）
     uint16_t* idx_tail_[N_LAYER] = {};
     float *d_kraw_, *d_qraw_, *d_qi_, *d_score_;
