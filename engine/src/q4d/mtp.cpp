@@ -212,6 +212,7 @@ void Mtp::set_subvocab(const std::vector<int32_t>& ids) {
 }
 
 Mtp::~Mtp() {
+    if (h_pe_) cudaFreeHost(h_pe_);
     if (g_head_) cudaGraphExecDestroy(g_head_);
     if (g_nohead_) cudaGraphExecDestroy(g_nohead_);
     cudaStreamDestroy(st_);
@@ -301,6 +302,50 @@ void Mtp::forward(bool with_head) {
     advance_pos(d_posn_, st_);
 }
 
+// 前缀块：b.e 已是 rows 行嵌入，h 为各行的 h_{p-1}（行距 SR）。只算到 K/V 与索引器缓存写入（位置 pos..pos+rows-1），
+// 不做注意力 / FFN / 头（这些位置的残差不需要）。与 forward_merge 的前缀分支相同。
+void Mtp::prefix_kv(int rows, const float* h) {
+    auto& b = *merge_;
+    const LayerW& L = m_.L;
+    mtp_input(b.e, h, m_.enorm, m_.hnorm, b.X, st_, rows);
+    constexpr int rows_per_eh = 8 / HC;
+    for (int r = 0; r < rows; r += rows_per_eh) {
+        const int cols = HC * std::min(rows_per_eh, rows - r);
+        Gemv2Args eh; eh.a.w = m_.eh_proj; eh.a.x = b.X + r * SX; eh.qx = b.qX + r * (SX / 32);
+        eh.a.y = b.R + r * SR; eh.y_stride = N_EMBD;
+        gemv2_quantize(eh.a.x, b.qX + r * (SX / 32), 2 * N_EMBD, cols, st_);
+        gemv2(eh, cols, st_);
+    }
+    hc_ss(b.R, b.ss, L.hc_attn.norm, b.xw, st_, rows);
+    HcRows ro;
+    ro.n = rows; ro.R = ro.xw = SR; ro.P = SP; ro.ss = 32; ro.v = SV;
+    ro.mixed = ro.y = ro.ye = N_EMBD; ro.qm = N_EMBD / 32; ro.shg = 1;
+    if (!hc_mix(L.hc_attn.down_inject, L.hc_attn.up, b.xw, b.ss, b.P, b.v, b.mixed, b.qmix, ro))
+        gemv2_quantize(b.mixed, b.qmix, N_EMBD, rows, st_);
+    gemv2_batch(b.attn.d, b.attn.n, b.attn.total, rows, st_);
+    idx_prep(b.kraw, b.qraw, L.idx_q_norm, L.idx_k_norm, d_posn_, nullptr, 0, idx_, b.qi, st_, rows);
+    qsa_prep(b.qg, b.k, b.vv, L.q_norm, L.k_norm, d_posn_, b.qn, b.agate, kv_k_, kv_v_, st_, nullptr, rows);
+    advance_pos(d_posn_, st_, false, rows);
+}
+
+// 提示补算（预填充时逐块调用）：toks 为主机上 rows 个 token（位置 pos_ 起），h_dev 为对应的 h_{p-1}（设备，行距 SR）。
+void Mtp::prefill(const int32_t* toks, const float* h_dev, int rows) {
+    if (pos_ + rows > max_ctx_) { std::fprintf(stderr, "q4d: MTP ctx full\n"); std::abort(); }
+    alloc_merge();
+    constexpr int tile = RECUR_SLOTS - 1;
+    if (!h_pe_) Q4D_CK(cudaMallocHost(&h_pe_, (size_t) 2 * tile * N_EMBD * 4));
+    for (int r0 = 0, k = 0; r0 < rows; r0 += tile, k ^= 1) {
+        const int n = std::min(tile, rows - r0);
+        float* pe = h_pe_ + (size_t) k * tile * N_EMBD;   // 双缓冲：写下一块时上一块的 H2D 可能还在进行
+        Q4D_CK(cudaStreamSynchronize(st_));
+        for (int i = 0; i < n; ++i) cpu_row_to_float(w_.tok_embd, toks[r0 + i], pe + (size_t) i * N_EMBD);
+        Q4D_CK(cudaMemcpyAsync(merge_->e, pe, (size_t) n * N_EMBD * 4, cudaMemcpyHostToDevice, st_));
+        prefix_kv(n, h_dev + (size_t) r0 * SR);
+    }
+    Q4D_CK(cudaStreamSynchronize(st_));
+    pos_ += rows;
+}
+
 void Mtp::forward_merge(int rows, const int32_t* draft, const int32_t* next, const float* h) {
     // Fill every accepted cache position. Only the last chunk contributes a
     // hidden state / head to the next draft. Chunk inputs are main-model h.
@@ -321,6 +366,7 @@ void Mtp::forward_merge(int rows, const int32_t* draft, const int32_t* next, con
     const LayerW& L = m_.L;
     // next == nullptr selects a prefix chunk: consume only accepted tokens and fill KV.
     embed_iq4nl_rows(tok_embd_dev_, tok_row_bytes_, draft, rows, N_EMBD, b.e, st_, next);
+    if (!next) { prefix_kv(rows, h); return; }
     mtp_input(b.e, h, m_.enorm, m_.hnorm, b.X, st_, rows);
     // eh_proj treats each HC route as a column. GEMV2 can take up to eight columns per launch.
     constexpr int rows_per_eh = 8 / HC;

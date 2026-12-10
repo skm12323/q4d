@@ -23,6 +23,8 @@ public:
     int32_t step(int32_t token, const float* h_dev, bool with_head);
     const float* r_dev() const { return d_R_; }
     void set_pos(int pos);   // 回退/设定下一步的位置（KV 写入位置）
+    // 提示补算：从 pos() 起 rows 个位置只写 KV（toks 在主机，h_dev 为各位置的 h_{p-1}，行距 HC*N_EMBD）；预填充时逐块调用
+    void prefill(const int32_t* toks, const float* h_dev, int rows);
     int pos() const { return pos_; }
     // 草稿子词表（升序 token id）；须在第一次 step(with_head) 之前调用。空 = 全词表
     void set_subvocab(const std::vector<int32_t>& ids);
@@ -42,6 +44,8 @@ private:
                 float* P, float* v, float* mixed, Q8_1Block* qm, const HcRows& ro);
     void alloc_merge();
     void forward_merge(int rows, const int32_t* draft, const int32_t* next, const float* h);
+    void prefix_kv(int rows, const float* h);
+    float* h_pe_ = nullptr;   // pinned：提示补算的嵌入（双缓冲）
     struct MergeBuffers;
     std::unique_ptr<MergeBuffers> merge_;
     const ModelW& w_;
