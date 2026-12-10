@@ -182,8 +182,19 @@ int main(int argc, char** argv) {
     llama_context* ctx = llama_init_from_model(model, cp);
     llama_set_embeddings_nextn(ctx, true, false);
     const int HW = q4d::HC * q4d::N_EMBD;
-    std::vector<float> hrows((size_t) N * HW);
+    // MTP 提示补算：默认在预填充时逐块喂给 Mtp::prefill（只写 KV），不再保存整份 h（每 token 32 KB，1M 时约 32 GB）。
+    // Q4D_MTP_PREFILL_OLD=1：旧路径，保存全部 h、之后逐 token 走 mtp.step。
+    const bool mtp_old = std::getenv("Q4D_MTP_PREFILL_OLD") != nullptr;
+    q4d::ModelW w; q4d::load_model_views(model, w);
+    // MTP（KV + 子词表 head）先于 Decoder 分配，深验证的显存检查只需留 SpecLoop 表与 graph 余量
+    q4d::Mtp mtp(w, std::max(8192, N + n_gen + 64));
+    std::vector<float> hrows(mtp_old ? (size_t) N * HW : 0);
+    std::vector<float> hlast(HW, 0.f);   // h_{N-1}
+    float* dhc = nullptr; float* hhc = nullptr;   // 一块的 h_{p-1}（设备 / pinned），PCH 行
+    if (!mtp_old) { Q4D_CK(cudaMalloc(&dhc, (size_t) PCH * HW * 4)); Q4D_CK(cudaMallocHost(&hhc, (size_t) PCH * HW * 4)); }
     int first = 0;
+    const auto tp0 = std::chrono::steady_clock::now();
+    double t_mtp_pre = 0;
     {
         llama_batch b = llama_batch_init(PCH, 0, 1);
         for (int s0 = 0; s0 < N; s0 += PCH) {
@@ -191,7 +202,18 @@ int main(int argc, char** argv) {
             for (int i = 0; i < nb; ++i) { b.token[i] = toks[s0 + i]; b.pos[i] = s0 + i; b.n_seq_id[i] = 1; b.seq_id[i][0] = 0; b.logits[i] = 1; }
             b.n_tokens = nb;
             if (llama_decode(ctx, b) != 0) return 1;
-            for (int i = 0; i < nb; ++i) { const float* h = llama_get_embeddings_nextn_ith(ctx, i); std::copy(h, h + HW, hrows.begin() + (size_t) (s0 + i) * HW); }
+            if (mtp_old) {
+                for (int i = 0; i < nb; ++i) { const float* h = llama_get_embeddings_nextn_ith(ctx, i); std::copy(h, h + HW, hrows.begin() + (size_t) (s0 + i) * HW); }
+            } else {
+                // 位置 s0+i 的输入是 h_{s0+i-1}：第 0 行用上一块最后一行（提示开头为 0）
+                std::copy(hlast.begin(), hlast.end(), hhc);
+                for (int i = 0; i + 1 < nb; ++i) { const float* h = llama_get_embeddings_nextn_ith(ctx, i); std::copy(h, h + HW, hhc + (size_t) (i + 1) * HW); }
+                { const float* h = llama_get_embeddings_nextn_ith(ctx, nb - 1); std::copy(h, h + HW, hlast.begin()); }
+                const auto tm = std::chrono::steady_clock::now();
+                Q4D_CK(cudaMemcpy(dhc, hhc, (size_t) nb * HW * 4, cudaMemcpyHostToDevice));
+                mtp.prefill(toks.data() + s0, dhc, nb);
+                t_mtp_pre += std::chrono::duration<double>(std::chrono::steady_clock::now() - tm).count();
+            }
             if (s0 + nb == N) {
                 const float* lg = llama_get_logits_ith(ctx, nb - 1);
                 for (int i = 1; i < q4d::N_VOCAB; ++i) if (lg[i] > lg[first]) first = i;
@@ -199,14 +221,17 @@ int main(int argc, char** argv) {
         }
         llama_batch_free(b);
     }
+    if (mtp_old) std::copy(hrows.end() - HW, hrows.end(), hlast.begin());
+    {
+        const double tp = std::chrono::duration<double>(std::chrono::steady_clock::now() - tp0).count();
+        std::fprintf(stderr, "q4d: prefill %d tokens in %.2f s (%.0f tok/s, MTP prompt KV %.2f s)\n", N, tp, N / tp, t_mtp_pre);
+    }
+    if (dhc) { cudaFree(dhc); cudaFreeHost(hhc); }
     const std::vector<int32_t> hist(toks.begin(), toks.end());
 
-    q4d::ModelW w; q4d::load_model_views(model, w);
     const int dl = ple_pinned ? q4d::SpecLoop::lookup_depth(D) : 0;
     const bool verify_check = std::getenv("Q4D_VERIFY_CHECK") != nullptr || std::getenv("Q4D_VERIFY_BENCH") != nullptr;
     if (verify_check && max_tail < 2 * q4d::VMAX_DEEP) return 1;
-    // MTP（KV + 子词表 head）先于 Decoder 分配，深验证的显存检查只需留 SpecLoop 表与 graph 余量
-    q4d::Mtp mtp(w, std::max(8192, N + n_gen + 64));
     if (const char* sv = std::getenv("Q4D_SUBVOCAB"); sv && *sv) {   // 草稿子词表：int32 小端 token id 列表
         std::vector<int32_t> ids;
         if (FILE* f = std::fopen(sv, "rb")) { int32_t v; while (std::fread(&v, 4, 1, f) == 1) ids.push_back(v); std::fclose(f); }
@@ -262,11 +287,21 @@ int main(int argc, char** argv) {
     // ---- 投机
     dec.attach(ctx, N, hist);
     float* dh; Q4D_CK(cudaMalloc(&dh, (size_t) HW * 4)); Q4D_CK(cudaMemset(dh, 0, (size_t) HW * 4));
-    for (int p = 0; p < N; ++p) {
-        if (p > 0) Q4D_CK(cudaMemcpy(dh, hrows.data() + (size_t) (p - 1) * HW, (size_t) HW * 4, cudaMemcpyHostToDevice));
-        mtp.step(toks[p], dh, false);
-    }
-    Q4D_CK(cudaMemcpy(dh, hrows.data() + (size_t) (N - 1) * HW, (size_t) HW * 4, cudaMemcpyHostToDevice));
+    // MTP 提示 KV：新路径在预填充时已写好（后续运行只写 >= N 的位置），这里只回到位置 N；旧路径逐 token 补算
+    auto mtp_catchup = [&]() {
+        if (mtp_old) {
+            mtp.set_pos(0);
+            Q4D_CK(cudaMemset(dh, 0, (size_t) HW * 4));
+            for (int p = 0; p < N; ++p) {
+                if (p > 0) Q4D_CK(cudaMemcpy(dh, hrows.data() + (size_t) (p - 1) * HW, (size_t) HW * 4, cudaMemcpyHostToDevice));
+                mtp.step(toks[p], dh, false);
+            }
+        } else {
+            mtp.set_pos(N);
+        }
+        Q4D_CK(cudaMemcpy(dh, hlast.data(), (size_t) HW * 4, cudaMemcpyHostToDevice));
+    };
+    mtp_catchup();
     const float* hprev = dh;
     // 预热：各个 T 的 graph 先捕获一次，再重置状态
     { int32_t o[q4d::VMAX_DEEP]; int32_t tt[q4d::VMAX_DEEP]; std::fill_n(tt, q4d::VMAX_DEEP, first); for (int T = 1; T <= D + 1; ++T) dec.verify(tt, T, o); }
@@ -327,13 +362,7 @@ int main(int argc, char** argv) {
     if (D >= 1 && !std::getenv("Q4D_NO_GPULOOP")) {
         auto prep = [&]() {
             dec.attach(ctx, N, hist);
-            mtp.set_pos(0);
-            Q4D_CK(cudaMemset(dh, 0, (size_t) HW * 4));
-            for (int p = 0; p < N; ++p) {
-                if (p > 0) Q4D_CK(cudaMemcpy(dh, hrows.data() + (size_t) (p - 1) * HW, (size_t) HW * 4, cudaMemcpyHostToDevice));
-                mtp.step(toks[p], dh, false);
-            }
-            Q4D_CK(cudaMemcpy(dh, hrows.data() + (size_t) (N - 1) * HW, (size_t) HW * 4, cudaMemcpyHostToDevice));
+            mtp_catchup();
         };
         std::vector<int32_t> eog;
         for (int t = 0; t < q4d::N_VOCAB; ++t) if (llama_vocab_is_eog(vocab, t)) eog.push_back(t);
