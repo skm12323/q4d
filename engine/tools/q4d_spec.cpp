@@ -28,19 +28,23 @@ static bool check_verify(q4d::Decoder& dec, llama_context* ctx, const std::vecto
     std::vector<float> hidden(2 * V * H), logits(2 * V * W), h(H), l(W);
     int32_t tokens[2 * V + 1] = {first}, out[V];
     auto reset = [&] { dec.attach(ctx, (int)hist.size(), hist); };
-    reset();
+    // Independent oracle even when both step and verify would use the same cache.
+    dec.attach(ctx, (int)hist.size(), hist, false);
     for (int p = 0; p < 2 * V; ++p) {
         tokens[p + 1] = dec.step(tokens[p]);
         Q4D_CK(cudaMemcpy(&hidden[p * H], dec.h_dev(), H * sizeof(float), cudaMemcpyDeviceToHost));
         Q4D_CK(cudaMemcpy(&logits[p * W], dec.logits_dev(), W * sizeof(float), cudaMemcpyDeviceToHost));
     }
+    auto matches_reference = [&](int p, int32_t token, const float* hidden_dev, const float* logits_dev) {
+        Q4D_CK(cudaMemcpy(h.data(), hidden_dev, H * sizeof(float), cudaMemcpyDeviceToHost));
+        Q4D_CK(cudaMemcpy(l.data(), logits_dev, W * sizeof(float), cudaMemcpyDeviceToHost));
+        return token == tokens[p + 1] && !std::memcmp(h.data(), &hidden[p * H], H * sizeof(float)) &&
+               !std::memcmp(l.data(), &logits[p * W], W * sizeof(float));
+    };
     auto compare = [&](int p, int rows) {
         dec.verify(tokens + p, rows, out);
         for (int r = 0; r < rows; ++r) {
-            Q4D_CK(cudaMemcpy(h.data(), dec.hrow_dev(r), H * sizeof(float), cudaMemcpyDeviceToHost));
-            Q4D_CK(cudaMemcpy(l.data(), dec.verify_logits_dev(r), W * sizeof(float), cudaMemcpyDeviceToHost));
-            if (out[r] != tokens[p + r + 1] || std::memcmp(h.data(), &hidden[(p + r) * H], H * sizeof(float)) ||
-                std::memcmp(l.data(), &logits[(p + r) * W], W * sizeof(float))) {
+            if (!matches_reference(p + r, out[r], dec.hrow_dev(r), dec.verify_logits_dev(r))) {
                 std::fprintf(stderr, "verify differs from step: offset %d T %d row %d\n", p, rows, r);
                 return false;
             }
@@ -78,7 +82,13 @@ static bool check_verify(q4d::Decoder& dec, llama_context* ctx, const std::vecto
     };
     for (int a = 0; a < V; ++a) {
         reset();
-        for (int p = 0; p <= a; ++p) dec.step(tokens[p]);
+        for (int p = 0; p <= a; ++p) {
+            const int32_t token = dec.step(tokens[p]);
+            if (!matches_reference(p, token, dec.h_dev(), dec.logits_dev())) {
+                std::fprintf(stderr, "step differs from direct base KV at offset %d\n", p);
+                return false;
+            }
+        }
         gdn_state(true, 1, a);
         for (int t = a + 1; t <= V; ++t) {
             reset();
@@ -253,6 +263,8 @@ int main(int argc, char** argv) {
     // 剩余显存不够后面的 SpecLoop 表 + graph 余量时，退回浅验证（SpecLoop 会把查找上限钳到 VMAX-1）。
     memdbg("before decoder");
     std::unique_ptr<q4d::Decoder> decp(new q4d::Decoder(w, max_tail, verify_check ? q4d::VMAX_DEEP : std::max(D, dl) + 1));
+    // Include any host-KV cache allocations in the graph headroom check.
+    if (!verify_check) decp->attach(ctx, N, hist);
     if (!verify_check && decp->verify_rows() > q4d::Decoder::VMAX) {
         size_t fr = 0, tot = 0; Q4D_CK(cudaMemGetInfo(&fr, &tot));
         size_t reserve = (size_t) 512 << 20;   // SpecLoop graph 实测约 300 MiB
@@ -265,6 +277,7 @@ int main(int argc, char** argv) {
             decp.reset();
             D = std::min(D, q4d::Decoder::VMAX - 1);   // 浅验证容量内：MTP 深度也钳到 VMAX-1
             decp.reset(new q4d::Decoder(w, max_tail, std::max(D, std::min(dl, q4d::Decoder::VMAX - 1)) + 1));
+            decp->attach(ctx, N, hist);
         }
     }
     q4d::Decoder& dec = *decp;
@@ -273,7 +286,6 @@ int main(int argc, char** argv) {
     auto piece = [&](int t) { char pc[128] = {0}; llama_token_to_piece(vocab, t, pc, 127, 0, true); return std::string(pc); };
 
     // ---- 参考：普通贪心
-    dec.attach(ctx, N, hist);
     std::vector<int> ref; int x = first;
     memdbg("after attach");
     dec.step(x);

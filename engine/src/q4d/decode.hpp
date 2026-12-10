@@ -3,6 +3,7 @@
 // KV 的已有部分原地只读，新 token 的 K/V 写进自己的 tail 缓冲。
 #include "model.hpp"
 #include "gemv.hpp"
+#include "kv_cache.cuh"
 #include "spec_kernels.cuh"
 #include <functional>
 #include <map>
@@ -20,7 +21,7 @@ public:
     int verify_rows() const { return verify_rows_; }
 
     // 从 llama.cpp 的 context 拷贝/引用状态。n_past = 已预填充的 token 数；hist = 全部历史 token（PLE 用）
-    void attach(llama_context* ctx, int n_past, const std::vector<int32_t>& hist);
+    void attach(llama_context* ctx, int n_past, const std::vector<int32_t>& hist, bool cache_base = true);
 
     // 前向一个 token，返回 argmax；logits 留在设备 logits() 里
     int32_t step(int32_t token);
@@ -115,6 +116,12 @@ private:
     int recur_slot_ = 0;
     const uint16_t* kv_k_[N_LAYER] = {};   // llama.cpp KV（只读）
     const uint16_t* kv_v_[N_LAYER] = {};
+    KvPoolCache kv_cache_[N_LAYER] = {};
+    uint64_t base_generation_ = 0;  // also invalidates base pointers captured by SpecLoop
+    bool kv_stats_ = false;
+    void report_kv_stats();
+    void attend(int il, const float* qn, int* cells, const int* counts, const float* gate,
+                float* out, float* pregate, Q8_1Block* quant, int rows);
     uint16_t* tail_k_[N_LAYER] = {};
     uint16_t* tail_v_[N_LAYER] = {};
     const uint16_t* idx_base_[N_LAYER] = {};   // llama.cpp 索引器缓存（只读）

@@ -165,10 +165,11 @@ void Decoder::build_batches() {
 }
 
 Decoder::~Decoder() {
+    report_kv_stats();
     for (auto g : gexec_) if (g) cudaGraphExecDestroy(g);
     for (auto g : vgraph_) if (g) cudaGraphExecDestroy(g);
     for (int il = 0; il < N_LAYER; ++il) {
-        if (is_qsa(il)) continue;
+        if (is_qsa(il)) { free_kv_cache(kv_cache_[il]); continue; }
         cudaFree(d_S_[il]);
         cudaFree(d_cs_[il]);
     }
@@ -179,13 +180,41 @@ Decoder::~Decoder() {
     cudaStreamDestroy(st_);
 }
 
-void Decoder::attach(llama_context* ctx, int n_past, const std::vector<int32_t>& hist) {
+void Decoder::report_kv_stats() {
+    if (!kv_stats_) return;
+    unsigned long long misses = 0, bypasses = 0, steps = 0;
+    int layers = 0;
+    KvCacheState states[N_LAYER];
+    for (const auto& c : kv_cache_) {
+        if (!c.slots) continue;
+        Q4D_CK(cudaMemcpyAsync(&states[layers++], c.state, sizeof(KvCacheState), cudaMemcpyDeviceToHost, st_));
+    }
+    if (!layers) return;
+    Q4D_CK(cudaStreamSynchronize(st_));
+    for (int i = 0; i < layers; ++i) {
+        const auto& state = states[i];
+        steps = state.step;
+        misses += state.total_misses;
+        bypasses += state.bypasses;
+    }
+    if (steps) std::fprintf(stderr, "q4d KV cache: %llu forwards since attach, %d layers, "
+                            "%.2f miss pools/forward (all layers), %llu bypassed layer-forwards\n",
+                            steps, layers, double(misses) / steps, bypasses);
+}
+
+void Decoder::attach(llama_context* ctx, int n_past, const std::vector<int32_t>& hist, bool cache_base) {
+    report_kv_stats();
+    const char* size_env = std::getenv("Q4D_KV_CACHE_POOLS");
+    const int slots = cache_base ? (size_env ? std::atoi(size_env) : 8192) : 0;
+    const char* stats_env = std::getenv("Q4D_KV_CACHE_STATS");
+    const bool old_stats = kv_stats_;
+    kv_stats_ = stats_env && std::atoi(stats_env);
     llama_synchronize(ctx);
     auto* hyb = dynamic_cast<llama_memory_hybrid*>(ctx->get_memory());
     if (!hyb) { std::fprintf(stderr, "q4d: memory is not hybrid\n"); std::abort(); }
     llama_memory_recurrent* rec = hyb->get_mem_recr();
     llama_kv_cache* kv = hyb->get_mem_attn();
-    bool verify_cache_changed = n_base_ != n_past;
+    bool verify_cache_changed = n_base_ != n_past || old_stats != kv_stats_;
     for (int il = 0; il < N_LAYER; ++il) {
         if (!is_qsa(il)) {
             Q4D_CK(cudaMemcpy(d_S_[il], rec->s_l[il]->data, GDN_STATE_SIZE * sizeof(float), cudaMemcpyDeviceToDevice));
@@ -198,6 +227,7 @@ void Decoder::attach(llama_context* ctx, int n_past, const std::vector<int32_t>&
             for (auto& L : kv->layers)
                 if ((int) L.il == il) { kv_k_[il] = (const uint16_t*) L.k->data; kv_v_[il] = (const uint16_t*) L.v->data; }
             if (!kv_k_[il]) { std::fprintf(stderr, "q4d: no KV for layer %d\n", il); std::abort(); }
+            verify_cache_changed |= reset_kv_cache(kv_cache_[il], slots, n_past, kv_k_[il], kv_v_[il], st_);
             idx_base_[il] = nullptr;
             auto* hidx = dynamic_cast<llama_memory_hybrid_idx*>(hyb);
             llama_kv_cache* mi = hidx ? hidx->get_mem_idx() : nullptr;
@@ -221,12 +251,31 @@ void Decoder::attach(llama_context* ctx, int n_past, const std::vector<int32_t>&
     const int32_t pn[3] = {n_past, 0, recur_slot_};
     Q4D_CK(cudaMemcpy(d_posn_, pn, sizeof pn, cudaMemcpyHostToDevice));
     for (auto& g : gexec_) if (g) { cudaGraphExecDestroy(g); g = nullptr; }
-    if (verify_cache_changed)
+    if (verify_cache_changed) {
+        ++base_generation_;
         for (auto& g : vgraph_) if (g) { cudaGraphExecDestroy(g); g = nullptr; }
+    }
 }
 
 void Decoder::emit(const std::string& name, const float* d, int n) {
     if (on_tensor) { Q4D_CK(cudaStreamSynchronize(st_)); on_tensor(name, d, n); }
+}
+
+void Decoder::attend(int il, const float* qn, int* cells, const int* counts, const float* gate,
+                     float* out, float* pregate, Q8_1Block* quant, int rows) {
+    const auto& c = kv_cache_[il];
+    const uint16_t *k = kv_k_[il], *v = kv_v_[il];
+    if (c.slots) {
+        prepare_kv_cache(c, k, v, n_base_, cells, counts, rows, kv_stats_, st_);
+        if (c.may_overflow(rows)) {
+            qsa_attn_indirect(qn, &c.state->read_k, &c.state->read_v, n_base_, tail_k_[il], tail_v_[il],
+                              cells, counts, gate, out, st_, pregate, quant, rows);
+            return;
+        }
+        k = c.k;
+        v = c.v;
+    }
+    qsa_attn(qn, k, v, n_base_, tail_k_[il], tail_v_[il], cells, counts, gate, out, st_, pregate, quant, rows);
 }
 
 void Decoder::host_embed(int32_t token, std::vector<float>& x0, std::vector<float>& pe) {
@@ -328,8 +377,8 @@ void Decoder::layer(int il) {
         emit("Qcur" + sfx, d_qn_, N_HEAD * HEAD_DIM);
         emit("Kcur" + sfx, d_on_, N_HEAD_KV * HEAD_DIM);
         emit("Vcur" + sfx, d_vv_, N_HEAD_KV * HEAD_DIM);
-        qsa_attn(d_qn_, kv_k_[il], kv_v_[il], n_base_, tail_k_[il], tail_v_[il], d_cells_, d_ncells_, d_agate_, d_o_, st_,
-                 on_tensor ? d_on_ : nullptr, gemv_emulate_q8() ? nullptr : qx_o_);
+        attend(il, d_qn_, d_cells_, d_ncells_, d_agate_, d_o_,
+               on_tensor ? d_on_ : nullptr, gemv_emulate_q8() ? nullptr : qx_o_, 1);
         emit("kqv_out" + sfx, d_on_, N_HEAD * HEAD_DIM);
         if (gemv_emulate_q8()) { GemvArgs d; d.w = L.attn_out; d.x = d_o_; d.y = d_y_; gemv(d, st_); }
         else gemv2(j2_out_[il], 1, st_);

@@ -136,7 +136,14 @@ void SpecLoop::start(const std::vector<int32_t>& hist, int32_t x, const float* h
     Q4D_CK(cudaMemset(d_nout_, 0, 4)); Q4D_CK(cudaMemset(d_stop_, 0, 4)); Q4D_CK(cudaMemset(d_stats_, 0, 8));
     stats_[0] = stats_[1] = 0;
     if (d_lk_) { const LookupState init{}; Q4D_CK(cudaMemcpy(d_lk_, &init, sizeof init, cudaMemcpyHostToDevice)); }
-    if (!g_) capture();
+    if (g_ && base_generation_ != dec_.base_generation_) {
+        Q4D_CK(cudaGraphExecDestroy(g_));
+        g_ = nullptr;
+    }
+    if (!g_) {
+        capture();
+        base_generation_ = dec_.base_generation_;
+    }
 }
 
 template <class F> void SpecLoop::add_if(cudaStream_t st, cudaGraphConditionalHandle h, F&& body) {

@@ -1410,12 +1410,16 @@ __global__ void k_qsa_prep(const float* qg, const float* kk, const float* vv, co
     }
 }
 constexpr int QSA_MAXC = IDX_TOPK + KPOOL;   // 选中的 cell 最多 2048 + 3
-template <bool MultiRow>
-__global__ void __launch_bounds__(256) k_qsa_attn(const float* qn, const uint16_t* kb, const uint16_t* vb, int n_base,
+__device__ __forceinline__ const uint16_t* qsa_base(const uint16_t* p) { return p; }
+__device__ __forceinline__ const uint16_t* qsa_base(const uint16_t* const* p) { return *p; }
+template <bool MultiRow, typename Base>
+__global__ void __launch_bounds__(256) k_qsa_attn(const float* qn, Base kbase, Base vbase, int n_base,
                                                   const uint16_t* kt, const uint16_t* vt, const int32_t* cells,
                                                   const int32_t* n_cells, const float* gate, float* o, float* opre,
                                                   Q8_1Block* qo) {
     pdl_sync();
+    const uint16_t* kb = qsa_base(kbase);
+    const uint16_t* vb = qsa_base(vbase);
     if constexpr (MultiRow) {
         const int rr = blockIdx.y;
         const int off = rr * (N_HEAD * HEAD_DIM);
@@ -1466,12 +1470,14 @@ __global__ void __launch_bounds__(256) k_qsa_attn(const float* qn, const uint16_
 constexpr int QCH = 32, QNCH = (QSA_MAXC + QCH - 1) / QCH, QGQ = N_HEAD / N_HEAD_KV;
 constexpr int QPART = HEAD_DIM + 2;   // acc[256], m, l
 __device__ float g_qsa_part[VMAX_DEEP * QNCH * N_HEAD * QPART];   // 最多 VMAX_DEEP 行（13.95 MiB）
-template <bool MultiRow>
-__global__ void __launch_bounds__(256) k_qsa_part(const float* qn, const uint16_t* kb, const uint16_t* vb, int n_base,
+template <bool MultiRow, typename Base>
+__global__ void __launch_bounds__(256) k_qsa_part(const float* qn, Base kbase, Base vbase, int n_base,
                                                   const uint16_t* kt, const uint16_t* vt, const int32_t* cells,
                                                   const int32_t* n_cells) {
     const int rr = MultiRow ? blockIdx.z : 0;
     pdl_sync();
+    const uint16_t* kb = qsa_base(kbase);
+    const uint16_t* vb = qsa_base(vbase);
     if constexpr (MultiRow) {
         qn += rr * (N_HEAD * HEAD_DIM);
         cells += rr * IDX_CELL_STRIDE;
@@ -2346,7 +2352,8 @@ void qsa_prep(const float* qg, const float* k, const float* v, const float* qnw,
     q4d_launch(rows > 1 ? k_qsa_prep<true> : k_qsa_prep<false>, dim3(N_HEAD + N_HEAD_KV, rows), HEAD_DIM, 0,
                st, qg, k, v, qnw, knw, pos_n, qn, gate, kd, vd, kf);
 }
-void qsa_attn(const float* qn, const uint16_t* kb, const uint16_t* vb, int n_base, const uint16_t* kt, const uint16_t* vt,
+template <typename Base>
+static void launch_qsa_attn(const float* qn, Base kb, Base vb, int n_base, const uint16_t* kt, const uint16_t* vt,
               const int32_t* cells, const int32_t* n_cells, const float* gate, float* o, cudaStream_t st, float* opre,
               Q8_1Block* qo, int rows) {
     static const bool old = [] { const char* e = std::getenv("Q4D_QSA_OLD"); return e && e[0] == '1'; }();
@@ -2354,7 +2361,7 @@ void qsa_attn(const float* qn, const uint16_t* kb, const uint16_t* vb, int n_bas
     if (!old && rows > 6 && (deep_chunk_old() || rows > VMAX_DEEP)) {
         constexpr int stride = N_HEAD * HEAD_DIM;
         for (int r = 0; r < rows; r += 6) {
-            qsa_attn(qn + r * stride, kb, vb, n_base, kt, vt, cells + r * IDX_CELL_STRIDE,
+            launch_qsa_attn(qn + r * stride, kb, vb, n_base, kt, vt, cells + r * IDX_CELL_STRIDE,
                      n_cells + r * IDX_COUNT_STRIDE, gate + r * stride, o + r * stride, st,
                      opre ? opre + r * stride : nullptr, qo ? qo + r * (stride / 32) : nullptr,
                      std::min(6, rows - r));
@@ -2362,14 +2369,25 @@ void qsa_attn(const float* qn, const uint16_t* kb, const uint16_t* vb, int n_bas
         return;
     }
     if (!old) {   // flash-decoding 版（默认）
-        q4d_launch(rows > 1 ? k_qsa_part<true> : k_qsa_part<false>, dim3(QNCH, N_HEAD_KV, rows), 256, 0,
+        q4d_launch(rows > 1 ? k_qsa_part<true, Base> : k_qsa_part<false, Base>, dim3(QNCH, N_HEAD_KV, rows), 256, 0,
                    st, qn, kb, vb, n_base, kt, vt, cells, n_cells);
         q4d_launch(rows > 1 ? k_qsa_combine<true> : k_qsa_combine<false>, dim3(N_HEAD, rows), 256, 0,
                    st, (const int32_t*) n_cells, gate, o, opre, qo);
         return;
     }
-    q4d_launch(rows > 1 ? k_qsa_attn<true> : k_qsa_attn<false>, dim3(N_HEAD, rows), 256, 0,
+    q4d_launch(rows > 1 ? k_qsa_attn<true, Base> : k_qsa_attn<false, Base>, dim3(N_HEAD, rows), 256, 0,
                st, qn, kb, vb, n_base, kt, vt, cells, n_cells, gate, o, opre, qo);
+}
+void qsa_attn(const float* qn, const uint16_t* kb, const uint16_t* vb, int n_base, const uint16_t* kt, const uint16_t* vt,
+              const int32_t* cells, const int32_t* n_cells, const float* gate, float* o, cudaStream_t st, float* opre,
+              Q8_1Block* qo, int rows) {
+    launch_qsa_attn(qn, kb, vb, n_base, kt, vt, cells, n_cells, gate, o, st, opre, qo, rows);
+}
+void qsa_attn_indirect(const float* qn, const uint16_t* const* kb, const uint16_t* const* vb,
+                       int n_base, const uint16_t* kt, const uint16_t* vt, const int32_t* cells,
+                       const int32_t* counts, const float* gate, float* o, cudaStream_t st,
+                       float* opre, Q8_1Block* qo, int rows) {
+    launch_qsa_attn(qn, kb, vb, n_base, kt, vt, cells, counts, gate, o, st, opre, qo, rows);
 }
 // 门控路由 v2（P3a）：与 k_gate_router 逐位相同的 logit、softmax、top-8 和并集，只改结构：
 // - GEMV：每个 logit 仍是两个 warp、同样的 lane 分工和累加顺序（= gemv_kernel F32 wpr=2），但先把 8 个 float4 一次读进寄存器；
