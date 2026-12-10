@@ -223,7 +223,10 @@ void Decoder::verify_forward(int T) {
             }
         }
         if (!is_qsa(il)) {
-            if (fused) {
+            if (T > VMAX && gdn_deep_enabled()) {
+                gdn_fused_deep(d_S_[il], d_cs_[il], v_qkvz_, L.ssm_conv1d, v_ba_, L.ssm_dt, L.ssm_a, L.ssm_norm,
+                               v_c_, v_beta_, v_g_, v_on_, v_qon_, current, T, st_);
+            } else if (fused) {
                 gdn_fused(d_S_[il], d_cs_[il], v_qkvz_, L.ssm_conv1d, v_ba_, L.ssm_dt, L.ssm_a, L.ssm_norm,
                           nullptr, v_on_, v_qon_, current, T, st_);
             } else {
@@ -326,14 +329,24 @@ void Decoder::verify(const int32_t* tokens, int T, int32_t* out_tok) {
     for (int r = 0; r < T; ++r) out_tok[r] = h_vtok_[r];
 }
 
+void Decoder::commit_gdn_deep(int rows, const int32_t* device_a, int host_a, cudaStream_t st) {
+    GdnStateLayers layers{};
+    int count = 0;
+    for (int il = 0; il < N_LAYER; ++il) {
+        if (!is_qsa(il)) layers.state[count++] = d_S_[il];
+    }
+    gdn_deep_commit(layers, count, recur_slot_dev(), device_a, host_a, rows, st);
+}
+
 void Decoder::commit(int a) {
     if (a < 0 || a >= vT_) { std::fprintf(stderr, "q4d: commit a=%d out of range (T=%d)\n", a, vT_); std::abort(); }
     recur_slot_ = (recur_slot_ + a + 1) % (vT_ > VMAX ? DEEP_SLOTS : RECUR_SLOTS);
-    vT_ = 0;
     for (int r = 0; r <= a; ++r) hist_.push_back(vtok_[r]);
     n_tail_ += a + 1;
     const int32_t pn[3] = {n_base_ + n_tail_, n_tail_, recur_slot_};
     Q4D_CK(cudaMemcpyAsync(d_posn_, pn, sizeof pn, cudaMemcpyHostToDevice, st_));
+    if (vT_ > VMAX && gdn_deep_enabled()) commit_gdn_deep(vT_, nullptr, a, st_);
+    vT_ = 0;
     Q4D_CK(cudaStreamSynchronize(st_));
 }
 

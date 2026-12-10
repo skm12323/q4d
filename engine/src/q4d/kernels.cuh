@@ -60,6 +60,15 @@ void gdn_out_norm(const float* o, const float* z, const float* w, float* on, cud
 void gdn_recur_rows(float* S, const float* c, const float* beta, const float* g, float* o,
                     const int32_t* current, int rows, cudaStream_t st);
 bool gdn_fused_enabled();
+bool gdn_deep_enabled();
+// Intermediate S slots contain tile-local update records. Complete the chosen
+// slot with gdn_deep_commit before exposing it to the next decoder operation.
+void gdn_fused_deep(float* S, float* cs, const float* qkvz, const float* convw, const float* ba, const float* dt,
+                    const float* a, const float* norm, float* c, float* beta, float* decay, float* on,
+                    Q8_1Block* qo, const int32_t* current, int rows, cudaStream_t st);
+struct GdnStateLayers { float* state[N_LAYER]; };
+void gdn_deep_commit(const GdnStateLayers& layers, int count, const int32_t* committed_slot,
+                     const int32_t* device_a, int host_a, int rows, cudaStream_t st);
 // The single-row specialization also writes the next slot, since two heads read the same q/k history.
 void gdn_fused(float* S, float* cs, const float* qkvz, const float* convw, const float* ba, const float* dt,
                const float* a, const float* norm, float* o, float* on, Q8_1Block* q,

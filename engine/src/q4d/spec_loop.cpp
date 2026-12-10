@@ -266,27 +266,40 @@ void SpecLoop::capture() {
     if (log_path_) stamp(d_stamps_, d_lcyc_, 1, NSTAMP, LOG_CAP, st);
     build_vtok(d_vtok_, d_x_, d_draft_, depth, st);
     dec_.d_vtok_in_ = d_vtok_;
-    if (adapt_) {   // 每个 T = 2..D+1 一份验证子图，按有效深度选一个
-        auto hv = make_handles(B, root_depth);
-        set_verify_conds(hv.data(), root_depth, d_deff_, d_probs_, tau_[2], d_draft_, st, lookup_ ? &d_lk_->use : nullptr);
-        add_choices(st, hv, 1, depth, d_deff_, false, [&](int n, cudaStream_t child) {
-            dec_.st_ = child;
-            dec_.verify_forward(n + 1);
-            dec_.st_ = st;
-        });
-    } else if (std::getenv("Q4D_IFWRAP")) {   // 调试：固定深度的验证也包进一个恒真的 IF 子图，测嵌套子图本身的开销
-        cudaGraphConditionalHandle h;
-        Q4D_CK(cudaGraphConditionalHandleCreate(&h, B, 1, cudaGraphCondAssignDefault));
-        add_if(st, h, [&](cudaStream_t child) { dec_.st_ = child; dec_.verify_forward(T); dec_.st_ = st; });
-    } else {
-        dec_.verify_forward(T);
-    }
-    if (log_path_) stamp(d_stamps_, d_lcyc_, 2, NSTAMP, LOG_CAP, st);
     AcceptArgs aa;
     aa.D = D_; aa.deff = d_deff_; aa.draft = d_draft_; aa.vtok = d_vtok_; aa.vout = dec_.v_tok_; aa.pos_n = dec_.d_posn_; aa.hist = d_hist_;
     aa.x = d_x_; aa.a_out = d_a_; aa.out = d_out_; aa.nout = d_nout_; aa.stop = d_stop_; aa.max_out = max_out_;
     aa.eog = d_eog_; aa.n_eog = n_eog_; aa.stats = d_stats_;
-    spec_accept(aa, st);
+    auto accept = [&](cudaStream_t stream) {
+        if (log_path_) stamp(d_stamps_, d_lcyc_, 2, NSTAMP, LOG_CAP, stream);
+        spec_accept(aa, stream);
+    };
+    // Keep materialization in the selected deep graph, after accept publishes
+    // both a and the destination slot. Shallow choices need only accept.
+    const bool deep_commits = T > Decoder::VMAX && gdn_deep_enabled();
+    auto verify = [&](int rows, cudaStream_t stream) {
+        dec_.st_ = stream;
+        dec_.verify_forward(rows);
+        dec_.st_ = st;
+        if (deep_commits) {
+            accept(stream);
+            if (rows > Decoder::VMAX) dec_.commit_gdn_deep(rows, d_a_, 0, stream);
+        }
+    };
+    if (adapt_) {   // 每个 T = 2..D+1 一份验证子图，按有效深度选一个
+        auto hv = make_handles(B, root_depth);
+        set_verify_conds(hv.data(), root_depth, d_deff_, d_probs_, tau_[2], d_draft_, st, lookup_ ? &d_lk_->use : nullptr);
+        add_choices(st, hv, 1, depth, d_deff_, false, [&](int n, cudaStream_t child) {
+            verify(n + 1, child);
+        });
+    } else if (std::getenv("Q4D_IFWRAP")) {   // 调试：固定深度的验证也包进一个恒真的 IF 子图，测嵌套子图本身的开销
+        cudaGraphConditionalHandle h;
+        Q4D_CK(cudaGraphConditionalHandleCreate(&h, B, 1, cudaGraphCondAssignDefault));
+        add_if(st, h, [&](cudaStream_t child) { verify(T, child); });
+    } else {
+        verify(T, st);
+    }
+    if (!deep_commits) accept(st);
     if (log_path_) stamp(d_stamps_, d_lcyc_, 3, NSTAMP, LOG_CAP, st);
     if (merge_) {
         // Record this round's probabilities before the head overwrites probs[0].

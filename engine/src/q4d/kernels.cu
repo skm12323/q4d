@@ -1191,6 +1191,171 @@ __global__ void __launch_bounds__(GDN_S / NS * 8) k_gdn_fused_cl(float* S, float
     cluster.sync();   // 退出前确保别的 CTA 不再读本 CTA 的共享内存
 }
 
+// Same four warp partials and ordered additions as k_gdn_fused_cl.
+// The caller gives each reduction its own four words.
+__device__ __forceinline__ float gdn_head_sum_squares(float v, float* partial) {
+    const float sq = warp_sum(v * v);
+    if (threadIdx.x % 32 == 0) partial[threadIdx.x / 32] = sq;
+    __syncthreads();
+    float ss = 0.f;
+#pragma unroll
+    for (int w = 0; w < GDN_S / 32; ++w) ss += partial[w];
+    return ss;
+}
+
+// Deep verify. Each (window row, Q/K/V head) has all its convolution
+// inputs already, including the three samples preceding this window.
+__global__ void k_gdn_deep_pre(float* cs, const float* qkvz, const float* convw, const float* ba,
+                               const float* dt, const float* a, float* c, float* beta, float* decay,
+                               const int32_t* current) {
+    pdl_sync();
+    const int r = blockIdx.y, b = blockIdx.x, t = threadIdx.x, ch = b * GDN_S + t;
+    const int slot = *current, dst = (slot + r + 1) % DEEP_SLOTS;
+    const float* x = qkvz + r * GDN_QKVZ + ch;
+    const float* seed = cs + slot * GDN_CONV_HISTORY_SIZE + 3 * ch;
+    GdnConvHistory hist = {
+        r >= 3 ? x[-3 * GDN_QKVZ] : seed[r],
+        r >= 2 ? x[-2 * GDN_QKVZ] : seed[r + 1],
+        r >= 1 ? x[-GDN_QKVZ] : seed[2]
+    };
+    float v = gdn_conv_step(hist, convw + ch * GDN_CONV, *x);
+    gdn_store_history(cs + dst * GDN_CONV_HISTORY_SIZE, ch, hist);
+    if (b < 2 * GDN_HK) {
+        __shared__ float partial[GDN_S / 32];
+        const float ss = gdn_head_sum_squares(v, partial);
+        v = v / sqrtf(ss + RMS_EPS);
+    }
+    c[r * GDN_QKV + ch] = v;
+    if (b == 0 && t < GDN_HV) {
+        beta[r * GDN_HV + t] = sigm(ba[r * GDN_BA + t]);
+        decay[r * GDN_HV + t] = expf(gdn_decay(ba[r * GDN_BA + GDN_HV + t], dt[t], a[t]));
+    }
+}
+
+constexpr int GDN_DEEP_NS = 8, GDN_TILE_ROWS = GDN_S / GDN_DEEP_NS;
+constexpr int GDN_TILE_SIZE = GDN_TILE_ROWS * GDN_S;
+constexpr int GDN_LANES = 8, GDN_CHECKPOINT_STRIDE = 4;
+// A non-checkpoint slot holds this record at the start of each ordinary S
+// tile. Save d per lane so replay needs no assumptions about an XOR sum.
+constexpr int GDN_DELTA_OFFSET = GDN_S;
+constexpr int GDN_DECAY_OFFSET = GDN_DELTA_OFFSET + GDN_TILE_ROWS * GDN_LANES;
+static_assert(GDN_DECAY_OFFSET < GDN_TILE_SIZE);
+
+__host__ __device__ constexpr bool gdn_checkpoint(int r, int rows) {
+    return r % GDN_CHECKPOINT_STRIDE == 0 || r == rows - 1;
+}
+
+__global__ void __launch_bounds__(GDN_S) k_gdn_fused_cl_deep(float* S, const float* c, const float* beta,
+        const float* decay, const float* qkvz, const float* norm, float* on, Q8_1Block* qo,
+        const int32_t* current, int rows) {
+    pdl_sync();
+    auto cluster = cooperative_groups::this_cluster();
+    const int rank = cluster.block_rank(), t = threadIdx.x;
+    const int h = blockIdx.x / GDN_DEEP_NS, kh = h % GDN_HK, j0 = rank * GDN_TILE_ROWS;
+    const int jl = t / GDN_LANES, pt = t % GDN_LANES;
+    constexpr int Cols = GDN_S / GDN_LANES;
+    static_assert(GDN_TILE_ROWS * GDN_LANES == GDN_S);
+    __shared__ float q[VMAX_DEEP][GDN_S], k[VMAX_DEEP][GDN_S], v[VMAX_DEEP][GDN_TILE_ROWS];
+    __shared__ float betas[VMAX_DEEP], decays[VMAX_DEEP], out[VMAX_DEEP][GDN_TILE_ROWS];
+    __shared__ float osum[(VMAX_DEEP + GDN_DEEP_NS - 1) / GDN_DEEP_NS][GDN_S / 32];
+    const int slot = *current;
+    float* tile = S + (h * GDN_S + j0) * GDN_S;
+    const int col0 = jl * GDN_S + pt;
+    float m[Cols];
+#pragma unroll
+    for (int i = 0; i < Cols; ++i) m[i] = tile[slot * GDN_STATE_SIZE + col0 + GDN_LANES * i];
+    for (int r = 0; r < rows; ++r) {
+        const float* cr = c + r * GDN_QKV;
+        q[r][t] = cr[kh * GDN_S + t];
+        k[r][t] = cr[(GDN_HK + kh) * GDN_S + t];
+        if (t < GDN_TILE_ROWS) v[r][t] = cr[(2 * GDN_HK + h) * GDN_S + j0 + t];
+        if (t == 0) {
+            betas[r] = beta[r * GDN_HV + h];
+            decays[r] = decay[r * GDN_HV + h];
+        }
+    }
+    __syncthreads();
+    for (int r = 0; r < rows; ++r) {
+        float dk = 0.f;
+#pragma unroll
+        for (int i = 0; i < Cols; ++i) {
+            m[i] = __fmul_rn(m[i], decays[r]);
+            dk = fmaf(m[i], k[r][pt + GDN_LANES * i], dk);
+        }
+        dk += __shfl_xor_sync(0xffffffffu, dk, 1);
+        dk += __shfl_xor_sync(0xffffffffu, dk, 2);
+        dk += __shfl_xor_sync(0xffffffffu, dk, 4);
+        const float d = (v[r][jl] - dk) * betas[r];
+        float acc = 0.f;
+#pragma unroll
+        for (int i = 0; i < Cols; ++i) {
+            const int col = pt + GDN_LANES * i;
+            m[i] = fmaf(k[r][col], d, m[i]);
+            acc = fmaf(m[i], q[r][col], acc);
+        }
+        acc += __shfl_xor_sync(0xffffffffu, acc, 1);
+        acc += __shfl_xor_sync(0xffffffffu, acc, 2);
+        acc += __shfl_xor_sync(0xffffffffu, acc, 4);
+        if (pt == 0) out[r][jl] = acc * (1.f / sqrtf((float) GDN_S));
+        float* snapshot = tile + ((slot + r + 1) % DEEP_SLOTS) * GDN_STATE_SIZE;
+        if (gdn_checkpoint(r, rows)) {
+#pragma unroll
+            for (int i = 0; i < Cols; ++i) snapshot[col0 + GDN_LANES * i] = m[i];
+        } else {
+            snapshot[t] = k[r][t];
+            snapshot[GDN_DELTA_OFFSET + t] = d;
+            if (t == 0) snapshot[GDN_DECAY_OFFSET] = decays[r];
+        }
+    }
+    // One writer per (row, head) gathers all 128 channels. No inter-CTA
+    // dependency in the recurrent loop, and all ranks keep their DSM alive.
+    cluster.sync();
+    for (int r = rank; r < rows; r += GDN_DEEP_NS) {
+        const float ov = cluster.map_shared_rank(&out[r][0], t / GDN_TILE_ROWS)[t % GDN_TILE_ROWS];
+        const float ss = gdn_head_sum_squares(ov, osum[r / GDN_DEEP_NS]);
+        const float sc = 1.f / sqrtf(ss / GDN_S + RMS_EPS);
+        const int ch = h * GDN_S + t, i = r * GDN_INNER + ch;
+        const float val = ov * sc * norm[t] * sigm(qkvz[r * GDN_QKVZ + GDN_QKV + ch]);
+        on[i] = val;
+        quant_warp_q8_1(val, qo + i / 32);
+    }
+    cluster.sync();
+}
+
+// Every CTA owns entire tiles, including their compact records. The barrier
+// before the final store protects the last record as we expand it in place.
+__global__ void k_gdn_deep_commit(const __grid_constant__ GdnStateLayers layers, const int32_t* committed_slot,
+                                  const int32_t* device_a, int host_a, int rows) {
+    pdl_sync();
+    const int a = device_a ? *device_a : host_a;
+    if (gdn_checkpoint(a, rows)) return;
+    const int dst = *committed_slot, steps = a % GDN_CHECKPOINT_STRIDE;
+    const int src = (dst - steps + DEEP_SLOTS) % DEEP_SLOTS;
+    float* S = layers.state[blockIdx.y];
+    constexpr int NT = 256, N = GDN_TILE_SIZE / NT;
+    static_assert(GDN_TILE_SIZE % NT == 0 && NT % GDN_S == 0);
+    const int t = threadIdx.x, col = t % GDN_S;
+    for (int b = blockIdx.x; b < GDN_HV * GDN_DEEP_NS; b += gridDim.x) {
+        float* tile = S + b * GDN_TILE_SIZE;
+        float m[N];
+#pragma unroll
+        for (int i = 0; i < N; ++i) m[i] = tile[src * GDN_STATE_SIZE + t + NT * i];
+        for (int step = 1; step <= steps; ++step) {
+            const float* record = tile + ((src + step) % DEEP_SLOTS) * GDN_STATE_SIZE;
+            const float k = record[col], decay = record[GDN_DECAY_OFFSET];
+#pragma unroll
+            for (int i = 0; i < N; ++i) {
+                const int j = (t + NT * i) / GDN_S;
+                const float d = record[GDN_DELTA_OFFSET + j * GDN_LANES + col % GDN_LANES];
+                m[i] = fmaf(k, d, __fmul_rn(m[i], decay));
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < N; ++i) tile[dst * GDN_STATE_SIZE + t + NT * i] = m[i];
+    }
+}
+
 // ---------------------------------------------------------------- QSA
 __device__ void rope_head(float* x /*smem, 256*/, int pos) {
     // IMRoPE（纯文本三段位置相同）= 前 64 维的 NEOX 旋转：(i, i+32)
@@ -2050,19 +2215,48 @@ bool gdn_fused_enabled() {
     }();
     return enabled;
 }
+static int gdn_cluster_size() {
+    static const int ns = [] { const char* e = std::getenv("Q4D_GDN_CL"); return e ? std::atoi(e) : 8; }();   // 8 与 Codex 的 4 CTA 版在循环内打平，取 8
+    return ns;
+}
+bool gdn_deep_enabled() {
+    static const bool enabled = [] {
+        const char* old = std::getenv("Q4D_GDN_DEEP_OLD");
+        return gdn_fused_enabled() && gdn_cluster_size() == GDN_DEEP_NS && !(old && old[0] == '1');
+    }();
+    return enabled;
+}
+static cudaLaunchConfig_t gdn_cluster_config(int ns, cudaStream_t st, cudaLaunchAttribute (&at)[2]) {
+    cudaLaunchConfig_t cfg = {};
+    cfg.gridDim = dim3(GDN_HV * ns); cfg.blockDim = dim3(GDN_S / ns * 8); cfg.stream = st;
+    at[0].id = cudaLaunchAttributeClusterDimension;
+    at[0].val.clusterDim.x = ns; at[0].val.clusterDim.y = 1; at[0].val.clusterDim.z = 1;
+    at[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    at[1].val.programmaticStreamSerializationAllowed = 1;
+    cfg.attrs = at; cfg.numAttrs = pdl_enabled() ? 2 : 1;
+    return cfg;
+}
+void gdn_fused_deep(float* S, float* cs, const float* qkvz, const float* convw, const float* ba, const float* dt,
+                    const float* a, const float* norm, float* c, float* beta, float* decay, float* on,
+                    Q8_1Block* qo, const int32_t* current, int rows, cudaStream_t st) {
+    q4d_launch(k_gdn_deep_pre, dim3(GDN_QKV / GDN_S, rows), GDN_S, 0, st,
+               cs, qkvz, convw, ba, dt, a, c, beta, decay, current);
+    cudaLaunchAttribute at[2]{};
+    auto cfg = gdn_cluster_config(GDN_DEEP_NS, st, at);
+    Q4D_CK(cudaLaunchKernelEx(&cfg, k_gdn_fused_cl_deep, S, c, beta, decay, qkvz, norm, on, qo, current, rows));
+}
+void gdn_deep_commit(const GdnStateLayers& layers, int count, const int32_t* committed_slot,
+                     const int32_t* device_a, int host_a, int rows, cudaStream_t st) {
+    if (!device_a && gdn_checkpoint(host_a, rows)) return;
+    q4d_launch(k_gdn_deep_commit, dim3(32, count), 256, 0, st, layers, committed_slot, device_a, host_a, rows);
+}
 void gdn_fused(float* S, float* cs, const float* qkvz, const float* convw, const float* ba, const float* dt,
                const float* a, const float* norm, float* o, float* on, Q8_1Block* q,
                const int32_t* current, int rows, cudaStream_t st) {
-    static const int ns = [] { const char* e = std::getenv("Q4D_GDN_CL"); return e ? std::atoi(e) : 8; }();   // 8 与 Codex 的 4 CTA 版在循环内打平，取 8
+    const int ns = gdn_cluster_size();
     if (ns == 2 || ns == 4 || ns == 8) {   // cluster 拆分版（Q4D_GDN_CL=0 回原版）
-        cudaLaunchConfig_t cfg = {};
-        cfg.gridDim = dim3(GDN_HV * ns); cfg.blockDim = dim3(GDN_S / ns * 8); cfg.dynamicSmemBytes = 0; cfg.stream = st;
-        cudaLaunchAttribute at[2];
-        at[0].id = cudaLaunchAttributeClusterDimension;
-        at[0].val.clusterDim.x = ns; at[0].val.clusterDim.y = 1; at[0].val.clusterDim.z = 1;
-        at[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
-        at[1].val.programmaticStreamSerializationAllowed = 1;
-        cfg.attrs = at; cfg.numAttrs = pdl_enabled() ? 2 : 1;
+        cudaLaunchAttribute at[2]{};
+        auto cfg = gdn_cluster_config(ns, st, at);
         auto cluster_kernel = [rows]<int NS>() {
             return recur_kernel(rows, k_gdn_fused_cl<false, NS>, k_gdn_fused_cl<true, NS>,
                                 k_gdn_fused_cl<true, NS, DEEP_SLOTS>);
