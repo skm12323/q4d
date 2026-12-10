@@ -81,6 +81,7 @@ systemd-run --user --scope -q -p MemoryMax=56G --setenv=PYTORCH_CUDA_ALLOC_CONF=
   --lr $LR --max-sec $MAXS >> res/mtrain_$RUN.log 2>&1
 echo "train $RUN rc=$?"; grep -E "^(start|exit|eval|ckpt)" res/mtrain_$RUN.log | tail -5 | cut -c1-250
 EOS
+chmod +x scripts/wmtrain_new.sh
 step train
 RUN=N1_full
 if ! done_ train; then
