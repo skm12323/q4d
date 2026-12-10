@@ -1960,6 +1960,13 @@ void hc_up_mix(const WView& up, const float* P, int rows, const float* ss, const
         return launch_up_mix_async<1, 512, true>(up, P, rows, ss, xw, mixed, v, st, qm, ro);
     }
     if (tokens_per_cta == 2) return launch_up_mix_async<2, 1024, true>(up, P, rows, ss, xw, mixed, v, st, qm, ro);
+    // 实验：Q4D_UPMIX_TPC=N 让 T ≥ 5 的深窗每 CTA 处理 N 个 token（k_hc_up_mix_deep<N>，每行算术不变）
+    static const int tpc = [] { const char* e = std::getenv("Q4D_UPMIX_TPC"); return e ? std::atoi(e) : 0; }();
+    if (tpc > 0) {
+#define Q4D_UMD(N) q4d_launch(k_hc_up_mix_deep<N>, dim3(N_EMBD / UPMIX_GROUP, (ro.n + N - 1) / N), 512, 0, st, up.p, P, rows, ss, xw, mixed, v, qm, ro); return
+        switch (tpc) { case 1: Q4D_UMD(1); case 2: Q4D_UMD(2); case 3: Q4D_UMD(3); case 4: Q4D_UMD(4); case 5: Q4D_UMD(5); case 7: Q4D_UMD(7); default: break; }
+#undef Q4D_UMD
+    }
     if (ro.n == 5) return launch_up_mix_async<1, 512, true>(up, P, rows, ss, xw, mixed, v, st, qm, ro);
     if (ro.n <= 10) {
         q4d_launch(k_hc_up_mix_deep<2>, dim3(N_EMBD / UPMIX_GROUP, (ro.n + 1) / 2), 512, 0, st, up.p, P, rows, ss, xw, mixed, v, qm, ro);
