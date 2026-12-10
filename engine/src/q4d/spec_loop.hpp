@@ -29,6 +29,7 @@ private:
     const ModelW& w_;
     int D_, dl_, max_out_;
     cudaGraphExec_t g_ = nullptr;
+    uint64_t base_generation_ = 0;
     uint8_t* tok_embd_ = nullptr;
     int32_t *d_hist_ = nullptr, *d_x_ = nullptr, *d_draft_ = nullptr, *d_vtok_ = nullptr, *d_a_ = nullptr, *d_P_ = nullptr;
     int32_t *d_out_ = nullptr, *d_nout_ = nullptr, *d_stop_ = nullptr, *d_eog_ = nullptr, *d_stats_ = nullptr;

@@ -85,6 +85,12 @@ void qsa_attn(const float* qn, const uint16_t* kb, const uint16_t* vb, int n_bas
               const uint16_t* vt, const int32_t* cells, const int32_t* n_cells, const float* gate, float* o,
               cudaStream_t st, float* o_pregate = nullptr, Q8_1Block* q = nullptr, int rows = 1);
 void advance_pos(int32_t* pos_n, cudaStream_t st, bool commit_state = false, int rows = 1);
+// Small host-KV caches can overflow. The planner selects one pair of base
+// pointers for the entire union before any attention CTA runs.
+void qsa_attn_indirect(const float* qn, const uint16_t* const* kb, const uint16_t* const* vb,
+                       int n_base, const uint16_t* kt, const uint16_t* vt, const int32_t* cells,
+                       const int32_t* counts, const float* gate, float* o, cudaStream_t st,
+                       float* opre, Q8_1Block* qo, int rows);
 
 // ---- MoE
 void router_top8(const float* logits, int32_t* ids, float* w, cudaStream_t st, int rows = 1);   // 多行：logits 行距 N_EXPERT，ids/w 行距 8            // softmax + top8 + 归一化

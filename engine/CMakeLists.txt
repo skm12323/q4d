@@ -17,6 +17,7 @@ set_target_properties(q4d_probe PROPERTIES BUILD_RPATH ${LLAMA_DIR}/build/bin)
 
 # ---- q4d 引擎（M1：朴素正确版）
 add_library(q4d STATIC src/q4d/model.cpp src/q4d/decode.cpp src/q4d/gemv.cu src/q4d/kernels.cu src/q4d/qsa_idx.cu src/q4d/gemv8.cu src/q4d/mtp.cpp src/q4d/decode_verify.cpp src/q4d/spec_kernels.cu src/q4d/spec_loop.cpp)
+target_sources(q4d PRIVATE src/q4d/kv_cache.cu)
 target_include_directories(q4d PUBLIC src ${LLAMA_DIR}/include ${LLAMA_DIR}/src ${LLAMA_DIR}/ggml/include)
 target_link_directories(q4d PUBLIC ${LLAMA_DIR}/build/bin)
 target_link_libraries(q4d PUBLIC llama ggml ggml-base ggml-cpu ggml-cuda CUDA::cudart)
