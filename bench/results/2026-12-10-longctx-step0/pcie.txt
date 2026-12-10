@@ -1,0 +1,12 @@
+memcpy H2D      1 MiB: 49.5 GB/s
+memcpy H2D      8 MiB: 55.9 GB/s
+memcpy H2D     64 MiB: 56.5 GB/s
+memcpy H2D   1024 MiB: 56.5 GB/s
+zero-copy seq read grid  170: 51.4 GB/s
+zero-copy seq read grid  680: 51.4 GB/s
+zero-copy seq read grid 2720: 51.4 GB/s
+zero-copy random 8KiB blocks x   16: 5.1 us each, 25.5 GB/s
+zero-copy random 8KiB blocks x   64: 12.7 us each, 41.4 GB/s
+zero-copy random 8KiB blocks x  256: 43.0 us each, 48.7 GB/s
+zero-copy random 8KiB blocks x 1024: 166.3 us each, 50.4 GB/s
+zero-copy random 8KiB blocks x 5120: 818.2 us each, 51.3 GB/s

@@ -1,0 +1,75 @@
+
+/tmp/lc0/sel_ctl_code_96k.bin: 256 steps, layers [3, 7, 11, 15, 19, 23, 27, 31, 35, 39], pos 102851..103106
+  window     0 + LRU  512 pools/layer: miss  3517.7 pools/step (all layers) =  27.48 MiB/step, miss rate 68.61%
+  window     0 + LRU 1024 pools/layer: miss  1130.1 pools/step (all layers) =   8.83 MiB/step, miss rate 22.04%
+  window     0 + LRU 2048 pools/layer: miss   622.7 pools/step (all layers) =   4.86 MiB/step, miss rate 12.14%
+  window     0 + LRU 4096 pools/layer: miss   384.9 pools/step (all layers) =   3.01 MiB/step, miss rate  7.51%
+  window  8192 + LRU  512 pools/layer: miss  1126.8 pools/step (all layers) =   8.80 MiB/step, miss rate 21.98%
+  window  8192 + LRU 1024 pools/layer: miss   695.2 pools/step (all layers) =   5.43 MiB/step, miss rate 13.56%
+  window  8192 + LRU 2048 pools/layer: miss   442.8 pools/step (all layers) =   3.46 MiB/step, miss rate  8.64%
+  window  8192 + LRU 4096 pools/layer: miss   300.2 pools/step (all layers) =   2.34 MiB/step, miss rate  5.85%
+  window 16384 + LRU  512 pools/layer: miss   947.5 pools/step (all layers) =   7.40 MiB/step, miss rate 18.48%
+  window 16384 + LRU 1024 pools/layer: miss   580.5 pools/step (all layers) =   4.54 MiB/step, miss rate 11.32%
+  window 16384 + LRU 2048 pools/layer: miss   368.3 pools/step (all layers) =   2.88 MiB/step, miss rate  7.18%
+  window 16384 + LRU 4096 pools/layer: miss   251.9 pools/step (all layers) =   1.97 MiB/step, miss rate  4.91%
+  adjacent-step pool overlap: mean 62.8%  p10 45.8%  min 8.6%
+
+/tmp/lc0/sel_ctl_prose_96k.bin: 256 steps, layers [3, 7, 11, 15, 19, 23, 27, 31, 35, 39], pos 103257..103512
+  window     0 + LRU  512 pools/layer: miss  3341.3 pools/step (all layers) =  26.10 MiB/step, miss rate 65.16%
+  window     0 + LRU 1024 pools/layer: miss   767.6 pools/step (all layers) =   6.00 MiB/step, miss rate 14.97%
+  window     0 + LRU 2048 pools/layer: miss   359.2 pools/step (all layers) =   2.81 MiB/step, miss rate  7.00%
+  window     0 + LRU 4096 pools/layer: miss   207.5 pools/step (all layers) =   1.62 MiB/step, miss rate  4.05%
+  window  8192 + LRU  512 pools/layer: miss   770.0 pools/step (all layers) =   6.02 MiB/step, miss rate 15.02%
+  window  8192 + LRU 1024 pools/layer: miss   419.1 pools/step (all layers) =   3.27 MiB/step, miss rate  8.17%
+  window  8192 + LRU 2048 pools/layer: miss   232.2 pools/step (all layers) =   1.81 MiB/step, miss rate  4.53%
+  window  8192 + LRU 4096 pools/layer: miss   163.8 pools/step (all layers) =   1.28 MiB/step, miss rate  3.20%
+  window 16384 + LRU  512 pools/layer: miss   703.3 pools/step (all layers) =   5.49 MiB/step, miss rate 13.72%
+  window 16384 + LRU 1024 pools/layer: miss   377.9 pools/step (all layers) =   2.95 MiB/step, miss rate  7.37%
+  window 16384 + LRU 2048 pools/layer: miss   209.6 pools/step (all layers) =   1.64 MiB/step, miss rate  4.09%
+  window 16384 + LRU 4096 pools/layer: miss   152.8 pools/step (all layers) =   1.19 MiB/step, miss rate  2.98%
+  adjacent-step pool overlap: mean 70.0%  p10 52.8%  min 18.9%
+
+/tmp/lc0/sel_ctl_zh_96k.bin: 256 steps, layers [3, 7, 11, 15, 19, 23, 27, 31, 35, 39], pos 102803..103058
+  window     0 + LRU  512 pools/layer: miss  3251.8 pools/step (all layers) =  25.40 MiB/step, miss rate 63.42%
+  window     0 + LRU 1024 pools/layer: miss   637.1 pools/step (all layers) =   4.98 MiB/step, miss rate 12.43%
+  window     0 + LRU 2048 pools/layer: miss   319.5 pools/step (all layers) =   2.50 MiB/step, miss rate  6.23%
+  window     0 + LRU 4096 pools/layer: miss   218.6 pools/step (all layers) =   1.71 MiB/step, miss rate  4.26%
+  window  8192 + LRU  512 pools/layer: miss   506.5 pools/step (all layers) =   3.96 MiB/step, miss rate  9.88%
+  window  8192 + LRU 1024 pools/layer: miss   323.0 pools/step (all layers) =   2.52 MiB/step, miss rate  6.30%
+  window  8192 + LRU 2048 pools/layer: miss   218.8 pools/step (all layers) =   1.71 MiB/step, miss rate  4.27%
+  window  8192 + LRU 4096 pools/layer: miss   173.0 pools/step (all layers) =   1.35 MiB/step, miss rate  3.37%
+  window 16384 + LRU  512 pools/layer: miss   446.8 pools/step (all layers) =   3.49 MiB/step, miss rate  8.71%
+  window 16384 + LRU 1024 pools/layer: miss   281.1 pools/step (all layers) =   2.20 MiB/step, miss rate  5.48%
+  window 16384 + LRU 2048 pools/layer: miss   192.5 pools/step (all layers) =   1.50 MiB/step, miss rate  3.76%
+  window 16384 + LRU 4096 pools/layer: miss   155.3 pools/step (all layers) =   1.21 MiB/step, miss rate  3.03%
+  adjacent-step pool overlap: mean 73.0%  p10 55.7%  min 21.8%
+
+/tmp/lc0/sel_xl_code_100k.bin: 256 steps, layers [3, 7, 11, 15, 19, 23, 27, 31, 35, 39], pos 96023..96278
+  window     0 + LRU  512 pools/layer: miss  3597.0 pools/step (all layers) =  28.10 MiB/step, miss rate 70.15%
+  window     0 + LRU 1024 pools/layer: miss  1259.0 pools/step (all layers) =   9.84 MiB/step, miss rate 24.55%
+  window     0 + LRU 2048 pools/layer: miss   651.1 pools/step (all layers) =   5.09 MiB/step, miss rate 12.70%
+  window     0 + LRU 4096 pools/layer: miss   349.5 pools/step (all layers) =   2.73 MiB/step, miss rate  6.82%
+  window  8192 + LRU  512 pools/layer: miss  2002.0 pools/step (all layers) =  15.64 MiB/step, miss rate 39.04%
+  window  8192 + LRU 1024 pools/layer: miss  1075.5 pools/step (all layers) =   8.40 MiB/step, miss rate 20.97%
+  window  8192 + LRU 2048 pools/layer: miss   555.8 pools/step (all layers) =   4.34 MiB/step, miss rate 10.84%
+  window  8192 + LRU 4096 pools/layer: miss   301.5 pools/step (all layers) =   2.36 MiB/step, miss rate  5.88%
+  window 16384 + LRU  512 pools/layer: miss  1822.0 pools/step (all layers) =  14.23 MiB/step, miss rate 35.53%
+  window 16384 + LRU 1024 pools/layer: miss   942.9 pools/step (all layers) =   7.37 MiB/step, miss rate 18.39%
+  window 16384 + LRU 2048 pools/layer: miss   471.9 pools/step (all layers) =   3.69 MiB/step, miss rate  9.20%
+  window 16384 + LRU 4096 pools/layer: miss   257.4 pools/step (all layers) =   2.01 MiB/step, miss rate  5.02%
+  adjacent-step pool overlap: mean 60.5%  p10 41.1%  min 2.7%
+
+/tmp/lc0/sel_ctl_code_32k.bin: 256 steps, layers [3, 7, 11, 15, 19, 23, 27, 31, 35, 39], pos 33109..33364
+  window     0 + LRU  512 pools/layer: miss  3299.9 pools/step (all layers) =  25.78 MiB/step, miss rate 64.36%
+  window     0 + LRU 1024 pools/layer: miss   760.1 pools/step (all layers) =   5.94 MiB/step, miss rate 14.82%
+  window     0 + LRU 2048 pools/layer: miss   315.5 pools/step (all layers) =   2.46 MiB/step, miss rate  6.15%
+  window     0 + LRU 4096 pools/layer: miss   162.6 pools/step (all layers) =   1.27 MiB/step, miss rate  3.17%
+  window  8192 + LRU  512 pools/layer: miss   542.5 pools/step (all layers) =   4.24 MiB/step, miss rate 10.58%
+  window  8192 + LRU 1024 pools/layer: miss   274.3 pools/step (all layers) =   2.14 MiB/step, miss rate  5.35%
+  window  8192 + LRU 2048 pools/layer: miss   142.3 pools/step (all layers) =   1.11 MiB/step, miss rate  2.78%
+  window  8192 + LRU 4096 pools/layer: miss   109.9 pools/step (all layers) =   0.86 MiB/step, miss rate  2.14%
+  window 16384 + LRU  512 pools/layer: miss   306.1 pools/step (all layers) =   2.39 MiB/step, miss rate  5.97%
+  window 16384 + LRU 1024 pools/layer: miss   143.6 pools/step (all layers) =   1.12 MiB/step, miss rate  2.80%
+  window 16384 + LRU 2048 pools/layer: miss    78.9 pools/step (all layers) =   0.62 MiB/step, miss rate  1.54%
+  window 16384 + LRU 4096 pools/layer: miss    76.1 pools/step (all layers) =   0.59 MiB/step, miss rate  1.48%
+  adjacent-step pool overlap: mean 68.7%  p10 54.0%  min 30.4%

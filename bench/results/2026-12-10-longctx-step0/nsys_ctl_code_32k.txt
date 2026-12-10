@@ -1,0 +1,48 @@
+== T=1
+  total 3985.9 us/verify
+     636.0 us  x 30.0  grid   3088  k_gemv2<
+     443.2 us  x 40.0  grid    361  k_expert_gemv<
+     403.9 us  x 81.0  grid     64  k_hc_up_mix<
+     329.8 us  x 40.0  grid    340  k_expert_gemv<
+     308.0 us  x 40.0  grid   1024  k_gemv2<
+     280.5 us  x 80.0  grid     65  gemv_hc_split_kernel<
+     258.1 us  x  1.0  grid  31040  k_gemv2<
+     215.0 us  x 10.0  grid      1  k_idx_select_rs<
+     190.5 us  x 10.0  grid   2464  k_gemv2<
+     165.6 us  x 30.0  grid    256  k_gdn_fused_cl<
+     163.1 us  x 40.0  grid      1  k_router_union
+     140.9 us  x 40.0  grid     64  gemv_kernel<
+     133.2 us  x 80.0  grid     32  k_hc_combine_ss<
+      86.5 us  x 10.0  grid     65  k_qsa_part<
+== T=6
+  total 7100.8 us/verify
+    1163.4 us  x 40.0  grid    870  k_expert_gemv_deep_groups<
+     889.8 us  x 40.0  grid   1066  k_expert_gemv_deep_groups<
+     882.7 us  x 30.0  grid   3088  k_gemv2<
+     759.1 us  x 81.0  grid     64  k_hc_up_mix_deep<
+     629.8 us  x 80.0  grid    130  gemv_hc_split_rows2<
+     480.5 us  x 40.0  grid   1024  k_gemv2<
+     440.9 us  x 40.0  grid     32  k_gate_router3_deep
+     290.7 us  x  1.0  grid   7760  k_head_q6k<
+     276.2 us  x 10.0  grid   2464  k_gemv2<
+     239.8 us  x 10.0  grid      1  k_idx_select_rs<
+     227.7 us  x 10.0  grid     65  k_qsa_part<
+     212.5 us  x 30.0  grid    256  k_gdn_fused_cl_deep
+     137.3 us  x 80.0  grid     32  k_hc_combine_ss<
+     106.4 us  x 10.0  grid   1163  k_idx_score<
+== T=13
+  total 11873.7 us/verify
+    1969.2 us  x 40.0  grid   1273  k_expert_gemv_deep_groups<
+    1633.3 us  x 30.0  grid   3088  k_gemv2<
+    1625.8 us  x 40.0  grid   1696  k_expert_gemv_deep_groups<
+    1150.6 us  x 80.0  grid    130  gemv_hc_split_rows<
+     956.9 us  x 81.0  grid     64  k_hc_up_mix_deep<
+     891.2 us  x 40.0  grid   1024  k_gemv2<
+     662.5 us  x 40.0  grid     32  k_gate_router3_deep
+     551.0 us  x  1.0  grid   7760  k_head_q6k<
+     548.5 us  x 10.0  grid   2464  k_gemv2<
+     417.2 us  x 10.0  grid     65  k_qsa_part<
+     336.4 us  x 30.0  grid    256  k_gdn_fused_cl_deep
+     258.6 us  x 10.0  grid      1  k_idx_select_rs<
+     213.8 us  x 10.0  grid   1163  k_idx_score<
+     163.5 us  x 80.0  grid     32  k_hc_combine_ss<
