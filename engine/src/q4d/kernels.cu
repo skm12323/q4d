@@ -1960,7 +1960,16 @@ void hc_up_mix(const WView& up, const float* P, int rows, const float* ss, const
         return launch_up_mix_async<1, 512, true>(up, P, rows, ss, xw, mixed, v, st, qm, ro);
     }
     if (tokens_per_cta == 2) return launch_up_mix_async<2, 1024, true>(up, P, rows, ss, xw, mixed, v, st, qm, ro);
+    // 12-10 扫描（每 CTA token 数 1..7，逐位一致）：T=5 用 2（6231 → 6160 µs），T=9 用 3（9070 → 9008），其余维持
+    if (ro.n == 5 && !std::getenv("Q4D_UPMIX_T5_OLD")) {
+        q4d_launch(k_hc_up_mix_deep<2>, dim3(N_EMBD / UPMIX_GROUP, 3), 512, 0, st, up.p, P, rows, ss, xw, mixed, v, qm, ro);
+        return;
+    }
     if (ro.n == 5) return launch_up_mix_async<1, 512, true>(up, P, rows, ss, xw, mixed, v, st, qm, ro);
+    if (ro.n == 9) {
+        q4d_launch(k_hc_up_mix_deep<3>, dim3(N_EMBD / UPMIX_GROUP, 3), 512, 0, st, up.p, P, rows, ss, xw, mixed, v, qm, ro);
+        return;
+    }
     if (ro.n <= 10) {
         q4d_launch(k_hc_up_mix_deep<2>, dim3(N_EMBD / UPMIX_GROUP, (ro.n + 1) / 2), 512, 0, st, up.p, P, rows, ss, xw, mixed, v, qm, ro);
         return;
