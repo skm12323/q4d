@@ -39,6 +39,11 @@
   - 容量估算：主机侧每 token 20 KiB（10 层 × 2 KiB），1M 约 20 GiB + MTP KV 约 2.5 GiB；在每任务 `MemoryMax=56G` 下扣除进程 RSS（约 16.8 GB，主要是权重 mmap）和杂项后，KV 可放约 190 万（保守）–270 万（不 mmap 加载、释放权重主机副本）token；整机 117 GiB 放开上限约 450 万 → 主机内存不是 1M 的瓶颈。
   - 显存侧（1M）：索引器只存池化键约 0.64 GB + 热区缓存（每层 16K 窗口 + 4096 池 LRU）约 0.64 GB + MTP KV 约 2.5 GB（或也卸载 / 只留窗口），合计约 4 GB；不含 KV 的底座约 25 GB，32 GB 卡放得下。
   - 必做项（按依赖顺序）：① 引擎自管 KV 布局 + 分块预填充直接写主机 pinned 内存（llama.cpp 预填充的 GPU KV 在 1M 时约 25 GB 放不下；备选 `-nkvo`），先测 1M 预填充耗时；② 索引器缓存压缩为只存池化键（256 B/池/层）、`IDX_MAX_POOLS` 扩到 262144（打分缓冲 13 行约 14 MB），cluster 选块扩到 16 CTA / 1024 线程；③ KV 分层卸载（窗口 + LRU + 每步补未命中块，零拷贝或异步拷贝）；④ MTP KV 卸载或窗口化；⑤ 预填充隐藏状态缓冲改流式（1M 时约 32 GB）。
+  - **① 进展（12-11）**：
+    - KV 放主机内存：llama.cpp 本地补丁 `engine/patches/llama-kv-host.patch`（服务器分支 `q4d-kv-host`）。`LLAMA_KV_HOST=1`（注意力 KV）/ `=2`（再加索引器缓存）把 KV 放 pinned 主机内存，`GGML_CUDA_HOST_ZERO_COPY=1` 让 CUDA kernel 原地跨 PCIe 读写（UVA 零拷贝）。默认关闭，行为不变。llama 预填充的 FA 本来就按选中 cell 稀疏读取，所以可行。
+    - MTP 提示 KV 改为预填充时逐块补算（`Mtp::prefill`，只写 KV），并与下一块 llama_decode 重叠；去掉每 token 32 KB 的 `hrows`（1M 时约 32 GB），旧路径 `Q4D_MTP_PREFILL_OLD=1`。tokens/cycle 不变，全部 GPU == GREEDY。`Q4D_UBATCH` 可调预填充 ubatch。
+    - 实测：预填充（llama-bench，KV 在主机，ubatch 512 / 2048 / 4096）96K 3907 / 6803 / 7977 tok/s，256K 2120 / 4081 / 5424，1M 398–655（ub512）/ 1087（ub1024；ub2048 起掩码计算缓冲 10 GB 爆显存）；KV 在显存时 96K 约 7.7–9.9K。q4d_spec 96K KV 在主机、ub4096：预填充 16.3 s，解码 237.6 tok/s（KV 在显存 420.6）——解码每步零拷贝读 4 万 cell，靠 ③ 的缓存解决。KV 在主机时 32K `Q4D_VERIFY_CHECK` 逐位通过。
+    - ① 剩余：llama QSA 预填充的稠密掩码（n_kv × ubatch）限制了深处的 ubatch → 改紧凑掩码或按深度分段换 ubatch，1M 整段预填充估计约 8–10 分钟，改后可望减半；引擎 > 128K 被 `IDX_MAX_POOLS` 卡住（②）后再做真实 1M 端到端。
   - 风险：索引器打分随长度线性增长，按 12-10 新打分 kernel 外推，1M 时 T=13 约 1.9 ms/次验证，解码估计从 96K 的约 400 降到约 250–300 tok/s；若不可接受需分层索引（粗筛再细选），但须保持选中集合与逐步解码逐位一致（否则作为非逐位选项交用户决定）。
 
 ### int8 mma（三方实现均未合入，分支 `attempt/deepmma-{claude,gemini,astra}`）
