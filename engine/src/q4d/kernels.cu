@@ -1191,6 +1191,124 @@ __global__ void __launch_bounds__(GDN_S / NS * 8) k_gdn_fused_cl(float* S, float
     cluster.sync();   // 退出前确保别的 CTA 不再读本 CTA 的共享内存
 }
 
+// 深验证（T = 5..13）版 k_gdn_fused_cl（Claude）：
+//  1. 与状态无关的部分（q/k/v 卷积、q/k L2 范数、beta、decay、卷积历史写回）在递推前对全部行一次算完，存 SMEM；
+//  2. 递推循环里每行只剩 decay / dk / 更新 / acc / 快照写，不再有 __syncthreads 和 cluster.sync；
+//  3. 各行输出先存本 CTA 的 out[r][J]，循环后一次 cluster.sync，再逐行汇集 128 通道、按原版 4 个 warp 求 osum、写回。
+// 每个量的运算与原 k_gdn_fused_cl 同一表达式、同一归约次序 -> 逐位相同。Q4D_GDN_DEEP_OLD=1 回退原 kernel。
+template <int NS, int MAXR = VMAX_DEEP>
+__global__ void __launch_bounds__(GDN_S / NS * 8) k_gdn_fused_cl_deep(float* S, float* cs, const float* qkvz, const float* convw,
+                                                                     const float* ba, const float* dt, const float* a, const float* norm,
+                                                                     float* o, float* on, Q8_1Block* qo, const int32_t* current, int rows) {
+    constexpr int J = GDN_S / NS, NT = J * 8, OUTN = J < 32 ? 32 : J, Slots = DEEP_SLOTS;
+    static_assert(NT >= GDN_S && (NS == 2 || NS == 4 || NS == 8), "NS must be 2, 4 or 8");
+    namespace cg = cooperative_groups;
+    cg::cluster_group cluster = cg::this_cluster();
+    pdl_sync();
+    constexpr int Cols = GDN_S / 8;
+    const int c = (int) cluster.block_rank(), h = blockIdx.x / NS, kh = h % GDN_HK, t = threadIdx.x;
+    const int jl = t / 8, pt = t % 8, lane = t % 32, warp = t / 32;
+    const int j = c * J + jl;
+    const bool writer = (c * J) % 32 == 0;
+    const int slot = *current;
+    const int count = rows;
+    const int qch = kh * GDN_S + t, kch = (GDN_HK + kh) * GDN_S + t;
+    const int vch = (2 * GDN_HK + h) * GDN_S + c * J + t;
+    __shared__ float q[MAXR][GDN_S], k[MAXR][GDN_S], v[MAXR][J], out[MAXR][J], allo[GDN_S];
+    __shared__ float qsum[MAXR][4], ksum[MAXR][4], osum[4], beta[MAXR], decay[MAXR];
+    float* srow = S + (h * GDN_S + j) * GDN_S + pt;
+    float m[Cols];
+#pragma unroll
+    for (int i = 0; i < Cols; ++i) m[i] = srow[slot * GDN_STATE_SIZE + 8 * i];
+    // ---- 与状态无关的预处理：逐行卷积（历史链按行推进）、平方和分片、历史写回
+    {
+        const float* cinit = cs + slot * GDN_CONV_HISTORY_SIZE;
+        GdnConvHistory qhist{}, khist{}, vhist{};
+        if (t < GDN_S) { qhist = gdn_load_history(cinit, qch); khist = gdn_load_history(cinit, kch); }
+        if (t < J) vhist = gdn_load_history(cinit, vch);
+        for (int r = 0; r < count; ++r) {
+            const int dst = (slot + r + 1) % Slots;
+            const float* x = qkvz + r * GDN_QKVZ;
+            float* cnext = cs + dst * GDN_CONV_HISTORY_SIZE;
+            if (t < GDN_S) {
+                const float qc = gdn_conv_step(qhist, convw + qch * GDN_CONV, x[qch]);
+                const float kc = gdn_conv_step(khist, convw + kch * GDN_CONV, x[kch]);
+                const float qs = warp_sum(qc * qc), ks = warp_sum(kc * kc);
+                if (lane == 0) { qsum[r][warp] = qs; ksum[r][warp] = ks; }
+                q[r][t] = qc; k[r][t] = kc;
+                if (h < GDN_HK && c == 0) { gdn_store_history(cnext, qch, qhist); gdn_store_history(cnext, kch, khist); }
+            }
+            if (t < J) {
+                v[r][t] = gdn_conv_step(vhist, convw + vch * GDN_CONV, x[vch]);
+                gdn_store_history(cnext, vch, vhist);
+            }
+        }
+        if (t < count) {
+            beta[t] = sigm(ba[t * GDN_BA + h]);
+            decay[t] = expf(gdn_decay(ba[t * GDN_BA + GDN_HV + h], dt[h], a[h]));
+        }
+        __syncthreads();
+        if (t < GDN_S) {
+            for (int r = 0; r < count; ++r) {
+                float qs = 0.f, ks = 0.f;
+#pragma unroll
+                for (int w = 0; w < 4; ++w) { qs += qsum[r][w]; ks += ksum[r][w]; }
+                q[r][t] = q[r][t] / sqrtf(qs + RMS_EPS);
+                k[r][t] = k[r][t] / sqrtf(ks + RMS_EPS);
+            }
+        }
+        __syncthreads();
+    }
+    // ---- 递推：无同步
+    for (int r = 0; r < count; ++r) {
+        const int dst = (slot + r + 1) % Slots;
+        const float dc = decay[r];
+        float dk = 0.f;
+#pragma unroll
+        for (int i = 0; i < Cols; ++i) {
+            m[i] = __fmul_rn(m[i], dc);
+            dk = fmaf(m[i], k[r][pt + 8 * i], dk);
+        }
+        dk += __shfl_xor_sync(0xffffffffu, dk, 1); dk += __shfl_xor_sync(0xffffffffu, dk, 2); dk += __shfl_xor_sync(0xffffffffu, dk, 4);
+        const float d = (v[r][jl] - dk) * beta[r];
+        float acc = 0.f;
+#pragma unroll
+        for (int i = 0; i < Cols; ++i) {
+            m[i] = fmaf(k[r][pt + 8 * i], d, m[i]);
+            acc = fmaf(m[i], q[r][pt + 8 * i], acc);
+            srow[dst * GDN_STATE_SIZE + 8 * i] = m[i];
+        }
+        acc += __shfl_xor_sync(0xffffffffu, acc, 1); acc += __shfl_xor_sync(0xffffffffu, acc, 2); acc += __shfl_xor_sync(0xffffffffu, acc, 4);
+        if (pt == 0) out[r][jl] = acc * (1.f / sqrtf((float) GDN_S));
+    }
+    cluster.sync();   // 全部行的 out 在各 CTA 可见
+    // ---- 输出：逐行汇集整个头 128 通道，osum 按原版 4 个 warp 的蝶形，再按 w=0..3 相加
+    for (int r = 0; r < count; ++r) {
+        if (t < GDN_S) {
+            const float ov = cluster.map_shared_rank(&out[r][0], t / J)[t % J];
+            allo[t] = ov;
+            const float sq = warp_sum(ov * ov);
+            if (lane == 0) osum[warp] = sq;
+        }
+        __syncthreads();
+        if (writer && t < OUTN) {
+            float ss = 0.f;
+#pragma unroll
+            for (int w = 0; w < 4; ++w) ss += osum[w];
+            const float* x = qkvz + r * GDN_QKVZ;
+            const int cl = c * J + t, ch = h * GDN_S + cl, i = r * GDN_INNER + ch;
+            const float ov = allo[cl];
+            const float sc = 1.f / sqrtf(ss / GDN_S + RMS_EPS);
+            const float val = ov * sc * norm[cl] * sigm(x[GDN_QKV + ch]);
+            if (o) o[i] = ov;
+            on[i] = val;
+            if (qo) quant_warp_q8_1(val, qo + i / 32);
+        }
+        __syncthreads();
+    }
+    cluster.sync();   // 退出前确保别的 CTA 不再读本 CTA 的共享内存
+}
+
 // ---------------------------------------------------------------- QSA
 __device__ void rope_head(float* x /*smem, 256*/, int pos) {
     // IMRoPE（纯文本三段位置相同）= 前 64 维的 NEOX 旋转：(i, i+32)
@@ -2060,6 +2178,9 @@ void gdn_fused(float* S, float* cs, const float* qkvz, const float* convw, const
         };
         auto kfn = ns == 8 ? cluster_kernel.operator()<8>() : ns == 4 ? cluster_kernel.operator()<4>()
                                                                        : cluster_kernel.operator()<2>();
+        static const bool deep_old = std::getenv("Q4D_GDN_DEEP_OLD") != nullptr;
+        if (rows >= RECUR_SLOTS && rows <= VMAX_DEEP && !deep_old)   // 深窗（与 recur_kernel 的 DEEP_SLOTS 分支同条件）
+            kfn = ns == 8 ? k_gdn_fused_cl_deep<8> : ns == 4 ? k_gdn_fused_cl_deep<4> : k_gdn_fused_cl_deep<2>;
         Q4D_CK(cudaLaunchKernelEx(&cfg, kfn, S, cs, qkvz, convw, ba, dt, a, norm, o, on, q, current, rows));
         return;
     }
