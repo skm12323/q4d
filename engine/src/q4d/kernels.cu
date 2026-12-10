@@ -1942,6 +1942,77 @@ __global__ void k_ple(float* R, const float* key, const float* value, const floa
     }
 }
 
+// 多行 PLE（深验证 T 行一次发射，两段）：A 段 grid (HC, T) 各行独立算 gate / rg（同 k_ple 的归约次序）；
+// B 段 grid HC，每线程负责与 k_ple 相同的通道，逐行推进卷积历史（行间唯一的依赖）、写 R / xw / 平方和分片 / 历史快照。
+// 每个量的表达式与 k_ple 相同 -> 逐位一致。
+__device__ float g_ple_gr[VMAX_DEEP * HC * 2];
+__global__ void k_ple_rows_a(const float* R, const float* key, const float* value, const float* nk, const float* nq,
+                             size_t rs, size_t ks, size_t vs) {
+    pdl_sync();
+    const int r = blockIdx.x, row = blockIdx.y;
+    const float* Rr = R + row * rs + r * N_EMBD;
+    const float* kr = key + row * ks + r * N_EMBD;
+    const float* vr = value + row * vs;
+    float sk = 0.f, sq = 0.f;
+    for (int d = threadIdx.x; d < N_EMBD; d += blockDim.x) { sk += kr[d] * kr[d]; sq += Rr[d] * Rr[d]; }
+    sk = block_sum(sk); sq = block_sum(sq);
+    const float rk = 1.f / sqrtf(sk / N_EMBD + RMS_EPS), rq = 1.f / sqrtf(sq / N_EMBD + RMS_EPS);
+    float dot = 0.f;
+    for (int d = threadIdx.x; d < N_EMBD; d += blockDim.x)
+        dot += (kr[d] * rk * nk[r * N_EMBD + d]) * (Rr[d] * rq * nq[r * N_EMBD + d]);
+    dot = block_sum(dot) / sqrtf((float) N_EMBD);
+    const float sg = (dot > 0.f) - (dot < 0.f);
+    const float gate = sigm(sg * sqrtf(fmaxf(fabsf(dot), 1e-6f)));
+    float sg2 = 0.f;
+    for (int d = threadIdx.x; d < N_EMBD; d += blockDim.x) { const float gv = vr[d] * gate; sg2 += gv * gv; }
+    sg2 = block_sum(sg2);
+    if (threadIdx.x == 0) {
+        g_ple_gr[(row * HC + r) * 2] = gate;
+        g_ple_gr[(row * HC + r) * 2 + 1] = 1.f / sqrtf(sg2 / N_EMBD + RMS_EPS);
+    }
+}
+template <int Slots>
+__global__ void k_ple_rows_b(float* R, const float* value, const float* nc, const uint16_t* convw, float* hist_base,
+                             float* ss, const float* wn, float* xw, const int32_t* current, int rows,
+                             size_t rs, size_t vs, size_t sss, size_t xs) {
+    pdl_sync();
+    const int r = blockIdx.x;
+    for (int row = 0; row < rows; ++row) {
+        const int slot = row == 0 ? *current : (*current + row) % Slots;
+        const float* hist = hist_base + slot * PLE_HISTORY_SIZE;
+        float* histo = hist_base + ((slot + 1) % Slots) * PLE_HISTORY_SIZE;
+        float* Rr = R + row * rs + r * N_EMBD;
+        const float* vr = value + row * vs;
+        const float gate = g_ple_gr[(row * HC + r) * 2], rg = g_ple_gr[(row * HC + r) * 2 + 1];
+        float* xwr = xw ? xw + row * xs : nullptr;
+        float sr = 0.f;
+        for (int d = threadIdx.x; d < N_EMBD; d += blockDim.x) {
+            const int ch = r * N_EMBD + d;
+            const float gv = vr[d] * gate;
+            const float nv = gv * rg * nc[ch];
+            const float* hh = hist + (size_t) ch * 9;
+            float* ho = histo + (size_t) ch * 9;
+            float pad[10];
+#pragma unroll
+            for (int t = 0; t < 9; ++t) pad[t] = hh[t];
+            pad[9] = nv;
+            float y = 0.f;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) y += __half2float(__ushort_as_half(convw[ch * 4 + k])) * pad[k * 3];
+#pragma unroll
+            for (int t = 0; t < 9; ++t) ho[t] = pad[t + 1];
+            const float rn = Rr[d] + gv + silu(y);
+            Rr[d] = rn;
+            if (xwr) xwr[ch] = rn * wn[ch];
+            sr += rn * rn;
+        }
+        if (ss) {
+            sr = block_sum(sr);
+            if (threadIdx.x < 8) ss[row * sss + r * 8 + threadIdx.x] = threadIdx.x == 0 ? sr : 0.f;
+        }
+    }
+}
+
 // ---------------------------------------------------------------- misc
 __global__ void k_argmax1(const float* x, int n, float* tv, int32_t* ti, size_t xs) {
     x += blockIdx.y * xs; tv += blockIdx.y * gridDim.x; ti += blockIdx.y * gridDim.x;   // 多行：blockIdx.y = 行
@@ -2934,6 +3005,12 @@ void swiglu_umap(const float* g, const float* u, float* h, const int32_t* umap, 
 }
 void moe_combine(const float* ye, const float* ysh, const float* shg, float* y, cudaStream_t st) {
     q4d_launch(k_moe_combine, N_EMBD / 256, 256, 0, st, ye, ysh, shg, y);
+}
+void ple_apply_rows(float* R, const float* key, const float* value, const float* nk, const float* nq, const float* nc,
+                    const uint16_t* convw, float* hist, cudaStream_t st, float* ss, const float* wn, float* xw,
+                    const int32_t* current, int rows, size_t rs, size_t ks, size_t vs, size_t sss, size_t xs) {
+    q4d_launch(k_ple_rows_a, dim3(HC, rows), 256, 0, st, (const float*) R, key, value, nk, nq, rs, ks, vs);
+    q4d_launch(k_ple_rows_b<DEEP_SLOTS>, HC, 256, 0, st, R, value, nc, convw, hist, ss, wn, xw, current, rows, rs, vs, sss, xs);
 }
 void ple_apply(float* R, const float* key, const float* value, const float* nk, const float* nq, const float* nc,
                const uint16_t* convw, float* hist, cudaStream_t st, float* ss, const float* wn, float* xw,

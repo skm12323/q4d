@@ -105,6 +105,10 @@ void swiglu_umap(const float* g, const float* u, float* h, const int32_t* umap, 
 void moe_combine(const float* ye, const float* ysh, const float* sh_gate, float* y, cudaStream_t st);
 
 // ---- PLE（第 1 层）
+// 深验证（T ≥ 5，深环）：T 行 PLE 两次发射（逐位同 ple_apply 逐行调用）
+void ple_apply_rows(float* R, const float* key, const float* value, const float* nk, const float* nq, const float* nc,
+                    const uint16_t* convw, float* hist, cudaStream_t st, float* ss, const float* wn, float* xw,
+                    const int32_t* current, int rows, size_t rs, size_t ks, size_t vs, size_t sss, size_t xs);
 void ple_apply(float* R, const float* key, const float* value, const float* nk, const float* nq, const float* nc,
                const uint16_t* convw, float* hist, cudaStream_t st, float* ss = nullptr, const float* w_next = nullptr,
                float* xw = nullptr, const int32_t* current = nullptr, int row = 0, bool deep = false);

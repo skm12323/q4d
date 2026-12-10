@@ -206,7 +206,11 @@ void Decoder::verify_forward(int T) {
             GemvArgs a; a.w = L.ple_key; a.x = v_pemb_; a.y = v_pkey_; gemv_rows(a, T, SM, SR, st_);
             GemvArgs b; b.w = L.ple_value; b.x = v_pemb_; b.y = v_pval_; gemv_rows(b, T, SM, SM, st_);
         }
-        for (int r = 0; r < T; ++r) {
+        static const bool ple_rows_old = std::getenv("Q4D_PLE_ROWS_OLD") != nullptr;
+        if (il == 1 && T > VMAX && !ple_rows_old)
+            ple_apply_rows(v_R_, v_pkey_, v_pval_, L.ple_norm_key, L.ple_norm_query, L.ple_norm_conv, L.ple_conv1d, d_ple_hist_, st_,
+                           SS(0, 2 * il), L.hc_attn.norm, v_xw_, current, T, SR, SR, SM, SSS, SR);
+        else for (int r = 0; r < T; ++r) {
             if (il == 1) {
                 ple_apply(v_R_ + r * SR, v_pkey_ + r * SR, v_pval_ + r * SM, L.ple_norm_key, L.ple_norm_query, L.ple_norm_conv,
                           L.ple_conv1d, d_ple_hist_, st_, SS(r, 2 * il), L.hc_attn.norm, v_xw_ + r * SR, current, r, T > VMAX);
