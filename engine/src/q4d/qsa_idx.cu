@@ -3,8 +3,10 @@
 // 所有长度从设备端 pos_n 推出，便于 CUDA graph 捕获。
 #include "launch.cuh"
 #include "qsa_idx.cuh"
+#include <algorithm>
 #include <cstdlib>
 #include <cuda_fp16.h>
+#include <cooperative_groups.h>
 #include <cmath>
 
 namespace q4d {
@@ -139,6 +141,60 @@ __global__ void k_idx_score(const float* qi, const int32_t* pos_n, const uint16_
     } else if (first < nv) {
         const auto* pooled = idx_row(ibase, n_base, itail, KPOOL * first + KPOOL - 1) + IDX_DIM;
         idx_score_pool(qi, pooled, score + first);
+    }
+}
+
+
+// 多行打分（M4 长上下文，Claude）：一个 warp 一次读 P 个池化键，对所有需要打分的行逐行算（每行的查询读一次、复用到 P 个池），
+// 每个 (行, 池) 的点积、butterfly 归约与头求和次序与 idx_score_pool 完全相同。
+template <int P>
+__global__ void __launch_bounds__(256) k_idx_score_rows(const float* qi, const int32_t* pos_n, const uint16_t* ibase, int n_base,
+                                                         const uint16_t* itail, float* score, int rows) {
+    pdl_sync();
+    const int p0 = pos_n[0];
+    const int nvl = (p0 + rows) / KPOOL;   // 最后一行可见池数
+    if (nvl <= IDX_TOPK / KPOOL) return;
+    const int lane = threadIdx.x & 31;
+    const int warp = blockIdx.x * 8 + threadIdx.x / 32, nwarps = gridDim.x * 8;
+    for (int j0 = warp * P; j0 < nvl; j0 += nwarps * P) {
+        float pk[P][4];
+#pragma unroll
+        for (int q = 0; q < P; ++q) {
+            const int j = j0 + q;
+            if (j < nvl) {
+                const uint16_t* r = idx_row(ibase, n_base, itail, KPOOL * j + KPOOL - 1) + IDX_DIM;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) pk[q][i] = h2f_(r[lane + 32 * i]);
+            } else {
+#pragma unroll
+                for (int i = 0; i < 4; ++i) pk[q][i] = 0.f;
+            }
+        }
+        for (int rr = 0; rr < rows; ++rr) {
+            const int nv = (p0 + rr + 1) / KPOOL;
+            if (nv <= IDX_TOPK / KPOOL || j0 >= nv) continue;
+            const float* qr = qi + rr * IDX_HEADS * IDX_DIM;
+            float qv[IDX_HEADS][4];
+#pragma unroll
+            for (int h = 0; h < IDX_HEADS; ++h)
+#pragma unroll
+                for (int i = 0; i < 4; ++i) qv[h][i] = qr[h * IDX_DIM + lane + 32 * i];
+            float* sr = score + rr * IDX_MAX_POOLS;
+#pragma unroll
+            for (int q = 0; q < P; ++q) {
+                float s = 0.f;
+#pragma unroll
+                for (int h = 0; h < IDX_HEADS; ++h) {
+                    float d = 0.f;
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) d += qv[h][i] * pk[q][i];
+#pragma unroll
+                    for (int o = 16; o > 0; o >>= 1) d += __shfl_xor_sync(0xffffffffu, d, o);
+                    s += fmaxf(d, 0.f);
+                }
+                if (lane == 0 && j0 + q < nv) sr[j0 + q] = s * (1.f / sqrtf((float) IDX_DIM));
+            }
+        }
     }
 }
 
@@ -282,6 +338,140 @@ __global__ void __launch_bounds__(1024) k_idx_select_rs(const float* score, cons
     if (t == 0) *n_cells = KPOOL * ntop + ntail;
 }
 
+
+// 选块的 cluster 多块版（M4 长上下文，Claude）：每行 C 个 CTA 组成一个 cluster，CTA c 负责池 [c·CHUNK, (c+1)·CHUNK)，
+// 每线程连续 PER 个池。8 位基数选择，每轮各 CTA 局部直方图 → cluster.sync → 每个 CTA 经 DSM 汇总出相同的全局直方图，
+// warp 级后缀和找阈值桶；阈值桶计数恰好等于剩余名额时提前结束。最后按 (CTA, 线程, 池) 顺序给被选池定位，
+// 输出与 k_idx_select_rs 完全相同（集合相同，池编号升序）。
+template <bool MultiRow, int C, int NT>
+__global__ void __launch_bounds__(NT) k_idx_select_cl(const float* score, const int32_t* pos_n, int32_t* cells, int32_t* n_cells) {
+    pdl_sync();
+    constexpr int CHUNK = IDX_MAX_POOLS / C, PER = CHUNK / NT, NW = NT / 32;
+    static_assert(CHUNK % NT == 0 && NT >= 256 && NW <= 32, "idx_select_cl shape");
+    namespace cg = cooperative_groups;
+    cg::cluster_group cluster = cg::this_cluster();
+    const int c = (int) cluster.block_rank();
+    __shared__ unsigned hist[2][256];
+    __shared__ unsigned ws[NW];
+    __shared__ unsigned s_b, s_acc, s_cnt;
+    __shared__ unsigned s_tot;        // 本 CTA 的 (n_gt << 16) | n_eq
+    __shared__ unsigned s_all[C];     // 全部 CTA 的 s_tot（本地副本）
+    const int rr = MultiRow ? blockIdx.y : 0;
+    if constexpr (MultiRow) {
+        score += rr * IDX_MAX_POOLS;
+        cells += rr * IDX_CELL_STRIDE;
+        n_cells += rr * IDX_COUNT_STRIDE;
+    }
+    const int t = threadIdx.x, lane = t & 31, w = t >> 5;
+    const int p = pos_n[0] + rr;
+    const int nv = (p + 1) / KPOOL;
+    const int ntail = (p + 1) % KPOOL;
+    if (nv <= IDX_TOPK / KPOOL) {   // 全选：不用 DSM，各 CTA 分摊写
+        for (int j = c * NT + t; j < nv; j += C * NT)
+            for (int k = 0; k < KPOOL; ++k) cells[KPOOL * j + k] = KPOOL * j + k;
+        if (c == 0) {
+            if (t < ntail) cells[KPOOL * nv + t] = p - t;
+            if (t == 0) *n_cells = KPOOL * nv + ntail;
+        }
+        return;
+    }
+    constexpr unsigned NTOP = IDX_TOPK / KPOOL;
+    const int j0 = c * CHUNK + t * PER;
+    unsigned key[PER];
+#pragma unroll
+    for (int i = 0; i < PER; ++i) { const int j = j0 + i; key[i] = j < nv ? idx_key(score[j]) : 0u; }
+    // 块内包含式前缀和（warp 内 shfl + warp 合计），返回包含式值；tot 为块合计
+    auto block_incl = [&](unsigned v, unsigned& tot) {
+        unsigned x = v;
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) { const unsigned y = __shfl_up_sync(0xffffffffu, x, o); if (lane >= o) x += y; }
+        if (lane == 31) ws[w] = x;
+        __syncthreads();
+        unsigned off = 0, all = 0;
+#pragma unroll
+        for (int i = 0; i < NW; ++i) { const unsigned z = ws[i]; off += i < w ? z : 0u; all += z; }
+        tot = all;
+        __syncthreads();
+        return x + off;
+    };
+    unsigned prefix = 0, mask = 0, krem = NTOP;
+    int par = 0;
+    for (int shift = 24; shift >= 0; shift -= 8, par ^= 1) {
+        unsigned* h = hist[par];
+        if (t < 256) h[t] = 0;
+        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < PER; ++i) {
+            const bool v = j0 + i < nv && (key[i] & mask) == prefix;
+            const unsigned b = (key[i] >> shift) & 255u;
+            const unsigned bal = __ballot_sync(0xffffffffu, v);
+            if (bal == 0) continue;
+            const int src = __ffs(bal) - 1;
+            const unsigned b0 = __shfl_sync(0xffffffffu, b, src);
+            if (__all_sync(0xffffffffu, !v || b == b0)) { if (lane == src) atomicAdd(&h[b0], (unsigned) __popc(bal)); }
+            else if (v) atomicAdd(&h[b], 1u);
+        }
+        cluster.sync();
+        // 线程 t（< 256）对应桶 255 - t：对 t 的前缀和 = 对桶的后缀和
+        unsigned g = 0;
+        if (t < 256) {
+#pragma unroll
+            for (int r = 0; r < C; ++r) g += cluster.map_shared_rank(h, r)[255 - t];
+        }
+        unsigned x = g;
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) { const unsigned y = __shfl_up_sync(0xffffffffu, x, o); if (lane >= o) x += y; }
+        if (lane == 31 && w < 8) ws[w] = x;
+        __syncthreads();
+        if (t < 256) {
+            unsigned off = 0;
+            for (int i = 0; i < w; ++i) off += ws[i];
+            const unsigned sfx = x + off, above = sfx - g;   // S(b), S(b+1)
+            if (above < krem && sfx >= krem) { s_b = 255u - t; s_acc = above; s_cnt = g; }
+        }
+        __syncthreads();
+        prefix |= s_b << shift; mask |= 255u << shift; krem -= s_acc;
+        const bool done = s_cnt == krem;   // 阈值桶整桶入选：不必再细分
+        // 下一轮写 s_b / ws 之前有 cluster.sync（含块屏障）；直方图双缓冲保证远端读完再清零
+        if (done) break;
+    }
+    // 取全部 (key & mask) > prefix 的，以及 == prefix 的前 krem 个（全局编号小优先）
+    unsigned ngt = 0, neq = 0;
+#pragma unroll
+    for (int i = 0; i < PER; ++i)
+        if (j0 + i < nv) { const unsigned km = key[i] & mask; ngt += km > prefix; neq += km == prefix; }
+    unsigned tot;
+    const unsigned incl = block_incl((ngt << 16) | neq, tot);
+    const unsigned ex = incl - ((ngt << 16) | neq);
+    if (t == 0) s_tot = tot;
+    cluster.sync();
+    if (t < C) s_all[t] = *cluster.map_shared_rank(&s_tot, t);
+    cluster.sync();   // 远端读完后才能退出；同时是块屏障
+    unsigned eoff = 0, ooff = 0;
+    for (int r = 0; r < c; ++r) {
+        const unsigned gt_r = s_all[r] >> 16, eq_r = s_all[r] & 0xffffu;
+        const unsigned take = krem > eoff ? min(krem - eoff, eq_r) : 0u;
+        ooff += gt_r + take; eoff += eq_r;
+    }
+    unsigned geq = eoff + (ex & 0xffffu);
+    unsigned pos = ooff + (ex >> 16) + (krem > eoff ? min(krem - eoff, ex & 0xffffu) : 0u);
+#pragma unroll
+    for (int i = 0; i < PER; ++i) {
+        const int j = j0 + i;
+        if (j >= nv) break;
+        const unsigned km = key[i] & mask;
+        bool sel = km > prefix;
+        if (km == prefix) { sel = geq < krem; ++geq; }
+        if (sel) {
+            for (int k = 0; k < KPOOL; ++k) cells[KPOOL * pos + k] = KPOOL * j + k;
+            ++pos;
+        }
+    }
+    if (c == 0) {
+        if (t < ntail) cells[KPOOL * NTOP + t] = p - t;
+        if (t == 0) *n_cells = KPOOL * NTOP + ntail;
+    }
+}
 }  // namespace
 
 void idx_prep(const float* kraw, const float* qraw, const float* qnw, const float* knw, const int32_t* pos_n,
@@ -293,13 +483,38 @@ void idx_score(const float* qi, const int32_t* pos_n, const uint16_t* ibase, int
                float* score, cudaStream_t st, int rows) {
     int blocks = (max_pools + 7) / 8;
     // 多行原来限制 64 块（全选路径时少些空块），96K 上下文时 2.4 万个池只有 64 块在扫（10 层 269 µs）。空块提前退出，代价很小。
+    static const bool old = [] { const char* e = std::getenv("Q4D_IDXSCORE_OLD"); return e && e[0] == '1'; }();
+    if (rows > 1 && !old) {   // 多行：一个 warp 读一次池化键为所有行打分
+        constexpr int P = 4;
+        const int b2 = std::min((max_pools + 8 * P - 1) / (8 * P), 170 * 6);
+        q4d_launch(k_idx_score_rows<P>, dim3(b2), 256, 0, st, qi, pos_n, ibase, n_base, itail, score, rows);
+        return;
+    }
     q4d_launch(rows > 1 ? k_idx_score<true> : k_idx_score<false>, dim3(blocks, rows), 256, 0,
                st, qi, pos_n, ibase, n_base, itail, score);
 }
 void idx_select(const float* score, const int32_t* pos_n, int32_t* cells, int32_t* n_cells, cudaStream_t st, int rows) {
     static const bool old = [] { const char* e = std::getenv("Q4D_IDXSEL_OLD"); return e && e[0] == '1'; }();
     if (old) { q4d_launch(rows > 1 ? k_idx_select<true> : k_idx_select<false>, dim3(1, rows), 1024, 0, st, score, pos_n, cells, n_cells); return; }
-    q4d_launch(rows > 1 ? k_idx_select_rs<true> : k_idx_select_rs<false>, dim3(1, rows), 1024, 0, st, score, pos_n, cells, n_cells);   // 基数选择（默认）
+    static const int ncl = [] { const char* e = std::getenv("Q4D_IDXSEL_CL"); return e ? std::atoi(e) : 8; }();
+    if (ncl == 4 || ncl == 8) {   // cluster 多块版（默认 8；Q4D_IDXSEL_OLD2=1 或 Q4D_IDXSEL_CL=0 回单块基数选择）
+        static const bool old2 = [] { const char* e = std::getenv("Q4D_IDXSEL_OLD2"); return e && e[0] == '1'; }();
+        if (!old2) {
+            cudaLaunchConfig_t cfg = {};
+            cfg.gridDim = dim3(ncl, rows); cfg.blockDim = dim3(512); cfg.stream = st;
+            cudaLaunchAttribute at[2]{};
+            at[0].id = cudaLaunchAttributeClusterDimension;
+            at[0].val.clusterDim.x = ncl; at[0].val.clusterDim.y = 1; at[0].val.clusterDim.z = 1;
+            at[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+            at[1].val.programmaticStreamSerializationAllowed = 1;
+            cfg.attrs = at; cfg.numAttrs = pdl_enabled() ? 2 : 1;
+            auto k = ncl == 8 ? (rows > 1 ? k_idx_select_cl<true, 8, 512> : k_idx_select_cl<false, 8, 512>)
+                              : (rows > 1 ? k_idx_select_cl<true, 4, 512> : k_idx_select_cl<false, 4, 512>);
+            Q4D_CK(cudaLaunchKernelEx(&cfg, k, score, pos_n, cells, n_cells));
+            return;
+        }
+    }
+    q4d_launch(rows > 1 ? k_idx_select_rs<true> : k_idx_select_rs<false>, dim3(1, rows), 1024, 0, st, score, pos_n, cells, n_cells);   // 基数选择
 }
 
 }  // namespace q4d
