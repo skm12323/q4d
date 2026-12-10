@@ -12,6 +12,7 @@
 #include "ggml-cuda.h"
 #include <algorithm>
 #include <chrono>
+#include <thread>
 #include <memory>
 #include <cmath>
 #include <cstdio>
@@ -190,29 +191,35 @@ int main(int argc, char** argv) {
     q4d::Mtp mtp(w, std::max(8192, N + n_gen + 64));
     std::vector<float> hrows(mtp_old ? (size_t) N * HW : 0);
     std::vector<float> hlast(HW, 0.f);   // h_{N-1}
-    float* dhc = nullptr; float* hhc = nullptr;   // 一块的 h_{p-1}（设备 / pinned），PCH 行
-    if (!mtp_old) { Q4D_CK(cudaMalloc(&dhc, (size_t) PCH * HW * 4)); Q4D_CK(cudaMallocHost(&hhc, (size_t) PCH * HW * 4)); }
+    // 双缓冲：块 k 的 MTP 补算在后台线程上跑，同时主线程做块 k+1 的 llama_decode
+    float* dhc[2] = {nullptr, nullptr}; float* hhc[2] = {nullptr, nullptr};
+    if (!mtp_old) for (int k = 0; k < 2; ++k) { Q4D_CK(cudaMalloc(&dhc[k], (size_t) PCH * HW * 4)); Q4D_CK(cudaMallocHost(&hhc[k], (size_t) PCH * HW * 4)); }
     int first = 0;
     const auto tp0 = std::chrono::steady_clock::now();
     double t_mtp_pre = 0;
+    std::thread mtp_worker;
     {
         llama_batch b = llama_batch_init(PCH, 0, 1);
-        for (int s0 = 0; s0 < N; s0 += PCH) {
+        for (int s0 = 0, k = 0; s0 < N; s0 += PCH, k ^= 1) {
             const int nb = std::min(PCH, N - s0);
             for (int i = 0; i < nb; ++i) { b.token[i] = toks[s0 + i]; b.pos[i] = s0 + i; b.n_seq_id[i] = 1; b.seq_id[i][0] = 0; b.logits[i] = 1; }
             b.n_tokens = nb;
-            if (llama_decode(ctx, b) != 0) return 1;
+            if (llama_decode(ctx, b) != 0) { if (mtp_worker.joinable()) mtp_worker.join(); return 1; }
             if (mtp_old) {
                 for (int i = 0; i < nb; ++i) { const float* h = llama_get_embeddings_nextn_ith(ctx, i); std::copy(h, h + HW, hrows.begin() + (size_t) (s0 + i) * HW); }
             } else {
                 // 位置 s0+i 的输入是 h_{s0+i-1}：第 0 行用上一块最后一行（提示开头为 0）
-                std::copy(hlast.begin(), hlast.end(), hhc);
-                for (int i = 0; i + 1 < nb; ++i) { const float* h = llama_get_embeddings_nextn_ith(ctx, i); std::copy(h, h + HW, hhc + (size_t) (i + 1) * HW); }
+                if (mtp_worker.joinable()) mtp_worker.join();   // 上一块的 MTP 补算与本块 llama_decode 已重叠；按顺序写 MTP KV
+                float* hb = hhc[k];
+                std::copy(hlast.begin(), hlast.end(), hb);
+                for (int i = 0; i + 1 < nb; ++i) { const float* h = llama_get_embeddings_nextn_ith(ctx, i); std::copy(h, h + HW, hb + (size_t) (i + 1) * HW); }
                 { const float* h = llama_get_embeddings_nextn_ith(ctx, nb - 1); std::copy(h, h + HW, hlast.begin()); }
-                const auto tm = std::chrono::steady_clock::now();
-                Q4D_CK(cudaMemcpy(dhc, hhc, (size_t) nb * HW * 4, cudaMemcpyHostToDevice));
-                mtp.prefill(toks.data() + s0, dhc, nb);
-                t_mtp_pre += std::chrono::duration<double>(std::chrono::steady_clock::now() - tm).count();
+                mtp_worker = std::thread([&, s0, nb, k] {
+                    const auto tm = std::chrono::steady_clock::now();
+                    Q4D_CK(cudaMemcpy(dhc[k], hhc[k], (size_t) nb * HW * 4, cudaMemcpyHostToDevice));
+                    mtp.prefill(toks.data() + s0, dhc[k], nb);
+                    t_mtp_pre += std::chrono::duration<double>(std::chrono::steady_clock::now() - tm).count();
+                });
             }
             if (s0 + nb == N) {
                 const float* lg = llama_get_logits_ith(ctx, nb - 1);
@@ -221,12 +228,13 @@ int main(int argc, char** argv) {
         }
         llama_batch_free(b);
     }
+    if (mtp_worker.joinable()) mtp_worker.join();
     if (mtp_old) std::copy(hrows.end() - HW, hrows.end(), hlast.begin());
     {
         const double tp = std::chrono::duration<double>(std::chrono::steady_clock::now() - tp0).count();
-        std::fprintf(stderr, "q4d: prefill %d tokens in %.2f s (%.0f tok/s, MTP prompt KV %.2f s)\n", N, tp, N / tp, t_mtp_pre);
+        std::fprintf(stderr, "q4d: prefill %d tokens in %.2f s (%.0f tok/s, MTP prompt KV %.2f s overlapped)\n", N, tp, N / tp, t_mtp_pre);
     }
-    if (dhc) { cudaFree(dhc); cudaFreeHost(hhc); }
+    for (int k = 0; k < 2; ++k) if (dhc[k]) { cudaFree(dhc[k]); cudaFreeHost(hhc[k]); }
     const std::vector<int32_t> hist(toks.begin(), toks.end());
 
     const int dl = ple_pinned ? q4d::SpecLoop::lookup_depth(D) : 0;
