@@ -195,6 +195,7 @@ void Decoder::verify_forward(int T) {
         Q4D_CK(cudaMemcpyAsync(v_pemb_, h_vpemb_, (size_t) T * SM * 4, cudaMemcpyHostToDevice, st_));
     }
     const bool deep_old = deep_chunk_old();
+    const bool deep_dense = !deep_old && T > VMAX;
     if (!deep_old && T > VMAX) {
         hc_init_ss(v_R_, v_x0_, SS(0, 0), w_.L[0].hc_attn.norm, v_xw_, st_, T, SR, SM, SSS);
     } else {
@@ -218,7 +219,10 @@ void Decoder::verify_forward(int T) {
         }
         hc_mix_v(L.hc_attn, false, 2 * il, T);
         if (!deep_old) {
-            gemv2_batch(bv_attn_[il].d, (int) bv_attn_[il].h.size(), bv_attn_[il].total, T, st_);
+            const auto& b = bv_attn_[il];
+            const int n = (int) b.h.size();
+            if (!deep_dense || !gemv2_dense_deep(b.h.data(), n, T, st_))
+                gemv2_batch(b.d, n, b.total, T, st_);
         } else {
             gemv2_batch(bv_attn_[il].d, (int) bv_attn_[il].h.size(), bv_attn_[il].total, std::min(T, 8), st_);
             if (T > 8) {
@@ -246,7 +250,8 @@ void Decoder::verify_forward(int T) {
             qsa_prep(v_qg_, v_k_, v_vv_, L.q_norm, L.k_norm, d_posn_, v_qn_, v_agate_, tail_k_[il], tail_v_[il], st_, nullptr, T);
             attend(il, v_qn_, v_cells_, v_ncells_, v_agate_, v_o_, nullptr, v_qo_, T);
         }
-        verify_dense(jv_out_[il], T, st_);
+        if (!deep_dense || !gemv2_dense_deep(&jv_out_[il], 1, T, st_))
+            verify_dense(jv_out_[il], T, st_);
         HcRows rc; rc.n = T; rc.R = SR; rc.y = SY; rc.ye = SYE; rc.shg = 8; rc.v = SV; rc.ss = SSS; rc.xw = SR;
         hc_combine_ss(v_R_, v_y_, nullptr, nullptr, v_v_, SS(0, 2 * il + 1), L.hc_ffn.norm, v_xw_, st_, rc);
         hc_mix_v(L.hc_ffn, false, 2 * il + 1, T);

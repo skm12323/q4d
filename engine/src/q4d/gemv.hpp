@@ -74,6 +74,9 @@ void gemv2(const Gemv2Args& j, int tokens, cudaStream_t st);
 // d_jobs 按 block0 排列，total_blocks 为所有 job 的块数之和。单次发射，支持混合权重格式。
 // job 表、输入与输出均由调用方持有，可在同一 stream 上量化后直接发射或捕获进 graph。
 void gemv2_batch(const Gemv2Args* d_jobs, int n_jobs, int total_blocks, int tokens, cudaStream_t st);
+// Plain verify projections, one launch per batch. Reads host descriptors only.
+// Returns false without launching for unsupported batches or Q4D_DENSE_DEEP=0.
+bool gemv2_dense_deep(const Gemv2Args* h_jobs, int n_jobs, int tokens, cudaStream_t st);
 
 // Device-only work list produced alongside the deep router's union table.
 struct DeepExpertGroup {
