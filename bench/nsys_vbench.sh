@@ -6,7 +6,7 @@ out=${1:-/tmp/vb}; reps=${2:-20}
 N=/usr/local/cuda-13.0/bin/nsys
 M=${M:-~/models/mtp-n2a/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf}
 C="Write a Python function that parses an ISO-8601 duration string like P3DT4H5M into total seconds. Include docstring and handle invalid input with ValueError. Output only the code."
-flock ~/gpu.lock systemd-run --user --scope -q -p MemoryMax=56G env Q4D_NO_PDL=1 Q4D_VERIFY_BENCH=$reps $EXTRA_ENV \
+flock ~/gpu.lock systemd-run --user --scope -q -p MemoryMax=56G env Q4D_NO_PDL=1 Q4D_VERIFY_BENCH=$reps ${EXTRA_ENV:-} \
   $N profile -t cuda --cuda-graph-trace=node -o $out -f true --export sqlite engine/build/q4d_spec $M 64 5 "$C" > $out.log 2>&1
 grep verify_bench $out.log
 python3 - "$out.sqlite" <<'PY'
