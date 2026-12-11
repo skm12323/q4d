@@ -247,6 +247,16 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "q4d: prefill %d tokens in %.2f s (%.0f tok/s, MTP prompt KV %.2f s overlapped)\n", N, tp, N / tp, t_mtp_pre);
     }
     for (int k = 0; k < 2; ++k) if (dhc[k]) { cudaFree(dhc[k]); cudaFreeHost(hhc[k]); }
+    // 大 ubatch 预填充完后把 llama 的计算缓冲降回小 ubatch（1M、ub4096 时约 4.2 GB -> 约 0.6 GB），留给深验证等。
+    // Q4D_UBATCH_AFTER：降到的 ubatch（默认 512；0 = 不降）
+    {
+        const char* e = std::getenv("Q4D_UBATCH_AFTER");
+        const int ua = e ? std::atoi(e) : 512;
+        if (ua > 0 && (int) cp.n_ubatch > ua) {
+            llama_shrink_ubatch(ctx, (uint32_t) ua);
+            memdbg("after llama ubatch shrink");
+        }
+    }
     const std::vector<int32_t> hist(toks.begin(), toks.end());
 
     const int dl = ple_pinned ? q4d::SpecLoop::lookup_depth(D) : 0;
