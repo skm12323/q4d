@@ -714,19 +714,19 @@ __global__ void __launch_bounds__(1024) k_idx_select_fast(const float* score, co
     unsigned need = (unsigned) min((long long) SEL_SAMPLES, ((long long) SEL_SAMPLES * NTOP * 5 / 2 + nv - 1) / nv);
     unsigned T, m0, k0;
     block_thresh<NT>(keys, SEL_SAMPLES, need, T, m0, k0, hist, ws, sh);
-    // 2. 计数：CTA c 负责连续段 [lo, hi)，每线程连续 PER 个
+    // 2. 计数：CTA c 负责连续段 [lo, hi)，warp w 负责其中连续一段，每次合并读 32 个（ballot 保持编号顺序）
     const int per_cta = (nv + C - 1) / C, lo = c * per_cta, hi = min(nv, lo + per_cta);
-    const int per = (per_cta + NT - 1) / NT, j0 = lo + t * per, j1 = min(hi, j0 + per);
+    const int seg = ((per_cta + NW - 1) / NW + 31) & ~31;
+    const int wlo = min(hi, lo + w * seg), whi = min(hi, wlo + seg);
     unsigned cnt = 0;
-    for (int j = j0; j < j1; ++j) cnt += idx_key(sc[j]) >= T;
-    unsigned x = cnt;
-#pragma unroll
-    for (int o = 1; o < 32; o <<= 1) { const unsigned y = __shfl_up_sync(0xffffffffu, x, o); if (lane >= o) x += y; }
-    if (lane == 31) ws[w] = x;
+    for (int base = wlo; base < whi; base += 32) {
+        const int j = base + lane;
+        cnt += __popc(__ballot_sync(0xffffffffu, j < whi && idx_key(sc[j]) >= T));
+    }
+    if (lane == 0) ws[w] = cnt;
     __syncthreads();
     unsigned woff = 0, ctot = 0;
     for (int i = 0; i < NW; ++i) { const unsigned z = ws[i]; woff += i < w ? z : 0u; ctot += z; }
-    const unsigned my_off = x - cnt + woff;
     if (t == 0) s_cnt = ctot;
     cluster.sync();
     if (t == 0) {
@@ -739,10 +739,15 @@ __global__ void __launch_bounds__(1024) k_idx_select_fast(const float* score, co
     if (tot < NTOP || tot > SEL_CAP) { select_cl_body<MultiRow, C, NT>(score, pos_n, cells, n_cells); return; }   // cluster 一致
     // 3. 按编号顺序写候选
     {
-        unsigned pos = s_off + my_off;
-        for (int j = j0; j < j1; ++j) {
-            const unsigned k = idx_key(sc[j]);
-            if (k >= T) { g_sel_cj[slot][rr][pos] = j; g_sel_ck[slot][rr][pos] = k; ++pos; }
+        unsigned run = s_off + woff;
+        const unsigned lt = (1u << lane) - 1u;
+        for (int base = wlo; base < whi; base += 32) {
+            const int j = base + lane;
+            const unsigned k = j < whi ? idx_key(sc[j]) : 0u;
+            const bool f = j < whi && k >= T;
+            const unsigned bal = __ballot_sync(0xffffffffu, f);
+            if (f) { const unsigned pos = run + __popc(bal & lt); g_sel_cj[slot][rr][pos] = j; g_sel_ck[slot][rr][pos] = k; }
+            run += __popc(bal);
         }
     }
     __threadfence();
@@ -763,14 +768,15 @@ __global__ void __launch_bounds__(1024) k_idx_select_fast(const float* score, co
         if (i < n) { const unsigned km = keys[i] & mask; ngt += km > prefix; neq += km == prefix; }
     }
     const unsigned v = (ngt << 16) | neq;
-    x = v;
+    unsigned x = v;
 #pragma unroll
     for (int o = 1; o < 32; o <<= 1) { const unsigned y = __shfl_up_sync(0xffffffffu, x, o); if (lane >= o) x += y; }
+    __syncthreads();
     if (lane == 31) ws[w] = x;
     __syncthreads();
-    woff = 0;
-    for (int i = 0; i < w; ++i) woff += ws[i];
-    const unsigned ex = x - v + woff;
+    unsigned woff2 = 0;
+    for (int i = 0; i < w; ++i) woff2 += ws[i];
+    const unsigned ex = x - v + woff2;
     unsigned geq = ex & 0xffffu;
     unsigned opos = (ex >> 16) + min(krem, ex & 0xffffu);
     if constexpr (MultiRow) { cells += rr * IDX_CELL_STRIDE; n_cells += rr * IDX_COUNT_STRIDE; }
