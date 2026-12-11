@@ -18,7 +18,7 @@ void idx_score(const float* qi, const int32_t* pos_n, const uint16_t* ibase, int
 void idx_compact_pooled(const uint16_t* ibase, int npb, uint16_t* dst, cudaStream_t st);
 // 选块，输出要注意的 cell 列表与个数（≤ 2048 + 3）
 // max_pools > IDX_SMALL_POOLS 时用大池数版（8 CTA × 1024 线程，最多 IDX_MAX_POOLS 池）
-void idx_select(const float* score, const int32_t* pos_n, int32_t* cells, int32_t* n_cells, cudaStream_t st, int rows = 1, int max_pools = 0);
+void idx_select(const float* score, const int32_t* pos_n, int32_t* cells, int32_t* n_cells, cudaStream_t st, int rows = 1, int max_pools = 0, int slot = 0);
 // Packed rows use the projection widths, IDX_MAX_POOLS, IDX_CELL_STRIDE and IDX_COUNT_STRIDE.
 // Row r uses position pos_n[0]+r and tail slot pos_n[1]+r.
 
