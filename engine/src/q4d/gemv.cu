@@ -771,8 +771,11 @@ __device__ __forceinline__ void dp_q6_K(const uint8_t* row, const Q8_1Block* x, 
 #ifndef Q4D_GEMV2_MR
 #define Q4D_GEMV2_MR 1   // k_gemv2 的 T ≥ 2 用转置多行归约（-DQ4D_GEMV2_MR=0 关闭）
 #endif
+#ifndef Q4D_GEMV2_MINB_DEEP
+#define Q4D_GEMV2_MINB_DEEP 3   // T ≥ 9：4 块 / SM 时寄存器上限 64 会溢出 32–64 B，改 3 块（约 85 寄存器）
+#endif
 template <int T>
-__global__ void __launch_bounds__(32 * GEMV_WARPS, T <= 8 ? Q4D_GEMV2_MINB : 4) k_gemv2(const __grid_constant__ Gemv2Args single,
+__global__ void __launch_bounds__(32 * GEMV_WARPS, T <= 8 ? Q4D_GEMV2_MINB : Q4D_GEMV2_MINB_DEEP) k_gemv2(const __grid_constant__ Gemv2Args single,
                                                          const Gemv2Args* jobs, int n_jobs) {
     int block = blockIdx.x;
     int job = 0;
