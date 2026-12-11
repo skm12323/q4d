@@ -2,7 +2,9 @@
 """Merge generation records into the data manifest (no text): data/meta.jsonl, with tokenizer hash.
 usage: make_meta.py <out> <gen.jsonl>..."""
 import json, sys, hashlib, os
-tok_hash = hashlib.sha256(open(os.path.expanduser("~/models/draft/Qwen4-35B-A3B-hfmeta-flat/tokenizer.json"), "rb").read()).hexdigest()[:16]
+_tp = os.path.expanduser("~/models/draft/Qwen4-35B-A3B-hfmeta-flat/tokenizer.json")
+# hfmeta 目录已清理时沿用 P0/P1 记录里的哈希（同一 GGUF 词表）
+tok_hash = hashlib.sha256(open(_tp, "rb").read()).hexdigest()[:16] if os.path.exists(_tp) else "acfb8b5f1aefe5b6"
 with open(sys.argv[1], "w", encoding="utf-8") as f:
     for p in sys.argv[2:]:
         for l in open(p, encoding="utf-8"):
