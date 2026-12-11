@@ -30,6 +30,7 @@ static void cpu_ref(const float* sc, int p, std::vector<int32_t>& cells) {
     for (int t = 0; t < ntail; ++t) cells.push_back(p - t);
 }
 
+static bool g_fast = false;
 static void launch_large(int rows, const float* sc, const int32_t* pn, int32_t* cells, int32_t* nc) {
     cudaLaunchConfig_t cfg = {};
     cfg.gridDim = dim3(8, rows); cfg.blockDim = dim3(1024);
@@ -37,10 +38,13 @@ static void launch_large(int rows, const float* sc, const int32_t* pn, int32_t* 
     at[0].id = cudaLaunchAttributeClusterDimension;
     at[0].val.clusterDim.x = 8; at[0].val.clusterDim.y = 1; at[0].val.clusterDim.z = 1;
     cfg.attrs = at; cfg.numAttrs = 1;
-    Q4D_CK(cudaLaunchKernelEx(&cfg, rows > 1 ? k_idx_select_cl<true, 8, 1024> : k_idx_select_cl<false, 8, 1024>, sc, pn, cells, nc));
+    if (g_fast) Q4D_CK(cudaLaunchKernelEx(&cfg, rows > 1 ? k_idx_select_fast<true> : k_idx_select_fast<false>, sc, pn, cells, nc, 0));
+    else Q4D_CK(cudaLaunchKernelEx(&cfg, rows > 1 ? k_idx_select_cl<true, 8, 1024> : k_idx_select_cl<false, 8, 1024>, sc, pn, cells, nc));
 }
 
-int main() {
+int main(int argc, char** argv) {
+    g_fast = argc > 1 && argv[1][0] == 'f';
+    std::printf("kernel: %s\n", g_fast ? "k_idx_select_fast" : "k_idx_select_cl");
     {
         cudaFuncAttributes fa{};
         Q4D_CK(cudaFuncGetAttributes(&fa, k_idx_select_cl<true, 8, 1024>));

@@ -519,8 +519,7 @@ __global__ void k_idx_compact(const uint4* ibase, int npb, uint4* dst) {
 // warp 级后缀和找阈值桶；阈值桶计数恰好等于剩余名额时提前结束。最后按 (CTA, 线程, 池) 顺序给被选池定位，
 // 输出与 k_idx_select_rs 完全相同（集合相同，池编号升序）。
 template <bool MultiRow, int C, int NT>
-__global__ void __launch_bounds__(NT) k_idx_select_cl(const float* score, const int32_t* pos_n, int32_t* cells, int32_t* n_cells) {
-    pdl_sync();
+__device__ __forceinline__ void select_cl_body(const float* score, const int32_t* pos_n, int32_t* cells, int32_t* n_cells) {
     constexpr int CHUNK = IDX_MAX_POOLS / C, PER = CHUNK / NT, NW = NT / 32;
     static_assert(CHUNK % NT == 0 && NT >= 256 && NW <= 32, "idx_select_cl shape");
     namespace cg = cooperative_groups;
@@ -647,6 +646,157 @@ __global__ void __launch_bounds__(NT) k_idx_select_cl(const float* score, const 
         if (t == 0) *n_cells = KPOOL * NTOP + ntail;
     }
 }
+template <bool MultiRow, int C, int NT>
+__global__ void __launch_bounds__(NT) k_idx_select_cl(const float* score, const int32_t* pos_n, int32_t* cells, int32_t* n_cells) {
+    pdl_sync();
+    select_cl_body<MultiRow, C, NT>(score, pos_n, cells, n_cells);
+}
+
+// ---- 大池数选块的快速版（Claude）：抽样估阈值 -> 按编号顺序收集候选 -> 单 CTA 在候选里精确选择。
+// 候选 = 全部 key >= T 的池；只要候选数 >= ntop，真正的前 ntop（分数降序、同分编号小优先）必然都在候选里，
+// 候选按编号升序排列，"取 > K*，再取 == K* 的前 krem 个" 与全量算法逐位相同。候选数 < ntop 或 > SEL_CAP 时
+// 整个 cluster 退回 select_cl_body（同一 kernel 内，cluster 一致）。
+constexpr int SEL_CAP = 8192, SEL_SAMPLES = 2048;
+__device__ int32_t g_sel_cj[2][VMAX_DEEP][SEL_CAP];   // [slot]：0 = 主模型，1 = MTP（可能并发）
+__device__ unsigned g_sel_ck[2][VMAX_DEEP][SEL_CAP];
+
+// 块内基数阈值：keys[0..n) 中按 key 降序第 need 个所在的 8 位前缀类。返回 prefix/mask 与 krem（类内还需取几个）。
+template <int NT>
+__device__ void block_thresh(const unsigned* keys, int n, unsigned need, unsigned& prefix, unsigned& mask, unsigned& krem,
+                             unsigned* hist, unsigned* ws, unsigned* sh) {
+    const int t = threadIdx.x, lane = t & 31, w = t >> 5;
+    prefix = 0; mask = 0; krem = need;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        if (t < 256) hist[t] = 0;
+        __syncthreads();
+        for (int i = t; i < n; i += NT) {
+            const unsigned k = keys[i];
+            if ((k & mask) == prefix) atomicAdd(&hist[(k >> shift) & 255u], 1u);
+        }
+        __syncthreads();
+        unsigned g = t < 256 ? hist[255 - t] : 0u, x = g;
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) { const unsigned y = __shfl_up_sync(0xffffffffu, x, o); if (lane >= o) x += y; }
+        if (lane == 31 && w < 8) ws[w] = x;
+        __syncthreads();
+        if (t < 256) {
+            unsigned off = 0;
+            for (int i = 0; i < w; ++i) off += ws[i];
+            const unsigned sfx = x + off, above = sfx - g;
+            if (above < krem && sfx >= krem) { sh[0] = 255u - t; sh[1] = above; sh[2] = g; }
+        }
+        __syncthreads();
+        prefix |= sh[0] << shift; mask |= 255u << shift; krem -= sh[1];
+        const bool done = sh[2] == krem;
+        __syncthreads();
+        if (done) break;
+    }
+}
+
+template <bool MultiRow>
+__global__ void __launch_bounds__(1024) k_idx_select_fast(const float* score, const int32_t* pos_n, int32_t* cells, int32_t* n_cells, int slot) {
+    pdl_sync();
+    constexpr int C = 8, NT = 1024, NW = NT / 32;
+    namespace cg = cooperative_groups;
+    cg::cluster_group cluster = cg::this_cluster();
+    const int c = (int) cluster.block_rank();
+    const int rr = MultiRow ? blockIdx.y : 0;
+    const int t = threadIdx.x, lane = t & 31, w = t >> 5;
+    const int p = pos_n[0] + rr, nv = (p + 1) / KPOOL, ntail = (p + 1) % KPOOL;
+    constexpr unsigned NTOP = IDX_TOPK / KPOOL;
+    if (nv < 4 * SEL_SAMPLES) { select_cl_body<MultiRow, C, NT>(score, pos_n, cells, n_cells); return; }   // 小 nv：原算法（含全选）
+    const float* sc = score + (MultiRow ? rr * IDX_MAX_POOLS : 0);
+    __shared__ unsigned keys[SEL_CAP];   // 先放样本，再放候选（CTA 0）
+    __shared__ unsigned hist[256], ws[NW], sh[3], s_cnt, s_tot, s_off;
+    // 1. 抽样阈值（各 CTA 冗余算出同一个 T）：期望候选约 2.5 × NTOP
+    for (int s = t; s < SEL_SAMPLES; s += NT) keys[s] = idx_key(sc[(int) ((long long) s * nv / SEL_SAMPLES)]);
+    __syncthreads();
+    unsigned need = (unsigned) min((long long) SEL_SAMPLES, ((long long) SEL_SAMPLES * NTOP * 5 / 2 + nv - 1) / nv);
+    unsigned T, m0, k0;
+    block_thresh<NT>(keys, SEL_SAMPLES, need, T, m0, k0, hist, ws, sh);
+    // 2. 计数：CTA c 负责连续段 [lo, hi)，warp w 负责其中连续一段，每次合并读 32 个（ballot 保持编号顺序）
+    const int per_cta = (nv + C - 1) / C, lo = c * per_cta, hi = min(nv, lo + per_cta);
+    const int seg = ((per_cta + NW - 1) / NW + 31) & ~31;
+    const int wlo = min(hi, lo + w * seg), whi = min(hi, wlo + seg);
+    unsigned cnt = 0;
+    for (int base = wlo; base < whi; base += 32) {
+        const int j = base + lane;
+        cnt += __popc(__ballot_sync(0xffffffffu, j < whi && idx_key(sc[j]) >= T));
+    }
+    if (lane == 0) ws[w] = cnt;
+    __syncthreads();
+    unsigned woff = 0, ctot = 0;
+    for (int i = 0; i < NW; ++i) { const unsigned z = ws[i]; woff += i < w ? z : 0u; ctot += z; }
+    if (t == 0) s_cnt = ctot;
+    cluster.sync();
+    if (t == 0) {
+        unsigned off = 0, tot = 0;
+        for (int r = 0; r < C; ++r) { const unsigned v = *cluster.map_shared_rank(&s_cnt, r); off += r < c ? v : 0u; tot += v; }
+        s_off = off; s_tot = tot;
+    }
+    cluster.sync();   // 远端读完；s_off / s_tot 对本块可见
+    const unsigned tot = s_tot;
+    if (tot < NTOP || tot > SEL_CAP) { select_cl_body<MultiRow, C, NT>(score, pos_n, cells, n_cells); return; }   // cluster 一致
+    // 3. 按编号顺序写候选
+    {
+        unsigned run = s_off + woff;
+        const unsigned lt = (1u << lane) - 1u;
+        for (int base = wlo; base < whi; base += 32) {
+            const int j = base + lane;
+            const unsigned k = j < whi ? idx_key(sc[j]) : 0u;
+            const bool f = j < whi && k >= T;
+            const unsigned bal = __ballot_sync(0xffffffffu, f);
+            if (f) { const unsigned pos = run + __popc(bal & lt); g_sel_cj[slot][rr][pos] = j; g_sel_ck[slot][rr][pos] = k; }
+            run += __popc(bal);
+        }
+    }
+    __threadfence();
+    cluster.sync();
+    if (c != 0) return;
+    // 4. CTA 0：候选内精确选择
+    const int n = (int) tot;
+    for (int i = t; i < n; i += NT) keys[i] = g_sel_ck[slot][rr][i];
+    __syncthreads();
+    unsigned prefix, mask, krem;
+    block_thresh<NT>(keys, n, NTOP, prefix, mask, krem, hist, ws, sh);
+    constexpr int PER3 = SEL_CAP / NT;
+    const int i0 = t * PER3;
+    unsigned ngt = 0, neq = 0;
+#pragma unroll
+    for (int q = 0; q < PER3; ++q) {
+        const int i = i0 + q;
+        if (i < n) { const unsigned km = keys[i] & mask; ngt += km > prefix; neq += km == prefix; }
+    }
+    const unsigned v = (ngt << 16) | neq;
+    unsigned x = v;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) { const unsigned y = __shfl_up_sync(0xffffffffu, x, o); if (lane >= o) x += y; }
+    __syncthreads();
+    if (lane == 31) ws[w] = x;
+    __syncthreads();
+    unsigned woff2 = 0;
+    for (int i = 0; i < w; ++i) woff2 += ws[i];
+    const unsigned ex = x - v + woff2;
+    unsigned geq = ex & 0xffffu;
+    unsigned opos = (ex >> 16) + min(krem, ex & 0xffffu);
+    if constexpr (MultiRow) { cells += rr * IDX_CELL_STRIDE; n_cells += rr * IDX_COUNT_STRIDE; }
+#pragma unroll
+    for (int q = 0; q < PER3; ++q) {
+        const int i = i0 + q;
+        if (i >= n) break;
+        const unsigned km = keys[i] & mask;
+        bool sel = km > prefix;
+        if (km == prefix) { sel = geq < krem; ++geq; }
+        if (sel) {
+            const int j = g_sel_cj[slot][rr][i];
+            for (int k = 0; k < KPOOL; ++k) cells[KPOOL * opos + k] = KPOOL * j + k;
+            ++opos;
+        }
+    }
+    if (t < ntail) cells[KPOOL * NTOP + t] = p - t;
+    if (t == 0) *n_cells = KPOOL * NTOP + ntail;
+}
+
 }  // namespace
 
 void idx_prep(const float* kraw, const float* qraw, const float* qnw, const float* knw, const int32_t* pos_n,
@@ -675,7 +825,7 @@ void idx_score(const float* qi, const int32_t* pos_n, const uint16_t* ibase, int
     q4d_launch(rows > 1 ? k_idx_score<true> : k_idx_score<false>, dim3(blocks, rows), 256, 0,
                st, qi, pos_n, ibase, n_base, itail, score, pb, npb);
 }
-void idx_select(const float* score, const int32_t* pos_n, int32_t* cells, int32_t* n_cells, cudaStream_t st, int rows, int max_pools) {
+void idx_select(const float* score, const int32_t* pos_n, int32_t* cells, int32_t* n_cells, cudaStream_t st, int rows, int max_pools, int slot) {
     if (max_pools > IDX_SMALL_POOLS) {   // 大池数（> 128K 上下文）：8 CTA cluster × 1024 线程，每线程 32 个池
         cudaLaunchConfig_t cfg = {};
         cfg.gridDim = dim3(8, rows); cfg.blockDim = dim3(1024); cfg.stream = st;
@@ -685,7 +835,9 @@ void idx_select(const float* score, const int32_t* pos_n, int32_t* cells, int32_
         at[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
         at[1].val.programmaticStreamSerializationAllowed = 1;
         cfg.attrs = at; cfg.numAttrs = pdl_enabled() ? 2 : 1;
-        Q4D_CK(cudaLaunchKernelEx(&cfg, rows > 1 ? k_idx_select_cl<true, 8, 1024> : k_idx_select_cl<false, 8, 1024>, score, pos_n, cells, n_cells));
+        static const bool slow = [] { const char* e = std::getenv("Q4D_IDXSEL_FAST"); return e && e[0] == '0'; }();   // 0 = 只用全量版
+        if (slow) Q4D_CK(cudaLaunchKernelEx(&cfg, rows > 1 ? k_idx_select_cl<true, 8, 1024> : k_idx_select_cl<false, 8, 1024>, score, pos_n, cells, n_cells));
+        else Q4D_CK(cudaLaunchKernelEx(&cfg, rows > 1 ? k_idx_select_fast<true> : k_idx_select_fast<false>, score, pos_n, cells, n_cells, slot & 1));
         return;
     }
     static const bool old = [] { const char* e = std::getenv("Q4D_IDXSEL_OLD"); return e && e[0] == '1'; }();
