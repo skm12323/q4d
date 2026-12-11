@@ -70,7 +70,18 @@ Mtp::Mtp(const ModelW& w, int max_ctx) : w_(w), m_(w.mtp), max_ctx_(max_ctx) {
         m_.head_down = hc_to_q8_0(m_.head_down); m_.head_up = hc_to_q8_0(m_.head_up);
     }
     Q4D_CK(cudaStreamCreateWithFlags(&st_, cudaStreamNonBlocking));
-    Q4D_CK(cudaMalloc(&kv_k_, (size_t) max_ctx * 512 * 2)); Q4D_CK(cudaMalloc(&kv_v_, (size_t) max_ctx * 512 * 2));
+    // > 128K 上下文（或 Q4D_MTP_KV_HOST=1）：MTP 的 K/V 放 pinned 主机内存，kernel 经 UVA 读写（每步只读选中的 2048 个 cell）；
+    // 索引器缓存（每 cell 512 B，打分要读全部池化键）仍在显存。Q4D_MTP_KV_HOST=0 强制显存。
+    {
+        const char* e = std::getenv("Q4D_MTP_KV_HOST");
+        const bool host = e ? e[0] == '1' : max_ctx > IDX_SMALL_POOLS * KPOOL;
+        if (host) {
+            Q4D_CK(cudaMallocHost(&kv_k_, (size_t) max_ctx * 512 * 2)); Q4D_CK(cudaMallocHost(&kv_v_, (size_t) max_ctx * 512 * 2));
+            std::fprintf(stderr, "q4d: MTP K/V in host memory (%.0f MiB)\n", (double) max_ctx * 2048 / (1 << 20));
+        } else {
+            Q4D_CK(cudaMalloc(&kv_k_, (size_t) max_ctx * 512 * 2)); Q4D_CK(cudaMalloc(&kv_v_, (size_t) max_ctx * 512 * 2));
+        }
+    }
     Q4D_CK(cudaMalloc(&idx_, (size_t) max_ctx * 256 * 2));
     Q4D_CK(cudaMalloc(&d_posn_, 8)); set_pos(0);
     Q4D_CK(cudaMallocHost(&h_e_, N_EMBD * 4)); Q4D_CK(cudaMallocHost(&h_tok_, 4));
@@ -284,7 +295,7 @@ void Mtp::forward(bool with_head) {
     run_b2(b_attn_, 1);
     idx_prep(d_kraw_, d_qraw_, L.idx_q_norm, L.idx_k_norm, d_posn_, nullptr, 0, idx_, d_qi_, st_);
     idx_score(d_qi_, d_posn_, nullptr, 0, idx_, max_ctx_ / KPOOL, d_score_, st_);
-    idx_select(d_score_, d_posn_, d_cells_, d_ncells_, st_);
+    idx_select(d_score_, d_posn_, d_cells_, d_ncells_, st_, 1, max_ctx_ / KPOOL);
     qsa_prep(d_qg_, d_k_, d_vv_, L.q_norm, L.k_norm, d_posn_, d_qn_, d_agate_, kv_k_, kv_v_, st_);
     qsa_attn(d_qn_, nullptr, nullptr, 0, kv_k_, kv_v_, d_cells_, d_ncells_, d_agate_, d_o_, st_, nullptr, q_o_);
     run_b2(b_out_, 1);
@@ -393,7 +404,7 @@ void Mtp::forward_merge(int rows, const int32_t* draft, const int32_t* next, con
         return;
     }
     idx_score(b.qi, d_posn_, nullptr, 0, idx_, max_ctx_ / KPOOL, b.score, st_, rows);
-    idx_select(b.score, d_posn_, b.cells, b.ncells, st_, rows);
+    idx_select(b.score, d_posn_, b.cells, b.ncells, st_, rows, max_ctx_ / KPOOL);
     qsa_prep(b.qg, b.k, b.vv, L.q_norm, L.k_norm, d_posn_, b.qn, b.agate, kv_k_, kv_v_, st_, nullptr, rows);
     qsa_attn(b.qn, nullptr, nullptr, 0, kv_k_, kv_v_, b.cells, b.ncells, b.agate, b.o, st_, nullptr, b.qo, rows);
     gemv2(b.out, rows, st_);

@@ -241,8 +241,8 @@ void Decoder::verify_forward(int T) {
             }
         } else {
             idx_prep(v_kraw_, v_qraw_, L.idx_q_norm, L.idx_k_norm, d_posn_, idx_base_[il], n_base_, idx_tail_[il], v_qi_, st_, T);
-            idx_score(v_qi_, d_posn_, idx_base_[il], n_base_, idx_tail_[il], (n_base_ + max_tail_) / KPOOL, v_score_, st_, T);
-            idx_select(v_score_, d_posn_, v_cells_, v_ncells_, st_, T);
+            idx_score(v_qi_, d_posn_, idx_base_[il], n_base_, idx_tail_[il], (n_base_ + max_tail_) / KPOOL, v_score_, st_, T, pool_c_[il], npb_);
+            idx_select(v_score_, d_posn_, v_cells_, v_ncells_, st_, T, (n_base_ + max_tail_) / KPOOL);
             qsa_prep(v_qg_, v_k_, v_vv_, L.q_norm, L.k_norm, d_posn_, v_qn_, v_agate_, tail_k_[il], tail_v_[il], st_, nullptr, T);
             attend(il, v_qn_, v_cells_, v_ncells_, v_agate_, v_o_, nullptr, v_qo_, T);
         }
