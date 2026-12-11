@@ -244,6 +244,26 @@ void Decoder::attach(llama_context* ctx, int n_past, const std::vector<int32_t>&
         }
     }
     Q4D_CK(cudaMemcpy(d_ple_hist_, rec->p_l[1]->data, PLE_HISTORY_SIZE * sizeof(float), cudaMemcpyDeviceToDevice));
+    {   // 池化键紧凑副本（llama 的索引器缓存在主机内存时默认开；Q4D_IDX_COMPACT=1 强制 / 0 关）
+        static const int mode = [] { const char* e = std::getenv("Q4D_IDX_COMPACT"); return e ? std::atoi(e) : -1; }();
+        bool on = mode == 1;
+        if (mode < 0) {
+            cudaPointerAttributes a{};
+            if (cudaPointerGetAttributes(&a, idx_base_[3]) == cudaSuccess) on = a.type == cudaMemoryTypeHost; else cudaGetLastError();
+        }
+        const int npb = on ? n_past / KPOOL : 0;
+        bool realloc = false;
+        if (npb > pool_cap_) {
+            for (auto& p : pool_c_) { cudaFree(p); p = nullptr; }
+            for (int il = 0; il < N_LAYER; ++il) if (is_qsa(il)) Q4D_CK(cudaMalloc(&pool_c_[il], (size_t) npb * IDX_DIM * sizeof(uint16_t)));
+            pool_cap_ = npb; realloc = true;
+            std::fprintf(stderr, "q4d: compact pooled indexer keys: %d pools/layer (%.0f MiB)\n", npb, (double) npb * IDX_DIM * 2 * (N_LAYER / 4) / (1 << 20));
+        }
+        for (int il = 0; il < N_LAYER; ++il) if (is_qsa(il) && npb > 0) idx_compact_pooled(idx_base_[il], npb, pool_c_[il], st_);
+        Q4D_CK(cudaStreamSynchronize(st_));
+        verify_cache_changed |= realloc || npb != npb_;
+        npb_ = npb;
+    }
     n_base_ = n_past; n_tail_ = 0; hist_ = hist;
     recur_slot_ = 0;
     vT_ = 0;
@@ -361,8 +381,8 @@ void Decoder::layer(int il) {
         if (gemv_emulate_q8()) run(b_attn_[il]);
         else run2(b2_attn_[il]);
         idx_prep(d_kraw_, d_qraw_, L.idx_q_norm, L.idx_k_norm, d_posn_, idx_base_[il], n_base_, idx_tail_[il], d_qi_, st_);
-        idx_score(d_qi_, d_posn_, idx_base_[il], n_base_, idx_tail_[il], (n_base_ + max_tail_) / KPOOL, d_score_, st_);
-        idx_select(d_score_, d_posn_, d_cells_, d_ncells_, st_);
+        idx_score(d_qi_, d_posn_, idx_base_[il], n_base_, idx_tail_[il], (n_base_ + max_tail_) / KPOOL, d_score_, st_, 1, pool_c_[il], npb_);
+        idx_select(d_score_, d_posn_, d_cells_, d_ncells_, st_, 1, (n_base_ + max_tail_) / KPOOL);
         static FILE* dumpf = [] { const char* e = std::getenv("Q4D_DUMP_SEL"); return e ? std::fopen(e, "wb") : nullptr; }();
         if (dumpf) {
             // 长上下文测量：逐步逐 QSA 层记录选中的 cell（需 Q4D_NO_GRAPH=1 走即时模式）。记录 = int32 [n_base+n_tail, il, n, cells...]

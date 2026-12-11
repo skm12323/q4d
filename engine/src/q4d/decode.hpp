@@ -125,6 +125,8 @@ private:
     uint16_t* tail_k_[N_LAYER] = {};
     uint16_t* tail_v_[N_LAYER] = {};
     const uint16_t* idx_base_[N_LAYER] = {};   // llama.cpp 索引器缓存（只读）
+    uint16_t* pool_c_[N_LAYER] = {};   // base 池化键紧凑副本（[npb_][128] f16）
+    int npb_ = 0, pool_cap_ = 0;
     uint16_t* idx_tail_[N_LAYER] = {};
     float *d_kraw_, *d_qraw_, *d_qi_, *d_score_;
     int32_t *d_cells_, *d_ncells_;
