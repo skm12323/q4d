@@ -50,6 +50,9 @@
   - **③ 解码侧完成（12-11）**：合入 Codex astra high 版（`attempt/kvtier-astra`；我的版本 `exp/kvtier-claude` 保留）。base KV 在主机内存时每个 QSA 层在 GPU 缓存 8192 个池（640 MiB），每次前向计划 kernel（查表 / 去重 / 淘汰时保留最近 16K cell 与近两次命中）+ 补拷 kernel，原位改写 cell；`Q4D_KV_CACHE_POOLS`（0 关）、`Q4D_KV_CACHE_STATS=1`。96K（ctl_code，KV 在主机）：解码 400.0 tok/s（无缓存 290.9，KV 在显存 420.7；我的版本 383.8），每层每次前向约 67 个池未命中；32K 主机 KV 的 `Q4D_VERIFY_CHECK`（以直读 base 为参考）逐位通过。
   - **预填充注意**：引擎经 UVA 读主机 KV，不需要 `GGML_CUDA_HOST_ZERO_COPY`；开着它 llama 预填充 96K 要 121 s（显存 KV 17 s）。≤256K 用 `LLAMA_KV_HOST=1`（不开零拷贝）+ 大 ubatch；更深处待"紧凑收集"预填充（并入 ③，下一项，较难，双实现）。
   - ③ 剩余：未命中仍偏多（验证多行并集）→ 预取 / 更大缓存 / 按层自适应；预填充紧凑收集（llama 侧）。
+  - **③ 预填充侧完成（12-11）**：合入 Codex astra high 的 llama 补丁 `engine/patches/llama-qsa-qchunk.patch`（服务器 `~/src/llama.cpp` 分支 `q4d-kv-host` 已应用并编译；我的版本更慢：每块重建 K/V 视图导致重复整层拷贝）。`QWEN4_QSA_QCHUNK=256` 时 QSA 的打分 / top-k / 掩码 / FA 按 256 个查询分块，所有块共享同一对 K/V，池掩码在 GPU 上按区间重建（1M 时输入 2 GB → 65 MiB）。llama-bench（KV 在主机、不开零拷贝）：256K ub4096 5170 tok/s（`LLAMA_KV_HOST=1`）/ 4988（=2），1M ub4096 1836、ub2048 1357（此前 1M 最好约 1.0K，ub≥2048 爆显存）；KV 在显存 32K 时开关打开慢约 8%（只在长上下文开）。
+  - **96K 端到端（主机 KV + 分块 + ub4096 + GPU 缓存）**：预填充 16.5 s（KV 在显存 17.3 s），解码 412.0 tok/s（KV 在显存 421.0），GPU == GREEDY；32K `Q4D_VERIFY_CHECK` 逐位通过。推荐配置：`LLAMA_KV_HOST=1 QWEN4_QSA_QCHUNK=256 Q4D_UBATCH=4096`（不开 `GGML_CUDA_HOST_ZERO_COPY`）。
+  - 1M 整段预填充按 0–256K 约 5K、256K–1M 降到约 1.8K 估算约 6–7 分钟（此前约 15 分钟）；深处进一步提速需"按 ubatch 选中并集紧凑收集"（减少整层 KV 拷贝），留作后续。下一步：② 索引器扩容（`IDX_MAX_POOLS` 262144、池化键紧凑存储）后跑真实 1M 端到端。
   - 风险：索引器打分随长度线性增长，按 12-10 新打分 kernel 外推，1M 时 T=13 约 1.9 ms/次验证，解码估计从 96K 的约 400 降到约 250–300 tok/s；若不可接受需分层索引（粗筛再细选），但须保持选中集合与逐步解码逐位一致（否则作为非逐位选项交用户决定）。
 
 ### int8 mma（三方实现均未合入，分支 `attempt/deepmma-{claude,gemini,astra}`）
