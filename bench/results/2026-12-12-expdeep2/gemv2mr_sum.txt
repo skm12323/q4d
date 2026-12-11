@@ -1,0 +1,2 @@
+== g2 (X=1): verify T=1..13: logits, hidden states and all prefix commits match step bitwise
+T1=3389.4 T2=3984.5 T3=5004.5 T4=5711.9 T5=5609.3 T6=6113.4 T7=6713.4 T8=7143.5 T9=8000.4 T10=8584.4 T11=9046.3 T12=9827.5 T13=10796.2 
