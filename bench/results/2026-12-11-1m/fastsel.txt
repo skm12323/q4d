@@ -1,0 +1,14 @@
+unit fast: large select: 168 tests, 0 fails, 0 small-vs-large mismatches RESULT PASS
+chk256: verify T=1..13: logits, hidden states and all prefix commits match step bitwise
+L256_fast rc=0 | prefill 269274 tokens in 50.85 s (5296 tok/s, MTP prompt KV 21.16 s overlapped) | 370.5 tok/s tokens/cycle 2.44  | (GPU == GREEDY)
+L256_slow rc=0 | prefill 269274 tokens in 51.23 s (5257 tok/s, MTP prompt KV 20.49 s overlapped) | 349.3 tok/s tokens/cycle 2.44  | (GPU == GREEDY)
+large select nv= 24000 rows= 1: 11.33 us
+large select nv= 24000 rows=13: 12.50 us
+large select nv= 65536 rows= 1: 12.02 us
+large select nv= 65536 rows=13: 15.32 us
+large select nv=131072 rows= 1: 14.31 us
+large select nv=131072 rows=13: 17.80 us
+large select nv=262000 rows= 1: 19.42 us
+large select nv=262000 rows=13: 23.98 us
+L512 rc=0 | prefill 468077 tokens in 107.70 s (4346 tok/s, MTP prompt KV 37.75 s overlapped) | 374.5 tok/s tokens/cycle 2.56  | (GPU == GREEDY)
+L1M rc=0 | prefill 936149 tokens in 314.98 s (2972 tok/s, MTP prompt KV 84.01 s overlapped) | 342.7 tok/s tokens/cycle 2.53  | (GPU == GREEDY)
