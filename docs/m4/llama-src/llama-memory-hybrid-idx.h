@@ -191,6 +191,9 @@ public:
     uint32_t get_n_stream() const;
 
     // glm5-next and qwen4exp, complete pools of kpool cells per sequence, scored as whole pools.
+    // Packed I32 input: one interval code per tile, then the [tile, lo/hi] dictionary.
+    static constexpr uint32_t mask_tile = 64;
+    static constexpr uint32_t mask_lut_size = mask_tile*(mask_tile + 1)*(mask_tile + 1);
     uint32_t get_n_kpool    () const; // Padded pool count, where the last pool is always unused.
     uint32_t get_n_kpool_new() const; // Pools to re-pool this ubatch, padded to a stable bound, never below 1.
     kpool_access get_kpool_access(ggml_context * ctx, int32_t il, int64_t n_embd) const;

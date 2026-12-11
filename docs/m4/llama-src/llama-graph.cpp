@@ -3208,7 +3208,8 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                float   kq_scale,
                  int   il,
          ggml_tensor * k_scale,
-         ggml_tensor * v_scale) const {
+         ggml_tensor * v_scale,
+        const std::vector<ggml_tensor *> * query_masks) const {
     const bool v_trans = v->nb[1] > v->nb[2];
 
     // split the batch into streams if needed
@@ -3226,7 +3227,7 @@ ggml_tensor * llm_graph_context::build_attn_mha(
     ggml_tensor * cur;
 
     const bool use_flash_attn = cparams.flash_attn && (!bias || bias_idxs);
-    GGML_ASSERT(use_flash_attn || kv_rows == nullptr);
+    GGML_ASSERT(use_flash_attn || (kv_rows == nullptr && query_masks == nullptr));
     if (use_flash_attn) {
         GGML_ASSERT(!bias || bias_idxs);
 
@@ -3247,21 +3248,48 @@ ggml_tensor * llm_graph_context::build_attn_mha(
             v = ggml_cast(ctx0, v, GGML_TYPE_F16);
         }
 
-        if (kv_rows) {
-            cur = ggml_flash_attn_ext_rows(ctx0, q, k, v, kq_mask, kv_rows, kq_scale, hparams.f_max_alibi_bias,
-                                           hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
+        auto flash = [&](ggml_tensor * query, ggml_tensor * mask) {
+            ggml_tensor * node;
+            if (kv_rows) {
+                node = ggml_flash_attn_ext_rows(ctx0, query, k, v, mask, kv_rows, kq_scale, hparams.f_max_alibi_bias,
+                                               hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
+            } else {
+                node = ggml_flash_attn_ext(ctx0, query, k, v, mask, kq_scale, hparams.f_max_alibi_bias,
+                                          hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
+            }
+            res->add_fused_node({kv_rows ? LLM_FUSED_OP_FLASH_ATTN_KV_ROWS : LLM_FUSED_OP_FLASH_ATTN, node, il});
+
+            ggml_flash_attn_ext_set_bias(node, bias, bias_idxs);
+            ggml_flash_attn_ext_set_sinks(node, sinks);
+            GGML_ASSERT(n_kv_max >= 0 && n_kv_max <= INT32_MAX);
+            ggml_flash_attn_ext_set_n_kv_max(node, static_cast<int32_t>(n_kv_max));
+            ggml_prec_set_acc(node, GGML_PREC_F32);
+
+            return node;
+        };
+        if (query_masks) {
+            GGML_ASSERT(n_stream == 1 && kv_rows == nullptr && bias == nullptr && v_mla == nullptr);
+            int64_t first = 0;
+            cur = nullptr;
+            for (auto * mask : *query_masks) {
+                const int64_t count = mask->ne[1];
+                auto * query = ggml_view_4d(ctx0, q, q->ne[0], count, q->ne[2], 1,
+                        q->nb[1], q->nb[2], q->nb[3], first*q->nb[1]);
+                // Every FA references the exact same final K/V tensors (including casts).
+                auto * part = flash(query, mask);
+                if (first == 0) {
+                    cur = ggml_pad(ctx0, part, 0, 0, static_cast<int>(q->ne[1] - count), 0);
+                } else {
+                    cur = ggml_set_inplace(ctx0, cur, part, cur->nb[1], cur->nb[2], cur->nb[3], first*cur->nb[2]);
+                }
+                // Consume this mask before expanding the next indexer/FA dependency tree.
+                ggml_build_forward_expand(gf, cur);
+                first += count;
+            }
+            GGML_ASSERT(first == q->ne[1]);
         } else {
-            cur = ggml_flash_attn_ext(ctx0, q, k, v, kq_mask, kq_scale, hparams.f_max_alibi_bias,
-                                      hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
+            cur = flash(q, kq_mask);
         }
-        res->add_fused_node({kv_rows ? LLM_FUSED_OP_FLASH_ATTN_KV_ROWS : LLM_FUSED_OP_FLASH_ATTN, cur, il});
-
-        ggml_flash_attn_ext_set_bias(cur, bias, bias_idxs);
-        ggml_flash_attn_ext_set_sinks(cur, sinks);
-        GGML_ASSERT(n_kv_max >= 0 && n_kv_max <= INT32_MAX);
-        ggml_flash_attn_ext_set_n_kv_max(cur, static_cast<int32_t>(n_kv_max));
-        ggml_prec_set_acc(cur, GGML_PREC_F32);
-
         if (v_mla) {
 #if 0
             // v_mla can be applied as a matrix-vector multiplication with broadcasting across dimension 3 == n_tokens.
