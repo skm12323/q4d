@@ -768,6 +768,9 @@ __device__ __forceinline__ void dp_q6_K(const uint8_t* row, const Q8_1Block* x, 
 #ifndef Q4D_GEMV2_MINB
 #define Q4D_GEMV2_MINB 8   // 压寄存器提高驻留 warp 数（sm_120 上实测 56–64 寄存器）；实测比不加快 2–4%
 #endif
+#ifndef Q4D_GEMV2_MR
+#define Q4D_GEMV2_MR 1   // k_gemv2 的 T ≥ 2 用转置多行归约（-DQ4D_GEMV2_MR=0 关闭）
+#endif
 template <int T>
 __global__ void __launch_bounds__(32 * GEMV_WARPS, T <= 8 ? Q4D_GEMV2_MINB : 4) k_gemv2(const __grid_constant__ Gemv2Args single,
                                                          const Gemv2Args* jobs, int n_jobs) {
@@ -837,6 +840,20 @@ __global__ void __launch_bounds__(32 * GEMV_WARPS, T <= 8 ? Q4D_GEMV2_MINB : 4) 
             const uint8_t* row = base + (size_t) (rbase + rr) * a.w.row_bytes;
             if (q5) dp_q45_K<T, true>(row, j.qx, nx, lane, 0, 1, sum);
             else dp_q45_K<T, false>(row, j.qx, nx, lane, 0, 1, sum);
+            if constexpr (T >= 2 && Q4D_GEMV2_MR) {   // 转置多行归约（逐位相同，shuffle 数约 1/4）
+                constexpr int N = multirow_n<T>;
+                float pv[N];
+#pragma unroll
+                for (int t = 0; t < N; ++t) pv[t] = t < T ? sum[t] : 0.f;
+                float v = warp_sum_multirow<N>(pv, lane);
+                const int t = multirow_index<N>(lane);
+                if (t >= 0 && t < T) {
+                    if (a.y_scale) v = __fmul_rn(v, a.y_scale[t * j.y_scale_stride + a.y_scale_idx]);
+                    float& y = a.y[t * stride + rbase + rr];
+                    if (a.mode == 0) y = v; else y += v;
+                }
+                continue;
+            }
 #pragma unroll
             for (int t = 0; t < T; ++t) {
                 float v = warp_sum(sum[t]);
@@ -884,10 +901,37 @@ __global__ void __launch_bounds__(32 * GEMV_WARPS, T <= 8 ? Q4D_GEMV2_MINB : 4) 
             break;
         }
         // T 只控制列循环，列内的 block 划分和 FP32 归约顺序固定。
+        if constexpr (!(T >= 2 && Q4D_GEMV2_MR)) {
 #pragma unroll
-        for (int t = 0; t < T; ++t) {
-            sum[t] = warp_sum(sum[t]);
+            for (int t = 0; t < T; ++t) {
+                sum[t] = warp_sum(sum[t]);
+            }
         }
+    }
+    if constexpr (T >= 2 && Q4D_GEMV2_MR) {
+        // 转置多行归约：第 t 行的和落在 lane multirow_lane(t)，归约树与 warp_sum 相同
+        constexpr int N = multirow_n<T>;
+        float v = 0.f;
+        if (r < nrows) {
+            float pv[N];
+#pragma unroll
+            for (int t = 0; t < N; ++t) pv[t] = t < T ? sum[t] : 0.f;
+            v = warp_sum_multirow<N>(pv, lane);
+        }
+        const int mt = multirow_index<N>(lane);
+        const bool mine = mt >= 0 && mt < T;
+        if (wpr > 1) {
+            if (mine) red[mt][warp] = v;
+            __syncthreads();
+        }
+        if (r >= nrows || part != 0 || !mine) return;
+        const size_t stride = j.y_stride ? j.y_stride : nrows;
+        float s = v;
+        for (int p = 1; p < wpr; ++p) s += red[mt][warp + p];
+        if (a.y_scale) s = __fmul_rn(s, a.y_scale[mt * j.y_scale_stride + a.y_scale_idx]);
+        float& y = a.y[mt * stride + r];
+        if (a.mode == 0) y = s; else y += s;
+        return;
     }
     if (wpr > 1) {
         if (lane == 0) {
