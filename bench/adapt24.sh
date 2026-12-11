@@ -4,7 +4,7 @@
 # 用法（服务器 ~/work/qwen4 下）：bench/adapt24.sh [深度，默认 3] [q4d_spec]
 set -u
 d=${1:-5}; BIN=${2:-engine/build/q4d_spec}
-M=${M:-~/models/mtp-newft/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf}
+M=${M:-~/models/mtp-n2a/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf}
 for cls in code prose zh; do
   tok=0; t=0; ok=0; n=0
   while IFS= read -r p; do

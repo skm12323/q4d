@@ -1,0 +1,50 @@
+== n2a
+edit | 1011.4 tok/s | 8016 tokens in 7.926 s | GPU == GREEDY 8/8
+quote | 829.8 tok/s | 7176 tokens in 8.648 s | GPU == GREEDY 8/8
+multi | 913.2 tok/s | 7972 tokens in 8.730 s | GPU == GREEDY 8/8
+code | 602.6 tok/s | 1727 tokens in 2.866 s | GPU == GREEDY 8/8
+prose | 414.5 tok/s | 1947 tokens in 4.697 s | GPU == GREEDY 8/8
+zh | 420.7 tok/s | 2048 tokens in 4.868 s | GPU == GREEDY 8/8
+== n2b
+edit | 1010.8 tok/s | 8016 tokens in 7.930 s | GPU == GREEDY 8/8
+quote | 831.3 tok/s | 7176 tokens in 8.632 s | GPU == GREEDY 8/8
+multi | 916.3 tok/s | 7972 tokens in 8.700 s | GPU == GREEDY 8/8
+code | 602.6 tok/s | 1727 tokens in 2.866 s | GPU == GREEDY 8/8
+prose | 412.8 tok/s | 1947 tokens in 4.717 s | GPU == GREEDY 8/8
+zh | 413.3 tok/s | 2048 tokens in 4.955 s | GPU == GREEDY 8/8
+== newft
+edit | 1013.1 tok/s | 8016 tokens in 7.912 s | GPU == GREEDY 8/8
+quote | 829.5 tok/s | 7176 tokens in 8.651 s | GPU == GREEDY 8/8
+multi | 910.3 tok/s | 7972 tokens in 8.758 s | GPU == GREEDY 8/8
+code | 597.8 tok/s | 1727 tokens in 2.889 s | GPU == GREEDY 8/8
+prose | 414.7 tok/s | 1947 tokens in 4.695 s | GPU == GREEDY 8/8
+zh | 417.2 tok/s | 2048 tokens in 4.909 s | GPU == GREEDY 8/8
+
+== n2a r1
+edit | 1007.0 tok/s | 8016 tokens in 7.960 s | GPU == GREEDY 8/8
+quote | 828.3 tok/s | 7176 tokens in 8.664 s | GPU == GREEDY 8/8
+multi | 912.4 tok/s | 7972 tokens in 8.737 s | GPU == GREEDY 8/8
+code | 602.2 tok/s | 1727 tokens in 2.868 s | GPU == GREEDY 8/8
+prose | 414.5 tok/s | 1947 tokens in 4.697 s | GPU == GREEDY 8/8
+zh | 420.9 tok/s | 2048 tokens in 4.866 s | GPU == GREEDY 8/8
+== newft r1
+edit | 1006.5 tok/s | 8016 tokens in 7.964 s | GPU == GREEDY 8/8
+quote | 825.2 tok/s | 7176 tokens in 8.696 s | GPU == GREEDY 8/8
+multi | 908.0 tok/s | 7972 tokens in 8.780 s | GPU == GREEDY 8/8
+code | 597.8 tok/s | 1727 tokens in 2.889 s | GPU == GREEDY 8/8
+prose | 414.6 tok/s | 1947 tokens in 4.696 s | GPU == GREEDY 8/8
+zh | 417.1 tok/s | 2048 tokens in 4.910 s | GPU == GREEDY 8/8
+== n2a r2
+edit | 1004.0 tok/s | 8016 tokens in 7.984 s | GPU == GREEDY 8/8
+quote | 827.5 tok/s | 7176 tokens in 8.672 s | GPU == GREEDY 8/8
+multi | 912.0 tok/s | 7972 tokens in 8.741 s | GPU == GREEDY 8/8
+code | 602.2 tok/s | 1727 tokens in 2.868 s | GPU == GREEDY 8/8
+prose | 414.5 tok/s | 1947 tokens in 4.697 s | GPU == GREEDY 8/8
+zh | 420.7 tok/s | 2048 tokens in 4.868 s | GPU == GREEDY 8/8
+== newft r2
+edit | 1007.0 tok/s | 8016 tokens in 7.960 s | GPU == GREEDY 8/8
+quote | 825.8 tok/s | 7176 tokens in 8.690 s | GPU == GREEDY 8/8
+multi | 909.2 tok/s | 7972 tokens in 8.768 s | GPU == GREEDY 8/8
+code | 598.0 tok/s | 1727 tokens in 2.888 s | GPU == GREEDY 8/8
+prose | 414.9 tok/s | 1947 tokens in 4.693 s | GPU == GREEDY 8/8
+zh | 417.2 tok/s | 2048 tokens in 4.909 s | GPU == GREEDY 8/8

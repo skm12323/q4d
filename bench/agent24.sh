@@ -4,7 +4,7 @@
 # 用法（服务器 ~/work/qwen4 下）：bench/agent24.sh <提示目录> <输出目录> [n_gen=1024] [q4d_spec]
 set -u
 DIR=${1:-/tmp/agentp}; OUT=${2:-/tmp/agent_out}; N=${3:-1024}; BIN=${4:-engine/build/q4d_spec}
-M=${M:-~/models/mtp-newft/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf}
+M=${M:-~/models/mtp-n2a/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf}
 mkdir -p "$OUT"
 for cls in ${CLASSES:-edit quote multi}; do
   tok=0; t=0; ok=0; n=0

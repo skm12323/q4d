@@ -3,7 +3,7 @@
 # 投机 == 贪心、引擎 == llama.cpp 贪心（Q4D_LLAMA_REF=1）。用法：bench/long_ctx.sh <提示目录> [文件名通配]
 set -u
 DIR=${1:-/tmp/longp}; PAT=${2:-*}
-M=${M:-~/models/mtp-newft/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf}
+M=${M:-~/models/mtp-n2a/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf}
 for f in $DIR/$PAT.txt; do
   r=$(flock ~/gpu.lock systemd-run --user --scope -q -p MemoryMax=56G env Q4D_LLAMA_REF=1 Q4D_SUBVOCAB=engine/data/sub64k_p1.i32 \
       timeout 900 engine/build/q4d_spec $M 256 ${DEPTH:-5} "@$f" 2>&1)
