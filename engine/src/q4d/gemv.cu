@@ -1749,6 +1749,24 @@ k_expert_gemv_deep(ExpertGemvPlan p, const Gemv2Args* jobs, int tokens) {
     }
 }
 
+__device__ __forceinline__ void deep_scalar_gate(const Gemv2Args& j, int tokens, float* red) {
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    // A warp pair computes each token, using the original two partitions.
+    const int pair = warp / 2;
+    for (int first = 0; first < tokens; first += 4) {
+        const int t = first + pair;
+        if (t < tokens) {
+            float v = row_dot_float(j.a.w.p, WType::F32, N_EMBD, j.a.x + t * N_EMBD, lane, warp % 2, 2);
+            v = warp_sum(v);
+            if (!lane) red[warp] = v;
+        }
+        __syncthreads();
+        if (t < tokens && !(warp & 1) && !lane)
+            j.a.y[t * (j.y_stride ? j.y_stride : 1)] = red[warp] + red[warp + 1];
+        __syncthreads();
+    }
+}
+
 // Redistribute the fixed graph grid across the actual groups on each replay.
 // SHT = shared-expert token chunk (4: Codex original; 8 / 13: one pass over up to 8 / 13 rows, same per-row arithmetic).
 // VAR（实验）：bit0 = 路由只用 4 行实例；bit1 = 按任务连续排 CTA（同一专家的条带相邻）；bit2 = down 不用寄存器缓存
@@ -1765,22 +1783,7 @@ k_expert_gemv_deep_groups(ExpertGemvPlan p, const Gemv2Args* jobs, int tokens, c
     const int block = blockIdx.x;
     pdl_sync();
     if (block < p.scalar) {
-        const Gemv2Args& j = jobs[p.routed + p.shared];
-        const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
-        // A warp pair computes each token, using the original two partitions.
-        const int pair = warp / 2;
-        for (int first = 0; first < tokens; first += 4) {
-            const int t = first + pair;
-            if (t < tokens) {
-                float v = row_dot_float(j.a.w.p, WType::F32, 2048, j.a.x + t * 2048, lane, warp % 2, 2);
-                v = warp_sum(v);
-                if (!lane) red[warp] = v;
-            }
-            __syncthreads();
-            if (t < tokens && !(warp & 1) && !lane)
-                j.a.y[t * (j.y_stride ? j.y_stride : 1)] = red[warp] + red[warp + 1];
-            __syncthreads();
-        }
+        deep_scalar_gate(jobs[p.routed + p.shared], tokens, red);
         return;
     }
     const int dense = block - p.scalar;
@@ -1820,6 +1823,215 @@ k_expert_gemv_deep_groups(ExpertGemvPlan p, const Gemv2Args* jobs, int tokens, c
             expert_stripe_deep<2, DOWN, false, KT, G>(j, stripe, stripes, 2, buf, bar, red, rows);
         else
             expert_stripe_deep<4, DOWN, false, KT, G>(j, stripe, stripes, nh, buf, bar, red, rows);
+    }
+}
+
+// One contiguous bulk copy per output stripe. Keep it resident across all hit batches.
+__host__ __device__ constexpr int deep2_rows(bool down, bool shared) {
+    return down ? (shared ? 16 : 32) : (shared ? 8 : 16);
+}
+
+__device__ __forceinline__ void deep2_wait(uint64_t* bar, int phase) {
+    asm volatile("{ .reg .pred p; wait_tile: mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1;"
+                 " @!p bra wait_tile; }" :: "r"(sm_addr(bar)), "r"(phase) : "memory");
+}
+
+// Compute a's lower subtree in the low half and b's in the high half.
+// In both halves the lower-index operand is the *left* operand, as on the
+// path to lane zero in warp_sum. No assumption about reordering FP adds.
+template <int OFFSET>
+__device__ __forceinline__ float deep2_fold(float a, float b, int lane) {
+    const bool high = (lane & OFFSET) != 0;
+    const float peer = __shfl_xor_sync(0xffffffffu, high ? a : b, OFFSET);
+    return __fadd_rn(high ? peer : a, high ? b : peer);
+}
+
+template <int R>
+__device__ __forceinline__ float deep2_reduce_rows(const float (&v)[R], int lane) {
+    static_assert(R == 2 || R == 4);
+    float s;
+    if constexpr (R == 4) {
+        const float even = deep2_fold<16>(v[0], v[2], lane);
+        const float odd  = deep2_fold<16>(v[1], v[3], lane);
+        s = deep2_fold<8>(even, odd, lane);
+    } else {
+        s = deep2_fold<16>(v[0], v[1], lane);
+    }
+#pragma unroll
+    for (int off = 16 / R; off; off >>= 1) s += __shfl_xor_sync(0xffffffffu, s, off);
+    return s;  // row k's root is in lane k * (32 / R)
+}
+
+__device__ __forceinline__ void deep2_quant_hits(const Gemv2Args& j, unsigned rows, int nh,
+                                                 Q8_1Block* x, int warp, int lane) {
+    for (int i = warp; i < nh * 16; i += 8) {
+        const int tr = (rows >> (4 * (i / 16))) & 15;
+        const int elem = tr * FF_EXP + (i % 16) * 32 + lane;
+        fu_quant_warp_q8_1(fu_silu(j.sg[elem]) * j.su[elem], x + i);
+    }
+    __syncthreads();
+}
+
+template <bool DOWN, int KT, int N>
+__device__ __forceinline__ void deep2_routed_batch(const Gemv2Args& j, const uint8_t* weights,
+        Q8_1Block* x, float* out, uint64_t* bar, int phase, int first, unsigned rows, int nh) {
+    constexpr int TILE = deep2_rows(DOWN, false), R = TILE / 8;
+    constexpr bool CACHE = DOWN && N <= 2;
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    auto* packed = reinterpret_cast<ExpertUpX*>(x);
+    ExpertLaneX cache[2][CACHE ? N : 1];
+    const bool fused = DOWN && j.sg;
+    if (fused) deep2_quant_hits(j, rows, nh, x, warp, lane);
+    if constexpr (CACHE) {
+        int tr[N];
+#pragma unroll
+        for (int t = 0; t < N; ++t) tr[t] = fused ? t : int((rows >> (4 * t)) & 15);
+        expert_cache_down<N, KT>(fused ? x : j.qx, lane, cache, tr);
+    } else if constexpr (DOWN) {
+        if (!fused) {
+            expert_pack_down_deep<KT>(j.qx, packed, warp, lane, nh, rows);
+            __syncthreads();
+        }
+    } else {
+        expert_pack_up_deep<N>(j.qx, packed, warp, lane, nh, rows);
+        __syncthreads();
+    }
+    if (phase >= 0) deep2_wait(bar, phase);
+
+    float partial[N][R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const uint8_t* row = weights + (8 * r + warp) * expert_rb(DOWN, KT);
+        float sum[N] = {};
+        if constexpr (CACHE) dp_expert_v3<N, true, KT>(row, packed, lane, cache, sum);
+        else dp_expert_v3_deep<N, DOWN, KT, N>(row, packed, x, j.qx, fused, lane, nh, rows, sum);
+#pragma unroll
+        for (int t = 0; t < N; ++t) partial[t][r] = sum[t];
+    }
+#pragma unroll
+    for (int t = 0; t < N; ++t) {
+        if (t >= nh) break;
+        const float v = deep2_reduce_rows(partial[t], lane);
+        if (lane % (32 / R) == 0) out[t * TILE + lane / (32 / R) * 8 + warp] = v;
+    }
+    __syncthreads();
+    // Regroup the roots so a warp writes contiguous output features.
+    const int i = threadIdx.x;
+    if (i < nh * TILE) {
+        const int tr = (rows >> (4 * (i / TILE))) & 15;
+        float v = out[i];
+        if (j.a.y_scale) v = __fmul_rn(v, j.a.y_scale[tr * j.y_scale_stride + j.a.y_scale_idx]);
+        j.a.y[tr * (j.y_stride ? j.y_stride : (DOWN ? N_EMBD : FF_EXP)) + first + i % TILE] = v;
+    }
+}
+
+template <bool DOWN>
+__device__ __forceinline__ void deep2_shared_batch(const Gemv2Args& j, const uint8_t* weights,
+        Q8_1Block* x, float* red, uint64_t* bar, int phase, int first, int row0, int nh) {
+    constexpr int NX = DOWN ? 16 : 64, TILE = deep2_rows(DOWN, true);
+    constexpr int WPR = DOWN ? 1 : 2, STEP = 8 / WPR;
+    static_assert(TILE / STEP * 4 * 8 <= 4 * deep2_rows(DOWN, false));  // space for both sets of warp roots
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    if (DOWN && j.sg) {
+        // Four ascending source-row nibbles. Only the first nh are consumed.
+        deep2_quant_hits(j, 0x3210u + row0 * 0x1111u, nh, x, warp, lane);
+    } else {
+        const auto* src = reinterpret_cast<const uint4*>(j.qx + row0 * NX);
+        auto* dst = reinterpret_cast<uint4*>(x);
+        const int vectors = nh * NX * int(sizeof(Q8_1Block)) / int(sizeof(uint4));
+        for (int i = threadIdx.x; i < vectors; i += 256) dst[i] = src[i];
+        __syncthreads();
+    }
+    if (phase >= 0) deep2_wait(bar, phase);
+#pragma unroll
+    for (int r = 0; r < TILE / STEP; ++r) {
+        const uint8_t* row = weights + (r * STEP + warp / WPR) * NX * 34;
+        float sum[4] = {};
+        dp_q8_0_deep<4, 4>(row, x, x, NX, lane, warp % WPR, WPR, nh, sum);
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            if (t >= nh) break;
+            const float v = warp_sum(sum[t]);
+            if (!lane) red[r * 32 + t * 8 + warp] = v;
+        }
+    }
+    __syncthreads();
+    const int i = threadIdx.x;
+    if (i < nh * TILE) {
+        const int t = i / TILE, r = i % TILE;
+        const float* pair = red + (r / STEP) * 32 + t * 8 + (r % STEP) * WPR;
+        float v = pair[0];
+        if constexpr (WPR == 2) v += pair[1];
+        if (j.a.y_scale) v = __fmul_rn(v, j.a.y_scale[(row0 + t) * j.y_scale_stride + j.a.y_scale_idx]);
+        j.a.y[(row0 + t) * (j.y_stride ? j.y_stride : (DOWN ? N_EMBD : FF_EXP)) + first + r] = v;
+    }
+}
+
+template <bool DOWN, int KT>
+__global__ void __launch_bounds__(256, DOWN ? 4 : 3)
+k_expert_gemv_deep_groups2(ExpertGemvPlan p, const Gemv2Args* jobs, int tokens, const DeepExpertTasks* tasks) {
+    extern __shared__ __align__(128) uint8_t buf[];
+    __shared__ uint64_t bar;
+    __shared__ float out[4 * deep2_rows(DOWN, false)];
+    constexpr int ROWS = DOWN ? N_EMBD : FF_EXP, JOBS = DOWN ? 1 : 2;
+    constexpr int TILE = deep2_rows(DOWN, false), DENSE_TILE = deep2_rows(DOWN, true);
+    constexpr int BYTES = TILE * expert_rb(DOWN, KT), DENSE_BYTES = DENSE_TILE * (DOWN ? 16 : 64) * 34;
+    static_assert(ROWS % TILE == 0 && ROWS % DENSE_TILE == 0 && BYTES % 16 == 0 && DENSE_BYTES % 16 == 0);
+    constexpr int STRIPES = ROWS / TILE, DENSE_STRIPES = ROWS / DENSE_TILE;
+    auto* x = reinterpret_cast<Q8_1Block*>(buf + (BYTES > DENSE_BYTES ? BYTES : DENSE_BYTES));
+    pdl_sync();
+    const int dense = int(blockIdx.x) - p.scalar;
+    if (dense < 0) {
+        deep_scalar_gate(jobs[p.routed + p.shared], tokens, out);
+        return;
+    }
+    const int worker = dense - p.shared * DENSE_STRIPES;
+    if (worker < 0) {
+        const Gemv2Args& j = jobs[p.routed + dense / DENSE_STRIPES];
+        const int stripe = dense % DENSE_STRIPES;
+        expert_init_barriers<1>(&bar);
+        if (!threadIdx.x) expert_fill(buf, j.a.w.p + size_t(j.a.mat) * j.a.w.mat_bytes + stripe * DENSE_BYTES,
+                                      DENSE_BYTES, &bar, x, j.qx, 0);
+        for (int t = 0; t < tokens; t += 4) {
+            deep2_shared_batch<DOWN>(j, buf, x, out, &bar, t ? -1 : 0, stripe * DENSE_TILE, t, min(4, tokens - t));
+            if (t + 4 < tokens) __syncthreads();
+        }
+        return;
+    }
+
+    const int workers = gridDim.x - p.scalar - p.shared * DENSE_STRIPES;
+    const int work = tasks->count * JOBS * STRIPES;
+    if (worker >= work) return;
+    expert_init_barriers<1>(&bar);
+    int phase = 0;
+    for (int idx = worker; idx < work; idx += workers) {
+        const int job = idx / STRIPES, stripe = idx % STRIPES;
+        const Gemv2Args& j = jobs[job];
+        const int mat = j.a.mat_ids[j.a.mat_slot];
+        if (!threadIdx.x) expert_fill(buf, j.a.w.p + size_t(mat) * j.a.w.mat_bytes + stripe * BYTES,
+                                      BYTES, &bar, x, j.qx, 0);
+        unsigned mask = tasks->masks[job / JOBS];
+        int wait = phase;
+        while (mask) {
+            const int nh = min(4, __popc(mask));
+            unsigned rows = 0;
+#pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                if (t >= nh) break;
+                rows |= unsigned(__ffs(mask) - 1) << (4 * t);
+                mask &= mask - 1;
+            }
+            if (nh == 1) deep2_routed_batch<DOWN, KT, 1>(j, buf, x, out, &bar, wait, stripe * TILE, rows, 1);
+            else if (nh == 2) deep2_routed_batch<DOWN, KT, 2>(j, buf, x, out, &bar, wait, stripe * TILE, rows, 2);
+            else deep2_routed_batch<DOWN, KT, 4>(j, buf, x, out, &bar, wait, stripe * TILE, rows, nh);
+            wait = -1;
+            if (mask) __syncthreads();  // scratch and output roots can now be reused
+        }
+        if (idx + workers < work) {
+            asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+            __syncthreads();
+        }
+        phase ^= 1;
     }
 }
 
@@ -1983,6 +2195,31 @@ static void launch_expert_deep(ExpertGemvPlan p, const Gemv2Args* jobs, int toke
     q4d_launch(k, blocks, 256, bytes, st, p, jobs, tokens);
 }
 
+bool expert_deep2_enabled() {
+    static const bool enabled = [] {
+        const char* e = std::getenv("Q4D_EXPERT_DEEP2");
+        // Explicit tuning of the legacy stripes/groups selects the implementation it tunes.
+        return (!e || e[0] != '0') && !std::getenv("Q4D_EXPERT_GVAR") && !std::getenv("Q4D_EXPERT_SHT")
+            && !std::getenv("Q4D_EXPERT_GWMUL") && !std::getenv("Q4D_EXPERT_SMUL");
+    }();
+    return enabled;
+}
+
+static void launch_expert_deep2(ExpertGemvPlan p, const Gemv2Args* jobs, int tokens,
+                                const DeepExpertTasks* tasks, cudaStream_t st) {
+    const int rows = p.down ? N_EMBD : FF_EXP, nx = p.down ? 16 : 64;
+    const int tile = deep2_rows(p.down, false), dense_tile = deep2_rows(p.down, true);
+    const int bytes = std::max(tile * expert_rb(p.down, p.kt), dense_tile * nx * 34) + 4 * nx * sizeof(Q8_1Block);
+    // A graph fixes only the worker budget. A larger replay union is covered
+    // by the grid-stride loop, including the all-distinct (8*T) case.
+    const int estimated_slots = 14 + 2 * tokens;  // code prompts: mean unions 25.6 / 32.6 / 36.6 at T=6/9/12
+    const int workers = estimated_slots * (p.down ? 1 : 2) * (rows / tile);
+    const int blocks = p.scalar + p.shared * (rows / dense_tile) + workers;
+    auto k = p.down ? (p.kt == 6 ? k_expert_gemv_deep_groups2<true, 6> : k_expert_gemv_deep_groups2<true, 5>)
+                    : (p.kt == 5 ? k_expert_gemv_deep_groups2<false, 5> : k_expert_gemv_deep_groups2<false, 4>);
+    q4d_launch(k, blocks, 256, bytes, st, p, jobs, tokens, tasks);
+}
+
 static void launch_expert_deep_groups(ExpertGemvPlan p, const Gemv2Args* jobs, int tokens,
                                       const DeepExpertTasks* tasks, cudaStream_t st) {
     const int tile = std::max(expert_tile_bytes(p.down, false, p.kt, false),
@@ -2020,7 +2257,10 @@ void gemv2_expert_batch(ExpertGemvPlan plan, const Gemv2Args* jobs, int n_jobs, 
         case 4: return launch_expert<4>(plan, jobs, st);
         default:
             if (plan.v3) {
-                if (tasks) return launch_expert_deep_groups(plan, jobs, tokens, tasks, st);
+                if (tasks) {
+                    if (expert_deep2_enabled()) return launch_expert_deep2(plan, jobs, tokens, tasks, st);
+                    return launch_expert_deep_groups(plan, jobs, tokens, tasks, st);
+                }
                 if (tokens <= 8) return launch_expert_deep<8>(plan, jobs, tokens, st);
                 return launch_expert_deep<VMAX_DEEP>(plan, jobs, tokens, st);
             }

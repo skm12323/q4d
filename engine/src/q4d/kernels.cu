@@ -1869,6 +1869,7 @@ __global__ void k_swiglu(const float* g, const float* u, float* h, int n, Q8_1Bl
     if (q) quant_warp_q8_1(v, q + i / 32);
 }
 // P4: MoE 并集稀疏 SwiGLU + q8_1 量化：只处理 umap 命中的 (u, r) 与共享专家槽 (umax, r)，与 k_swiglu 逐位相同。
+template <bool WRITE_H>
 __global__ void k_swiglu_umap(const float* g, const float* u_in, float* h, const int32_t* umap,
                               int vmax, int umax, Q8_1Block* q) {
     pdl_sync();
@@ -1877,7 +1878,7 @@ __global__ void k_swiglu_umap(const float* g, const float* u_in, float* h, const
     const int slot = k < TOPK ? umap[r * TOPK + k] : umax;
     const size_t i = ((size_t) slot * vmax + r) * FF_EXP + blockIdx.x * 256 + threadIdx.x;
     const float v = silu(g[i]) * u_in[i];
-    h[i] = v;
+    if constexpr (WRITE_H) h[i] = v;
     if (q) quant_warp_q8_1(v, q + i / 32);
 }
 __global__ void k_moe_combine(const float* ye, const float* ysh, const float* shg, float* y) {
@@ -2754,7 +2755,7 @@ __device__ int g_gate3_cnt;
 __global__ void __launch_bounds__(512)
 k_gate_router3_deep(const uint8_t* W, size_t row_bytes, const float* x, size_t xs, float* l,
                     int32_t* ids, float* wout, int T, int vmax, int umax,
-                    int32_t* uids, int32_t* umap, float* uw, DeepExpertTasks* tasks) {
+                    int32_t* uids, int32_t* umap, float* uw, DeepExpertTasks* tasks, bool whole_slots) {
     constexpr int NT = 512, RPB = NT / 64, NW = NT / 32;
     constexpr int XCHUNK = 4, MAX_T = 16;
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
@@ -2931,6 +2932,11 @@ k_gate_router3_deep(const uint8_t* W, size_t row_bytes, const float* x, size_t x
     if (tasks) {
         if (threadIdx.x < n_in) atomicOr(sfirst + sm[threadIdx.x], 1 << (threadIdx.x / TOPK));
         __syncthreads();
+        if (whole_slots) {
+            if (threadIdx.x < sn) tasks->masks[threadIdx.x] = uint16_t(sfirst[threadIdx.x]);
+            if (!threadIdx.x) tasks->count = sn;
+            return;
+        }
         // Slot order in the work queue only affects scheduling. Every record owns
         // up to four ascending token rows of one slot. Capacity is n_in records.
         const int slot = threadIdx.x;
@@ -2994,7 +3000,8 @@ void gate_router(const WView& w, const float* x, size_t xs, float* logits, int32
             static const bool deep_old = std::getenv("Q4D_GATE_DEEP_OLD") != nullptr;   // 回退 Gemini 版（64 CTA、尾部 8 warp）
             if (!deep_old)
                 q4d_launch(k_gate_router3_deep, dim3(N_EXPERT / 8, (T + 3) / 4), 512, (size_t) std::min(T, 4) * N_EMBD * 4, st,
-                           w.p, w.row_bytes, x, xs, logits, ids, rw, T, vmax, umax, uids, umap, uw, tasks);
+                           w.p, w.row_bytes, x, xs, logits, ids, rw, T, vmax, umax, uids, umap, uw, tasks,
+                           tasks && expert_deep2_enabled());
             else
                 q4d_launch(k_gate_router2_deep, dim3(N_EXPERT / 4, 1), 256, (size_t) std::min(T, 4) * N_EMBD * 4, st,
                            w.p, w.row_bytes, x, xs, logits, ids, rw, T, vmax, umax, uids, umap, uw);
@@ -3019,7 +3026,8 @@ void swiglu(const float* g, const float* u, float* h, int n, cudaStream_t st, Q8
     q4d_launch(k_swiglu, (n + 255) / 256, 256, 0, st, g, u, h, n, q);
 }
 void swiglu_umap(const float* g, const float* u, float* h, const int32_t* umap, int T, int vmax, int umax, cudaStream_t st, Q8_1Block* q) {
-    q4d_launch(k_swiglu_umap, dim3(FF_EXP / 256, T * (TOPK + 1)), 256, 0, st, g, u, h, umap, vmax, umax, q);
+    q4d_launch(h ? k_swiglu_umap<true> : k_swiglu_umap<false>, dim3(FF_EXP / 256, T * (TOPK + 1)), 256, 0, st,
+               g, u, h, umap, vmax, umax, q);
 }
 void moe_combine(const float* ye, const float* ysh, const float* shg, float* y, cudaStream_t st) {
     q4d_launch(k_moe_combine, N_EMBD / 256, 256, 0, st, ye, ysh, shg, y);

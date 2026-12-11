@@ -83,8 +83,12 @@ struct DeepExpertGroup {
 static_assert(VMAX_DEEP <= 16 && VMAX_DEEP * TOPK <= 256 && sizeof(DeepExpertGroup) == 4);
 struct DeepExpertTasks {
     int count;
-    DeepExpertGroup groups[VMAX_DEEP * TOPK];
+    union {
+        DeepExpertGroup groups[VMAX_DEEP * TOPK];  // legacy, count is the number of four-hit groups
+        uint16_t masks[VMAX_DEEP * TOPK];          // deep2, indexed by union slot, count is the union size
+    };
 };
+bool expert_deep2_enabled();
 
 // 默认在捕图前建 plan（Q4D_EXPERT_GEMV=0 关闭）。表中先放 K-quant，再放共享 Q8，最后可放单行 F32。
 struct ExpertGemvPlan {

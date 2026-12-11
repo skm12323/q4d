@@ -263,10 +263,13 @@ void Decoder::verify_forward(int T) {
             run2(gu, T, tasks);
             if (std::getenv("Q4D_DBG_EXPERT_TWICE")) run2(gu, T, tasks);
             if (!dn.plan.fuse_swiglu || !dn.plan.v3) {   // 深窗非 v3 回退到 gemv2_batch，不消费 sg/su，必须先跑 SwiGLU
-                if (gu.plan.stripes && dn.plan.stripes && dn.plan.v3 && !std::getenv("Q4D_EXPERT_ALLROWS"))
-                    swiglu_umap(u_ge_, u_ue_, u_he_, u_map_, T, T, ut, st_, u_qhe_);
-                else
+                if (gu.plan.stripes && dn.plan.stripes && dn.plan.v3 && !std::getenv("Q4D_EXPERT_ALLROWS")) {
+                    // These down jobs consume only q8_1. Deep2 can omit the FP32 intermediate store.
+                    swiglu_umap(u_ge_, u_ue_, tasks && expert_deep2_enabled() ? nullptr : u_he_,
+                                u_map_, T, T, ut, st_, u_qhe_);
+                } else {
                     swiglu(u_ge_, u_ue_, u_he_, (ut + 1) * T * FF_EXP, st_, u_qhe_);
+                }
             }
             run2(dn, T, tasks);
             if (std::getenv("Q4D_DBG_EXPERT_TWICE")) run2(dn, T, tasks);
