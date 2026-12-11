@@ -1304,6 +1304,13 @@ __device__ __forceinline__ void expert_stripe(const Gemv2Args& j, int stripe, in
         }
         __syncthreads();
     }
+    // 输出地址与缩放在循环外取好（T ≥ 2）：逐行从全局 job 结构重读 y / y_stride / y_scale 会让写出的 lane 卡在长记分板上（ncu 12-12）
+    float* const yb = a.y + first * TILE;
+    const int ys = j.y_stride ? j.y_stride : ROWS;
+    const bool has_sc = a.y_scale != nullptr;
+    float sc[T];
+#pragma unroll
+    for (int t = 0; t < T; ++t) sc[t] = T >= 2 && has_sc && t < nh ? a.y_scale[rmap[t] * j.y_scale_stride + a.y_scale_idx] : 0.f;
     // The old path issues one tile ahead. The new path starts with all four slots in flight.
     for (int tile = PIPE ? 0 : -1; tile < count; ++tile) {
         if constexpr (!PIPE) {
@@ -1350,8 +1357,13 @@ __device__ __forceinline__ void expert_stripe(const Gemv2Args& j, int stripe, in
                     const int tr = rmap[t];   // 压缩下标 -> 原行号
                     float v = sum[t];
                     if constexpr (WPR == 2) v += tile_red[t * WARPS + warp + 1];
-                    if (a.y_scale) v = __fmul_rn(v, a.y_scale[tr * j.y_scale_stride + a.y_scale_idx]);
-                    a.y[tr * (j.y_stride ? j.y_stride : ROWS) + (first + tile) * TILE + r] = v;
+                    if constexpr (T >= 2) {   // T=1 用原写法（实测提前取反而慢约 10 µs）
+                        if (has_sc) v = __fmul_rn(v, sc[t]);
+                        yb[tr * ys + tile * TILE + r] = v;
+                    } else {
+                        if (a.y_scale) v = __fmul_rn(v, a.y_scale[tr * j.y_scale_stride + a.y_scale_idx]);
+                        a.y[tr * (j.y_stride ? j.y_stride : ROWS) + (first + tile) * TILE + r] = v;
+                    }
                 }
             }
         }
