@@ -1,0 +1,3 @@
+code | 602.4 tok/s | 1727 tokens in 2.867 s | GPU == GREEDY 8/8
+prose | 414.8 tok/s | 1947 tokens in 4.694 s | GPU == GREEDY 8/8
+zh | 420.9 tok/s | 2048 tokens in 4.866 s | GPU == GREEDY 8/8

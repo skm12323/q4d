@@ -1,0 +1,5 @@
+gu long_scoreboard_pipe_l1tex=2.11 long_scoreboard=2.11 wait=1.24 selected=1.00 short_scoreboard=0.96 not_selected=0.81 math_pipe_throttle=0.32 no_instruction=0.25
+gu long_scoreboard_pipe_l1tex=4.35 long_scoreboard=4.35 wait=1.70 not_selected=1.66 short_scoreboard=1.28 selected=1.00 no_instruction=0.98 mio_throttle_pipe_mio=0.73
+gu long_scoreboard_pipe_l1tex=1.88 long_scoreboard=1.88 wait=1.43 short_scoreboard=1.19 selected=1.00 not_selected=0.70 branch_resolving=0.29 math_pipe_throttle=0.26
+gu long_scoreboard_pipe_l1tex=3.78 long_scoreboard=3.78 mio_throttle_pipe_mio=1.93 mio_throttle=1.93 wait=1.80 not_selected=1.73 short_scoreboard=1.31 selected=1.00
+done
