@@ -50,7 +50,7 @@ private:
     float tau_[4] = {0.f, 0.9f, 0.9f, 0.9f};
     int32_t* d_deff_ = nullptr;
     // P4 查找草稿（Q4D_LOOKUP=0 关；Q4D_LOOKUP_P=min_match,thr,kmax,alpha）
-    bool lookup_ = false; int lk_min_ = 6, lk_kmax_ = 16; float lk_thr_ = 0.6f, lk_alpha_ = 0.3f;   // 12-10 实测扫描：匹配 ≥ 6、EMA ≥ 0.6、最长匹配 16 时智能体三类 +4.7–5.6%，原 24 条不变（阈值 0.4 时代码类 −1.8–3.1%）
+    bool lookup_ = false; int lk_min_ = 8, lk_kmax_ = 24; float lk_thr_ = 0.6f, lk_alpha_ = 0.3f;   // 12-11 网格（各两遍）：匹配 ≥ 8、最长匹配 24 时智能体 edit/quote/multi +2.6/+6.2/+1.2%，原 24 条不变；12-10 前为 6 / 16
     LookupState* d_lk_ = nullptr;
     // 在当前捕获流 st 上加一个 IF 节点，并把 body() 捕获进它的子图（在 st2_ 上）
     template <class F> void add_choices(cudaStream_t st, const std::vector<cudaGraphConditionalHandle>& root,
