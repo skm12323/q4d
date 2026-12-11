@@ -1,0 +1,27 @@
+idxsel_large_test: RESULT PASS
+chk32 h2+compact: verify T=1..13: logits, hidden states and all prefix commits match step bitwise | compact pooled indexer keys: 8277 pools/layer (20 MiB)
+c96 rc=0 | prefill 102851 tokens in 16.96 s (6063 tok/s, MTP prompt KV 7.68 s overlapped) | 412.9 tok/s tokens/cycle 2.39  | (GPU == GREEDY) | 
+L256 rc=0 | prefill 269274 tokens in 50.95 s (5285 tok/s, MTP prompt KV 19.80 s overlapped) | 349.9 tok/s tokens/cycle 2.44  | (GPU == GREEDY) | falling back to CPU for repacking-only buffers), and creates duplicate tensors in a per-buffer-type ggml context.
+L512 rc=0 | prefill 468077 tokens in 107.53 s (4353 tok/s, MTP prompt KV 38.30 s overlapped) | 355.3 tok/s tokens/cycle 2.56  | (GPU == GREEDY) | falling back to CPU for repack-only buffer types), and creates matching tensors in a per-buffer-type context.
+L1M rc=0 | prefill 936149 tokens in 316.65 s (2956 tok/s, MTP prompt KV 81.99 s overlapped) | 315.9 tok/s tokens/cycle 2.37  | (GPU == GREEDY) | falling back to shallow verify (lookup <= 3)
+
+k_idx_select_cl<8,1024>: regs 64 local 72 B smem 2224 B
+large select: 168 tests, 0 fails, 0 small-vs-large mismatches
+large select nv= 24000 rows= 1: 25.10 us
+large select nv= 24000 rows=13: 28.66 us
+large select nv= 65536 rows= 1: 28.83 us
+large select nv= 65536 rows=13: 36.32 us
+large select nv=131072 rows= 1: 28.54 us
+large select nv=131072 rows=13: 36.40 us
+large select nv=262000 rows= 1: 31.46 us
+large select nv=262000 rows=13: 38.18 us
+RESULT PASS
+q4d: MTP K/V in host memory (1829 MiB)
+q4d: prefill 936149 tokens in 316.65 s (2956 tok/s, MTP prompt KV 81.99 s overlapped)
+q4d: compact pooled indexer keys: 234037 pools/layer (571 MiB)
+q4d: free 587 MiB after deep decoder, need 788 MiB
+q4d: free 587 MiB < need 788 MiB after deep-verify decoder; falling back to shallow verify (lookup <= 3)
+q4d: compact pooled indexer keys: 234037 pools/layer (571 MiB)
+q4d: lookup depth clamped to 3 (decoder verify capacity 4)
+q4d: adaptive depth <= 3, draft cumprob >= 0.65, verify cumprob >= 0.50
+q4d: lookup drafts: max 3, min_match 8, ema >= 0.60, kmax 24, alpha 0.30
