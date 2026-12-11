@@ -82,6 +82,44 @@ __device__ __forceinline__ float warp_sum(float v) {
     return v;
 }
 
+// 多行 warp 归约（转置蝶形）：N 个值（N = 2^k ≤ 16），前 k 步每步把值对半分到两半 warp（低半留偶数、高半留奇数），
+// 每个 lane 都算 keep_L + x_{L^o}，与 warp_sum 的 v_L + v_{L^o} 是同一对操作数（IEEE 加法可交换）→ 每个值与单独 warp_sum 逐位相同。
+// 结束后第 t 个值在 lane multirow_lane<N>(t)（N=4 共 6 次 shuffle，逐个做 20 次；N=16 共 16 次，逐个做 80 次）。
+template <int N>
+__device__ __forceinline__ int multirow_lane(int t) {
+    int l = 0;
+#pragma unroll
+    for (int k = 0, o = 16; (1 << k) < N; ++k, o >>= 1) l |= ((t >> k) & 1) * o;
+    return l;
+}
+// lane 持有的值下标（不持有返回 -1）
+template <int N>
+__device__ __forceinline__ int multirow_index(int lane) {
+    int t = -1;
+#pragma unroll
+    for (int i = 0; i < N; ++i) if (lane == multirow_lane<N>(i)) t = i;
+    return t;
+}
+template <int N>
+__device__ __forceinline__ float warp_sum_multirow(float (&v)[N], int lane) {
+    static_assert(N == 1 || N == 2 || N == 4 || N == 8 || N == 16);
+    int o = 16;
+#pragma unroll
+    for (int cnt = N; cnt > 1; cnt >>= 1, o >>= 1) {
+        const bool hi = lane & o;
+#pragma unroll
+        for (int i = 0; i < cnt / 2; ++i) {
+            const float send = hi ? v[2 * i] : v[2 * i + 1];
+            const float keep = hi ? v[2 * i + 1] : v[2 * i];
+            v[i] = keep + __shfl_xor_sync(0xffffffffu, send, o);
+        }
+    }
+#pragma unroll
+    for (; o > 0; o >>= 1) v[0] += __shfl_xor_sync(0xffffffffu, v[0], o);
+    return v[0];
+}
+template <int T> constexpr int multirow_n = T <= 1 ? 1 : T <= 2 ? 2 : T <= 4 ? 4 : T <= 8 ? 8 : 16;
+
 __device__ __forceinline__ float row_dot_float(const uint8_t* row, WType t, int n, const float* x, int lane,
                                                int part, int nparts) {
     float s = 0.f;
