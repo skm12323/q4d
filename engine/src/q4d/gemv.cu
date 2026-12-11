@@ -1908,6 +1908,16 @@ __device__ __forceinline__ void deep2_routed_batch(const Gemv2Args& j, const uin
         expert_pack_up_deep<N>(j.qx, packed, warp, lane, nh, rows);
         __syncthreads();
     }
+    // 写回地址与缩放提前取（与点积重叠），避免同步后再等全局读
+    const int wi = threadIdx.x;
+    float* wy = nullptr;
+    float wsc = 1.f;
+    const bool wsc_on = j.a.y_scale != nullptr;
+    if (wi < nh * TILE) {
+        const int tr = (rows >> (4 * (wi / TILE))) & 15;
+        wy = j.a.y + tr * (j.y_stride ? j.y_stride : (DOWN ? N_EMBD : FF_EXP)) + first + wi % TILE;
+        if (wsc_on) wsc = j.a.y_scale[tr * j.y_scale_stride + j.a.y_scale_idx];
+    }
     if (phase >= 0) deep2_wait(bar, phase);
 
     float partial[N][R];
@@ -1928,12 +1938,10 @@ __device__ __forceinline__ void deep2_routed_batch(const Gemv2Args& j, const uin
     }
     __syncthreads();
     // Regroup the roots so a warp writes contiguous output features.
-    const int i = threadIdx.x;
-    if (i < nh * TILE) {
-        const int tr = (rows >> (4 * (i / TILE))) & 15;
-        float v = out[i];
-        if (j.a.y_scale) v = __fmul_rn(v, j.a.y_scale[tr * j.y_scale_stride + j.a.y_scale_idx]);
-        j.a.y[tr * (j.y_stride ? j.y_stride : (DOWN ? N_EMBD : FF_EXP)) + first + i % TILE] = v;
+    if (wy) {
+        float v = out[wi];
+        if (wsc_on) v = __fmul_rn(v, wsc);
+        *wy = v;
     }
 }
 
@@ -1954,6 +1962,15 @@ __device__ __forceinline__ void deep2_shared_batch(const Gemv2Args& j, const uin
         for (int i = threadIdx.x; i < vectors; i += 256) dst[i] = src[i];
         __syncthreads();
     }
+    const int wi = threadIdx.x;
+    float* wy = nullptr;
+    float wsc = 1.f;
+    const bool wsc_on = j.a.y_scale != nullptr;
+    if (wi < nh * TILE) {
+        const int t = wi / TILE;
+        wy = j.a.y + (row0 + t) * (j.y_stride ? j.y_stride : (DOWN ? N_EMBD : FF_EXP)) + first + wi % TILE;
+        if (wsc_on) wsc = j.a.y_scale[(row0 + t) * j.y_scale_stride + j.a.y_scale_idx];
+    }
     if (phase >= 0) deep2_wait(bar, phase);
 #pragma unroll
     for (int r = 0; r < TILE / STEP; ++r) {
@@ -1968,14 +1985,13 @@ __device__ __forceinline__ void deep2_shared_batch(const Gemv2Args& j, const uin
         }
     }
     __syncthreads();
-    const int i = threadIdx.x;
-    if (i < nh * TILE) {
-        const int t = i / TILE, r = i % TILE;
+    if (wy) {
+        const int t = wi / TILE, r = wi % TILE;
         const float* pair = red + (r / STEP) * 32 + t * 8 + (r % STEP) * WPR;
         float v = pair[0];
         if constexpr (WPR == 2) v += pair[1];
-        if (j.a.y_scale) v = __fmul_rn(v, j.a.y_scale[(row0 + t) * j.y_scale_stride + j.a.y_scale_idx]);
-        j.a.y[(row0 + t) * (j.y_stride ? j.y_stride : (DOWN ? N_EMBD : FF_EXP)) + first + r] = v;
+        if (wsc_on) v = __fmul_rn(v, wsc);
+        *wy = v;
     }
 }
 
