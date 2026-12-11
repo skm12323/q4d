@@ -1,0 +1,9 @@
+| qwen4exp 35B.A3B Q4_K - Medium |  33.74 GiB |    56.38 B | CUDA       |  99 |     1024 | pp2048 @ d1040384 |      1000.84 ± 50.98 |
+| qwen4exp 35B.A3B Q4_K - Medium |  33.74 GiB |    56.38 B | CUDA       |  99 |     2048 | pp2048 @ d1040384 |      1031.97 ± 51.88 |
+| qwen4exp 35B.A3B Q4_K - Medium |  33.74 GiB |    56.38 B | CUDA       |  99 | pp2048 @ d1040384 |       932.01 ± 45.81 |
+| qwen4exp 35B.A3B Q4_K - Medium |  33.74 GiB |    56.38 B | CUDA       |  99 |     1024 | pp2048 @ d262144 |      1288.22 ± 25.75 |
+| qwen4exp 35B.A3B Q4_K - Medium |  33.74 GiB |    56.38 B | CUDA       |  99 |     2048 | pp2048 @ d262144 |      1366.06 ± 15.32 |
+| qwen4exp 35B.A3B Q4_K - Medium |  33.74 GiB |    56.38 B | CUDA       |  99 | pp2048 @ d262144 |      1191.70 ± 19.16 |
+| qwen4exp 35B.A3B Q4_K - Medium |  33.74 GiB |    56.38 B | CUDA       |  99 |     1024 | pp2048 @ d524288 |      1202.21 ± 39.41 |
+| qwen4exp 35B.A3B Q4_K - Medium |  33.74 GiB |    56.38 B | CUDA       |  99 |     2048 | pp2048 @ d524288 |      1269.83 ± 35.28 |
+| qwen4exp 35B.A3B Q4_K - Medium |  33.74 GiB |    56.38 B | CUDA       |  99 | pp2048 @ d524288 |      1109.06 ± 34.99 |

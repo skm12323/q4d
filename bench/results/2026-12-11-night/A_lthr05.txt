@@ -1,0 +1,6 @@
+edit | 957.5 tok/s | 8016 tokens in 8.372 s | GPU == GREEDY 8/8
+quote | 759.4 tok/s | 7176 tokens in 9.450 s | GPU == GREEDY 8/8
+multi | 885.0 tok/s | 7972 tokens in 9.008 s | GPU == GREEDY 8/8
+code | 585.2 tok/s | 1727 tokens in 2.951 s | GPU == GREEDY 8/8
+prose | 413.3 tok/s | 1947 tokens in 4.711 s | GPU == GREEDY 8/8
+zh | 415.0 tok/s | 2048 tokens in 4.935 s | GPU == GREEDY 8/8
