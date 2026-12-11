@@ -3,6 +3,7 @@
 // 所有长度从设备端 pos_n 推出，便于 CUDA graph 捕获。
 #include "launch.cuh"
 #include "qsa_idx.cuh"
+#include <algorithm>
 #include <cstdlib>
 #include <cuda_fp16.h>
 #include <cooperative_groups.h>
@@ -174,6 +175,80 @@ __global__ void k_idx_score_tiled(const float* qi, const int32_t* pos_n, const u
             // Keep the full warp active for the reduction in the last tile.
             const int pool = min(j + 4 * b, nv_last - 1);
             const auto* r = pooled_row(pb, npb, ibase, n_base, itail, pool);
+#pragma unroll
+            for (int l = 0; l < 4; ++l)
+#pragma unroll
+                for (int i = 0; i < 4; ++i) pk[b][l][i] = h2f_(r[lane + 8 * l + 32 * i]);
+        }
+        for (int r = first_row; r < rows; ++r) {
+            float sum[2] = {};
+#pragma unroll
+            for (int h = 0; h < IDX_HEADS; ++h) {
+                float d[2][4];
+#pragma unroll
+                for (int l = 0; l < 4; ++l) {
+                    const float4 q = query[(r * IDX_HEADS + h) * 32 + lane + 8 * l];
+#pragma unroll
+                    for (int b = 0; b < 2; ++b) {
+                        float v = 0.f;
+                        v += q.x * pk[b][l][0];
+                        v += q.y * pk[b][l][1];
+                        v += q.z * pk[b][l][2];
+                        v += q.w * pk[b][l][3];
+                        d[b][l] = v;
+                    }
+                }
+#pragma unroll
+                for (int b = 0; b < 2; ++b) {
+                    float v = (d[b][0] + d[b][2]) + (d[b][1] + d[b][3]);
+#pragma unroll
+                    for (int o = 4; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o, 8);
+                    sum[b] += fmaxf(v, 0.f);
+                }
+            }
+            const int nv = (p0 + r + 1) / KPOOL;
+#pragma unroll
+            for (int b = 0; b < 2; ++b)
+                if (!lane && j + 4 * b < nv)
+                    score[r * IDX_MAX_POOLS + j + 4 * b] = sum[b] * (1.f / sqrtf((float) IDX_DIM));
+        }
+    }
+}
+
+// 打分 v2（Claude）：与 k_idx_score_tiled 完全相同的算术（8 lane / 池、同样的局部加法与 xor 树），但每块先把 64 个池的池化键
+// 以 uint4 合并读进共享内存（紧凑副本里相邻池连续；tail 池每池 16 个 uint4），再从共享内存取数；网格跨步、查询每块只拷一次。
+// T=1 也走这里（与 idx_score_pool 逐位相同，tiled 版已对拍）。
+constexpr int S2_THREADS = 256, S2_TILE = 64, S2_PAD = 136;   // 每池在共享内存占 136 个 f16（错开 bank）
+__global__ void __launch_bounds__(S2_THREADS) k_idx_score_v2(const float* qi, const int32_t* pos_n, const uint16_t* ibase,
+                                  int n_base, const uint16_t* itail, float* score, int rows, const uint16_t* pb, int npb) {
+    pdl_sync();
+    extern __shared__ float4 query[];
+    __shared__ __align__(16) uint16_t pk_s[S2_TILE * S2_PAD];
+    const int t = threadIdx.x, lane = t & 7;
+    const int p0 = pos_n[0], nv_last = (p0 + rows) / KPOOL;
+    if (nv_last <= IDX_TOPK / KPOOL || blockIdx.x * S2_TILE >= nv_last) return;
+    const int first_row = max(0, (IDX_TOPK / KPOOL + 1) * KPOOL - 1 - p0);
+    for (int i = first_row * IDX_HEADS * 32 + t; i < rows * IDX_HEADS * 32; i += S2_THREADS) {
+        const float* q = qi + (i / 32) * IDX_DIM + (i & 31);
+        query[i] = make_float4(q[0], q[32], q[64], q[96]);
+    }
+    for (int tile = blockIdx.x * S2_TILE; tile < nv_last; tile += gridDim.x * S2_TILE) {
+        __syncthreads();   // 上一轮读完 pk_s；首轮保证 query 写完
+        // 搬运：64 池 × 16 uint4
+        for (int i = t; i < S2_TILE * 16; i += S2_THREADS) {
+            const int pl = i >> 4, u = i & 15;
+            const int pool = min(tile + pl, nv_last - 1);
+            const uint16_t* r = pooled_row(pb, npb, ibase, n_base, itail, pool);
+            *reinterpret_cast<uint4*>(&pk_s[pl * S2_PAD + u * 8]) = reinterpret_cast<const uint4*>(r)[u];
+        }
+        __syncthreads();
+        // 计算：warp w 负责块内池 w*8 + ((t>>3)&3) 与 +4（同 tiled 版的 j / j+4 布局）
+        const int pl0 = (t >> 5) * 8 + ((t >> 3) & 3);
+        const int j = tile + pl0;
+        float pk[2][4][4];
+#pragma unroll
+        for (int b = 0; b < 2; ++b) {
+            const uint16_t* r = &pk_s[(pl0 + 4 * b) * S2_PAD];
 #pragma unroll
             for (int l = 0; l < 4; ++l)
 #pragma unroll
@@ -811,6 +886,15 @@ void idx_compact_pooled(const uint16_t* ibase, int npb, uint16_t* dst, cudaStrea
 }
 void idx_score(const float* qi, const int32_t* pos_n, const uint16_t* ibase, int n_base, const uint16_t* itail, int max_pools,
                float* score, cudaStream_t st, int rows, const uint16_t* pb, int npb) {
+    static const bool v2 = [] { const char* e = std::getenv("Q4D_IDXSCORE_V2"); return !(e && e[0] == '0'); }();
+    static const bool old_any = [] { const char* e = std::getenv("Q4D_IDXSCORE_OLD"); return e && e[0] == '1'; }();
+    if (v2 && !old_any && rows >= 1 && rows <= VMAX_DEEP) {   // T=1 与多行都走 v2（Q4D_IDXSCORE_V2=0 回到 tiled / 逐 warp 版）
+        const int tiles = (max_pools + S2_TILE - 1) / S2_TILE;
+        const int blocks = std::min(tiles, 170 * 6);
+        q4d_launch(k_idx_score_v2, blocks, S2_THREADS, rows * IDX_HEADS * IDX_DIM * sizeof(float),
+                   st, qi, pos_n, ibase, n_base, itail, score, rows, pb, npb);
+        return;
+    }
     if (rows > 1 && rows <= VMAX_DEEP) {
         static const bool old = [] { const char* e = std::getenv("Q4D_IDXSCORE_OLD"); return e && e[0] == '1'; }();
         if (!old) {
