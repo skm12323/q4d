@@ -5,6 +5,7 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CUDA_STANDARD 20)
 set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -lineinfo --expt-relaxed-constexpr")
 add_executable(bw_stream microbench/bw_stream.cu)
+add_executable(qsa_idx_check microbench/qsa_idx_check.cu)
 
 # ---- libllama（固定在服务器 ~/src/llama.cpp 的构建；LLAMA_DIR 可覆盖）
 set(LLAMA_DIR "$ENV{HOME}/src/llama.cpp" CACHE PATH "llama.cpp source+build tree")

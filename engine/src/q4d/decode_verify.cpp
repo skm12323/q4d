@@ -16,7 +16,7 @@ namespace {
 // 行距（float / int 个数）
 constexpr int SR = HC * N_EMBD, SP = HC * 512, SV = 512, SM = N_EMBD, SSS = (2 * N_LAYER + 1) * 32;
 constexpr int SQKVZ = GDN_QKV + GDN_INNER, SBA = 2 * GDN_HV, SC = GDN_QKV, SG = GDN_HV, SO = GDN_INNER, SQG = 2 * N_HEAD * HEAD_DIM;
-constexpr int SK = 512, SKR = IDX_DIM, SQR = IDX_HEADS * IDX_DIM, SSC = IDX_MAX_POOLS, SY = N_EMBD, SRL = N_EXPERT;
+constexpr int SK = 512, SKR = IDX_DIM, SQR = IDX_HEADS * IDX_DIM, SY = N_EMBD, SRL = N_EXPERT;
 constexpr int SE = (TOPK + 1) * FF_EXP, SYE = (TOPK + 1) * N_EMBD;
 static_assert(SO == N_HEAD * HEAD_DIM);
 constexpr int QM = N_EMBD / 32, QON = GDN_INNER / 32, QO = N_HEAD * HEAD_DIM / 32, QHE = (TOPK + 1) * FF_EXP / 32;
@@ -60,7 +60,7 @@ void Decoder::alloc_verify() {
     v_R_ = vz(V * SR); v_xw_ = vz(V * SR); v_P_ = vz(V * SP); v_v_ = vz(V * SV); v_mixed_ = vz(V * SM); v_ss_ = vz(V * SSS);
     v_qkvz_ = vz(V * SQKVZ); v_ba_ = vz(V * SBA); v_c_ = vz(V * SC); v_beta_ = vz(V * SG); v_g_ = vz(V * SG);
     v_o_ = vz(V * SO); v_on_ = vz(V * SO); v_qg_ = vz(V * SQG); v_k_ = vz(V * SK); v_vv_ = vz(V * SK);
-    v_kraw_ = vz(V * SKR); v_qraw_ = vz(V * SQR); v_qi_ = vz(V * SQR); v_score_ = vz(V * SSC);
+    v_kraw_ = vz(V * SKR); v_qraw_ = vz(V * SQR); v_qi_ = vz(V * SQR);
     v_qn_ = vz(V * SO); v_agate_ = vz(V * SO); v_y_ = vz(V * SY); v_rl_ = vz(V * SRL); v_rw_ = vz(V * 8);
     v_ge_ = vz(V * SE); v_ue_ = vz(V * SE); v_he_ = vz(V * SE); v_ye_ = vz(V * SYE); v_shg_ = vz(V * 8);
     v_x0_ = vz(V * SM); v_pemb_ = vz(V * SM); v_pkey_ = vz(V * SR); v_pval_ = vz(V * SM);
@@ -241,8 +241,9 @@ void Decoder::verify_forward(int T) {
             }
         } else {
             idx_prep(v_kraw_, v_qraw_, L.idx_q_norm, L.idx_k_norm, d_posn_, idx_base_[il], n_base_, idx_tail_[il], v_qi_, st_, T);
-            idx_score(v_qi_, d_posn_, idx_base_[il], n_base_, idx_tail_[il], (n_base_ + max_tail_) / KPOOL, v_score_, st_, T);
-            idx_select(v_score_, d_posn_, v_cells_, v_ncells_, st_, T);
+            idx_score(v_qi_, d_posn_, idx_base_[il], n_base_, idx_tail_[il], max_pools_, d_score_, st_, T,
+                      idx_compact_[il], n_base_ / KPOOL);
+            idx_select(d_score_, d_posn_, max_pools_, v_cells_, v_ncells_, st_, T);
             qsa_prep(v_qg_, v_k_, v_vv_, L.q_norm, L.k_norm, d_posn_, v_qn_, v_agate_, tail_k_[il], tail_v_[il], st_, nullptr, T);
             attend(il, v_qn_, v_cells_, v_ncells_, v_agate_, v_o_, nullptr, v_qo_, T);
         }

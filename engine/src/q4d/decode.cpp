@@ -51,7 +51,6 @@ Decoder::Decoder(const ModelW& w, int max_tail, int verify_rows)
     d_ss_ = dalloc(2 * N_LAYER * 32 + 32);
     d_P_ = dalloc(HC * 512);
     d_kraw_ = dalloc(IDX_DIM); d_qraw_ = dalloc(IDX_HEADS * IDX_DIM); d_qi_ = dalloc(IDX_HEADS * IDX_DIM);
-    d_score_ = dalloc(IDX_MAX_POOLS);
     Q4D_CK(cudaMalloc(&d_cells_, (IDX_TOPK + KPOOL) * 4)); Q4D_CK(cudaMalloc(&d_ncells_, 4));
     d_R_ = dalloc(HC * N_EMBD); d_xn_ = dalloc(HC * N_EMBD); d_v_ = dalloc(512); d_lo_ = dalloc(HC_LR);
     d_inj_ = dalloc(HC); d_gate_ = dalloc(HC * N_EMBD); d_mixed_ = dalloc(N_EMBD); d_y_ = dalloc(N_EMBD);
@@ -169,11 +168,17 @@ Decoder::~Decoder() {
     for (auto g : gexec_) if (g) cudaGraphExecDestroy(g);
     for (auto g : vgraph_) if (g) cudaGraphExecDestroy(g);
     for (int il = 0; il < N_LAYER; ++il) {
-        if (is_qsa(il)) { free_kv_cache(kv_cache_[il]); continue; }
+        if (is_qsa(il)) {
+            free_kv_cache(kv_cache_[il]);
+            cudaFree(idx_compact_[il]);
+            cudaFree(idx_tail_[il]); cudaFree(tail_k_[il]); cudaFree(tail_v_[il]);
+            continue;
+        }
         cudaFree(d_S_[il]);
         cudaFree(d_cs_[il]);
     }
     for (void* p : verify_allocations_) cudaFree(p);
+    cudaFree(d_score_);
     cudaFreeHost(h_vx0_); cudaFreeHost(h_vpemb_); cudaFreeHost(h_vtok_);
     cudaFree(d_ple_hist_);
     cudaFree(d_posn_);
@@ -203,6 +208,10 @@ void Decoder::report_kv_stats() {
 }
 
 void Decoder::attach(llama_context* ctx, int n_past, const std::vector<int32_t>& hist, bool cache_base) {
+    if (n_past < 0 || max_tail_ < 0 || n_past > IDX_MAX_CELLS - max_tail_) {
+        std::fprintf(stderr, "q4d: indexer limit %d cells (base %d + tail %d)\n", IDX_MAX_CELLS, n_past, max_tail_);
+        std::abort();
+    }
     report_kv_stats();
     const char* size_env = std::getenv("Q4D_KV_CACHE_POOLS");
     const int slots = cache_base ? (size_env ? std::atoi(size_env) : 8192) : 0;
@@ -215,6 +224,14 @@ void Decoder::attach(llama_context* ctx, int n_past, const std::vector<int32_t>&
     llama_memory_recurrent* rec = hyb->get_mem_recr();
     llama_kv_cache* kv = hyb->get_mem_attn();
     bool verify_cache_changed = n_base_ != n_past || old_stats != kv_stats_;
+    const int pools = (n_past + max_tail_) / KPOOL;
+    if (!d_score_ || idx_score_elements(pools, verify_rows_) != idx_score_elements(max_pools_, verify_rows_)) {
+        cudaFree(d_score_);
+        d_score_ = dalloc(idx_score_elements(pools, verify_rows_));
+        verify_cache_changed = true;
+    }
+    max_pools_ = pools;
+    const char* compact_env = std::getenv("Q4D_IDX_COMPACT");
     for (int il = 0; il < N_LAYER; ++il) {
         if (!is_qsa(il)) {
             Q4D_CK(cudaMemcpy(d_S_[il], rec->s_l[il]->data, GDN_STATE_SIZE * sizeof(float), cudaMemcpyDeviceToDevice));
@@ -240,6 +257,28 @@ void Decoder::attach(llama_context* ctx, int n_past, const std::vector<int32_t>&
                     idx_base_[il] = (const uint16_t*) L.k->data;
                 }
             if (!idx_base_[il]) { std::fprintf(stderr, "q4d: no indexer cache for layer %d\n", il); std::abort(); }
+            cudaPointerAttributes attr{};
+            Q4D_CK(cudaPointerGetAttributes(&attr, idx_base_[il]));
+            const bool host = attr.type == cudaMemoryTypeHost;
+            if (host) {
+                if (!attr.devicePointer) { std::fprintf(stderr, "q4d: indexer host cache is not mapped\n"); std::abort(); }
+                idx_base_[il] = static_cast<const uint16_t*>(attr.devicePointer);
+            }
+            const int complete = n_past / KPOOL;
+            const bool compact = cache_base && complete && (compact_env ? std::atoi(compact_env) != 0 : host);
+            if (idx_compact_[il] && (!compact || complete != n_base_ / KPOOL)) {
+                Q4D_CK(cudaFree(idx_compact_[il]));
+                idx_compact_[il] = nullptr;
+                verify_cache_changed = true;
+            }
+            if (compact) {
+                if (!idx_compact_[il]) {
+                    Q4D_CK(cudaMalloc(&idx_compact_[il], size_t(complete) * IDX_DIM * sizeof(uint16_t)));
+                    verify_cache_changed = true;
+                }
+                // A new prefill can reuse the same llama allocation and length.
+                idx_gather_pooled(idx_base_[il], complete, idx_compact_[il], st_);
+            }
             verify_cache_changed |= old_k != kv_k_[il] || old_v != kv_v_[il] || old_idx != idx_base_[il];
         }
     }
@@ -247,7 +286,6 @@ void Decoder::attach(llama_context* ctx, int n_past, const std::vector<int32_t>&
     n_base_ = n_past; n_tail_ = 0; hist_ = hist;
     recur_slot_ = 0;
     vT_ = 0;
-    if ((n_base_ + max_tail_) / KPOOL > IDX_MAX_POOLS) { std::fprintf(stderr, "q4d: indexer supports <= %d cells (n_past %d + tail %d)\n", IDX_MAX_POOLS * KPOOL, n_base_, max_tail_); std::abort(); }
     const int32_t pn[3] = {n_past, 0, recur_slot_};
     Q4D_CK(cudaMemcpy(d_posn_, pn, sizeof pn, cudaMemcpyHostToDevice));
     for (auto& g : gexec_) if (g) { cudaGraphExecDestroy(g); g = nullptr; }
@@ -361,8 +399,9 @@ void Decoder::layer(int il) {
         if (gemv_emulate_q8()) run(b_attn_[il]);
         else run2(b2_attn_[il]);
         idx_prep(d_kraw_, d_qraw_, L.idx_q_norm, L.idx_k_norm, d_posn_, idx_base_[il], n_base_, idx_tail_[il], d_qi_, st_);
-        idx_score(d_qi_, d_posn_, idx_base_[il], n_base_, idx_tail_[il], (n_base_ + max_tail_) / KPOOL, d_score_, st_);
-        idx_select(d_score_, d_posn_, d_cells_, d_ncells_, st_);
+        idx_score(d_qi_, d_posn_, idx_base_[il], n_base_, idx_tail_[il], max_pools_, d_score_, st_, 1,
+                  idx_compact_[il], n_base_ / KPOOL);
+        idx_select(d_score_, d_posn_, max_pools_, d_cells_, d_ncells_, st_);
         static FILE* dumpf = [] { const char* e = std::getenv("Q4D_DUMP_SEL"); return e ? std::fopen(e, "wb") : nullptr; }();
         if (dumpf) {
             // 长上下文测量：逐步逐 QSA 层记录选中的 cell（需 Q4D_NO_GRAPH=1 走即时模式）。记录 = int32 [n_base+n_tail, il, n, cells...]

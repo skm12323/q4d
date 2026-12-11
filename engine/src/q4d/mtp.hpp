@@ -50,11 +50,12 @@ private:
     std::unique_ptr<MergeBuffers> merge_;
     const ModelW& w_;
     MtpW m_;   // 值拷贝：HC 矩阵在构造时换成 Q8_0 版本（P3a）
-    int max_ctx_;
+    int max_ctx_, max_pools_;
     int pos_ = 0;
     cudaStream_t st_ = nullptr;
     cudaGraphExec_t g_head_ = nullptr, g_nohead_ = nullptr;
     uint16_t *kv_k_ = nullptr, *kv_v_ = nullptr, *idx_ = nullptr;
+    uint16_t *host_cache_ = nullptr, *compact_ = nullptr;
     int32_t* d_posn_ = nullptr;
     float *h_e_ = nullptr; int32_t* h_tok_ = nullptr;           // pinned
     float *d_e_, *d_h_, *d_X_, *d_R_, *d_xw_, *d_xn_, *d_ss_, *d_v_, *d_lo_, *d_gate_, *d_mixed_, *d_y_, *d_P_ = nullptr;

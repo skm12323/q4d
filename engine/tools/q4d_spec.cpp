@@ -181,18 +181,38 @@ int main(int argc, char** argv) {
     llama_model* model = llama_model_load_from_file(argv[1], mp);
     const llama_vocab* vocab = llama_model_get_vocab(model);
     std::vector<llama_token> toks(prompt.size() + 16);
-    const int N = llama_tokenize(vocab, prompt.c_str(), (int) prompt.size(), toks.data(), (int) toks.size(), true, true);
-    toks.resize(N);
-    // 上下文按提示长度定（长上下文测试）；引擎的索引器上限 16384 cell = 提示 + tail
-    const int max_tail = std::min(4096, q4d::IDX_MAX_POOLS * q4d::KPOOL - N);
-    if (max_tail < n_gen + 2 * q4d::Decoder::VMAX) { std::fprintf(stderr, "prompt %d tokens too long for n_gen %d (indexer limit %d)\n", N, n_gen, q4d::IDX_MAX_POOLS * q4d::KPOOL); return 1; }
+    const int encoded = llama_tokenize(vocab, prompt.c_str(), (int) prompt.size(), toks.data(), (int) toks.size(), true, true);
+    if (encoded <= 0) { std::fprintf(stderr, "prompt tokenization failed (%d)\n", encoded); return 1; }
+    toks.resize(encoded);
+    // For controlled length sweeps, remove only middle tokens from an oversize
+    // concatenated prompt, retaining the chat prefix and the original CTL suffix.
+    if (const char* value = std::getenv("Q4D_PROMPT_TOKENS")) {
+        const int target = std::atoi(value);
+        if (target < 32 || target > encoded) {
+            std::fprintf(stderr, "Q4D_PROMPT_TOKENS must be in [32, %d] for this input\n", encoded); return 1;
+        }
+        toks.erase(toks.begin() + target / 2, toks.end() - (target - target / 2));
+    }
+    const int N = int(toks.size());
+    const int window = std::max(2 * q4d::Decoder::VMAX, D + 1);
+    if (n_gen <= 0 || n_gen > 4096 - window || N > q4d::IDX_MAX_CELLS - n_gen - window) {
+        std::fprintf(stderr, "prompt %d, generation %d, verify reserve %d (context limit %d, tail limit 4096)\n",
+                     N, n_gen, window, q4d::IDX_MAX_CELLS); return 1;
+    }
+    const int short_limit = q4d::IDX_CLUSTER_POOLS * q4d::KPOOL;
+    const bool long_ctx = N + n_gen + window > short_limit;
+    const int ctx_limit = long_ctx ? q4d::IDX_MAX_CELLS : short_limit;
+    const int tail_budget = long_ctx ? std::clamp(n_gen + q4d::VMAX_DEEP, 2 * q4d::VMAX_DEEP, 4096) : 4096;
+    const int max_tail = std::min(tail_budget, ctx_limit - N);
     llama_context_params cp = llama_context_default_params();
     // 分段预填充：每个 token 都要输出（取 MTP 用的 h），一次全输出时 logits 缓冲 = N × 词表 × 4 B（64K 提示约 60 GB）
     const int PCH = std::getenv("Q4D_UBATCH") ? std::max(1024, std::atoi(std::getenv("Q4D_UBATCH"))) : 1024;
-    cp.n_ctx = std::max(4096, N + n_gen + 512); cp.n_batch = 4096; cp.n_ubatch = 512;
+    cp.n_ctx = std::clamp(N + n_gen + 512, 4096, q4d::IDX_MAX_CELLS); cp.n_batch = 4096; cp.n_ubatch = 512;
     // Q4D_UBATCH：预填充 ubatch（KV 放主机内存时大 ubatch 摊薄 PCIe 稀疏读取；掩码计算缓冲 ∝ n_ctx × ubatch）
     if (const char* ub = std::getenv("Q4D_UBATCH")) { cp.n_ubatch = std::max(64, std::atoi(ub)); cp.n_batch = std::max<int>(cp.n_batch, cp.n_ubatch); }
     llama_context* ctx = llama_init_from_model(model, cp);
+    if (!ctx) { std::fprintf(stderr, "q4d: failed to initialize llama context\n"); return 1; }
+    memdbg("after llama context");
     llama_set_embeddings_nextn(ctx, true, false);
     const int HW = q4d::HC * q4d::N_EMBD;
     // MTP 提示补算：默认在预填充时逐块喂给 Mtp::prefill（只写 KV），不再保存整份 h（每 token 32 KB，1M 时约 32 GB）。
@@ -200,12 +220,13 @@ int main(int argc, char** argv) {
     const bool mtp_old = std::getenv("Q4D_MTP_PREFILL_OLD") != nullptr;
     q4d::ModelW w; q4d::load_model_views(model, w);
     // MTP（KV + 子词表 head）先于 Decoder 分配，深验证的显存检查只需留 SpecLoop 表与 graph 余量
-    q4d::Mtp mtp(w, std::max(8192, N + n_gen + 64));
+    q4d::Mtp mtp(w, std::clamp(N + n_gen + 64, 8192, ctx_limit));
     std::vector<float> hrows(mtp_old ? (size_t) N * HW : 0);
     std::vector<float> hlast(HW, 0.f);   // h_{N-1}
     // 双缓冲：块 k 的 MTP 补算在后台线程上跑，同时主线程做块 k+1 的 llama_decode
     float* dhc[2] = {nullptr, nullptr}; float* hhc[2] = {nullptr, nullptr};
     if (!mtp_old) for (int k = 0; k < 2; ++k) { Q4D_CK(cudaMalloc(&dhc[k], (size_t) PCH * HW * 4)); Q4D_CK(cudaMallocHost(&hhc[k], (size_t) PCH * HW * 4)); }
+    memdbg("before prefill");
     int first = 0;
     const auto tp0 = std::chrono::steady_clock::now();
     double t_mtp_pre = 0;
@@ -396,6 +417,7 @@ int main(int argc, char** argv) {
         const auto g0 = std::chrono::steady_clock::now();
         const std::vector<int32_t> gout = loop.run(batch);
         const double t_gpu = std::chrono::duration<double>(std::chrono::steady_clock::now() - g0).count();
+        memdbg("after gpu loop");
             size_t gs = 0; while (gs < ref.size() && gs < gout.size() && ref[gs] == gout[gs]) ++gs;
         const size_t gn = std::min(ref.size(), gout.size());
         std::printf("gpu loop : %zu tokens in %.3f s -> %.1f tok/s | cycles %d, tokens/cycle %.2f, batch %d\n", gout.size(), t_gpu,

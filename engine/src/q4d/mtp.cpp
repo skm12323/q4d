@@ -63,22 +63,40 @@ WView hc_to_q8_0(const WView& w) {
 }
 }  // namespace
 
-Mtp::Mtp(const ModelW& w, int max_ctx) : w_(w), m_(w.mtp), max_ctx_(max_ctx) {
+Mtp::Mtp(const ModelW& w, int max_ctx) : w_(w), m_(w.mtp), max_ctx_(max_ctx), max_pools_(max_ctx / KPOOL) {
+    if (max_ctx <= 0 || max_ctx > IDX_MAX_CELLS) {
+        std::fprintf(stderr, "q4d: MTP context %d outside 1..%d\n", max_ctx, IDX_MAX_CELLS); std::abort();
+    }
     if (!m_.loaded) { std::fprintf(stderr, "q4d: MTP tensors not loaded (llama_model_params.load_mtp)\n"); std::abort(); }
     if (!std::getenv("Q4D_MTP_HC_OLD")) {
         for (HcW* h : {&m_.L.hc_attn, &m_.L.hc_ffn}) { h->down_inject = hc_to_q8_0(h->down_inject); h->up = hc_to_q8_0(h->up); }
         m_.head_down = hc_to_q8_0(m_.head_down); m_.head_up = hc_to_q8_0(m_.head_up);
     }
     Q4D_CK(cudaStreamCreateWithFlags(&st_, cudaStreamNonBlocking));
-    Q4D_CK(cudaMalloc(&kv_k_, (size_t) max_ctx * 512 * 2)); Q4D_CK(cudaMalloc(&kv_v_, (size_t) max_ctx * 512 * 2));
-    Q4D_CK(cudaMalloc(&idx_, (size_t) max_ctx * 256 * 2));
+    const char* placement = std::getenv("Q4D_MTP_HOST");
+    const size_t kv_words = size_t(max_ctx) * SK, idx_words = size_t(max_ctx) * 2 * IDX_DIM;
+    if (placement ? std::atoi(placement) != 0 : max_ctx > IDX_CLUSTER_POOLS * KPOOL) {
+        Q4D_CK(cudaHostAlloc(&host_cache_, (2 * kv_words + idx_words) * sizeof(uint16_t), cudaHostAllocMapped));
+        void* mapped = nullptr;
+        Q4D_CK(cudaHostGetDevicePointer(&mapped, host_cache_, 0));
+        kv_k_ = static_cast<uint16_t*>(mapped);
+        kv_v_ = kv_k_ + kv_words;
+        idx_ = kv_v_ + kv_words;
+        const char* compact = std::getenv("Q4D_IDX_COMPACT");
+        if (max_pools_ && (!compact || std::atoi(compact)))
+            Q4D_CK(cudaMalloc(&compact_, size_t(max_pools_) * IDX_DIM * sizeof(uint16_t)));
+    } else {
+        Q4D_CK(cudaMalloc(&kv_k_, kv_words * sizeof(uint16_t)));
+        Q4D_CK(cudaMalloc(&kv_v_, kv_words * sizeof(uint16_t)));
+        Q4D_CK(cudaMalloc(&idx_, idx_words * sizeof(uint16_t)));
+    }
     Q4D_CK(cudaMalloc(&d_posn_, 8)); set_pos(0);
     Q4D_CK(cudaMallocHost(&h_e_, N_EMBD * 4)); Q4D_CK(cudaMallocHost(&h_tok_, 4));
     d_e_ = dz(N_EMBD); d_h_ = dz(HC * N_EMBD); d_X_ = dz(HC * 2 * N_EMBD); d_R_ = dz(HC * N_EMBD); d_xw_ = dz(HC * N_EMBD);
     d_xn_ = dz(HC * N_EMBD); d_P_ = dz(HC * 512); d_ss_ = dz(3 * 32); d_v_ = dz(512); d_lo_ = dz(HC_LR); d_gate_ = dz(HC * N_EMBD);
     d_mixed_ = dz(N_EMBD); d_y_ = dz(N_EMBD);
     d_qg_ = dz(2 * N_HEAD * HEAD_DIM); d_k_ = dz(512); d_vv_ = dz(512); d_kraw_ = dz(IDX_DIM); d_qraw_ = dz(IDX_HEADS * IDX_DIM);
-    d_qi_ = dz(IDX_HEADS * IDX_DIM); d_score_ = dz(IDX_MAX_POOLS); d_qn_ = dz(N_HEAD * HEAD_DIM); d_agate_ = dz(N_HEAD * HEAD_DIM);
+    d_qi_ = dz(IDX_HEADS * IDX_DIM); d_score_ = dz(idx_score_elements(max_pools_, 1)); d_qn_ = dz(N_HEAD * HEAD_DIM); d_agate_ = dz(N_HEAD * HEAD_DIM);
     d_o_ = dz(N_HEAD * HEAD_DIM);
     d_rl_ = dz(N_EXPERT); d_rw_ = dz(TOPK); d_ge_ = dz((TOPK + 1) * FF_EXP); d_ue_ = dz((TOPK + 1) * FF_EXP);
     d_he_ = dz((TOPK + 1) * FF_EXP); d_ye_ = dz((TOPK + 1) * N_EMBD); d_shg_ = dz(1); d_logits_ = dz(N_VOCAB); d_tv_ = dz(256); d_ts_ = dz(256);
@@ -143,7 +161,7 @@ void Mtp::alloc_merge() {
     b.e = f(N_EMBD); b.X = f(SX); b.R = f(SR); b.xw = f(SR); b.ss = f(32); b.P = f(SP); b.v = f(SV);
     b.mixed = f(N_EMBD); b.y = f(N_EMBD);
     b.qg = f(2 * SO); b.k = f(SK); b.vv = f(SK); b.kraw = f(IDX_DIM); b.qraw = f(SI);
-    b.qi = f(SI); b.score = f(IDX_MAX_POOLS); b.qn = f(SO); b.agate = f(SO); b.o = f(SO);
+    b.qi = f(SI); b.score = b.alloc<float>(idx_score_elements(max_pools_, max_rows)); b.qn = f(SO); b.agate = f(SO); b.o = f(SO);
     b.cells = i(IDX_CELL_STRIDE); b.ncells = i(IDX_COUNT_STRIDE);
     b.rl = f(N_EXPERT); b.ids = i(TOPK); b.rw = f(TOPK); b.shg = f(1);
     b.ye = b.alloc<float>((TOPK + max_rows) * N_EMBD); // hc_combine_ss 仍从 ye[TOPK] 取共享专家
@@ -215,6 +233,10 @@ Mtp::~Mtp() {
     if (h_pe_) cudaFreeHost(h_pe_);
     if (g_head_) cudaGraphExecDestroy(g_head_);
     if (g_nohead_) cudaGraphExecDestroy(g_nohead_);
+    if (host_cache_) cudaFreeHost(host_cache_);
+    else { cudaFree(kv_k_); cudaFree(kv_v_); cudaFree(idx_); }
+    cudaFree(compact_);
+    cudaFree(d_score_);
     cudaStreamDestroy(st_);
 }
 
@@ -282,9 +304,9 @@ void Mtp::forward(bool with_head) {
     // QSA（base 为空，全部在自有缓存里）
     if (!hc_mix(L.hc_attn, 0)) gemv2_quantize(d_mixed_, q_mix_, N_EMBD, 1, st_);
     run_b2(b_attn_, 1);
-    idx_prep(d_kraw_, d_qraw_, L.idx_q_norm, L.idx_k_norm, d_posn_, nullptr, 0, idx_, d_qi_, st_);
-    idx_score(d_qi_, d_posn_, nullptr, 0, idx_, max_ctx_ / KPOOL, d_score_, st_);
-    idx_select(d_score_, d_posn_, d_cells_, d_ncells_, st_);
+    idx_prep(d_kraw_, d_qraw_, L.idx_q_norm, L.idx_k_norm, d_posn_, nullptr, 0, idx_, d_qi_, st_, 1, compact_);
+    idx_score(d_qi_, d_posn_, nullptr, 0, idx_, max_pools_, d_score_, st_, 1, compact_, max_pools_);
+    idx_select(d_score_, d_posn_, max_pools_, d_cells_, d_ncells_, st_);
     qsa_prep(d_qg_, d_k_, d_vv_, L.q_norm, L.k_norm, d_posn_, d_qn_, d_agate_, kv_k_, kv_v_, st_);
     qsa_attn(d_qn_, nullptr, nullptr, 0, kv_k_, kv_v_, d_cells_, d_ncells_, d_agate_, d_o_, st_, nullptr, q_o_);
     run_b2(b_out_, 1);
@@ -323,7 +345,7 @@ void Mtp::prefix_kv(int rows, const float* h) {
     if (!hc_mix(L.hc_attn.down_inject, L.hc_attn.up, b.xw, b.ss, b.P, b.v, b.mixed, b.qmix, ro))
         gemv2_quantize(b.mixed, b.qmix, N_EMBD, rows, st_);
     gemv2_batch(b.attn.d, b.attn.n, b.attn.total, rows, st_);
-    idx_prep(b.kraw, b.qraw, L.idx_q_norm, L.idx_k_norm, d_posn_, nullptr, 0, idx_, b.qi, st_, rows);
+    idx_prep(b.kraw, b.qraw, L.idx_q_norm, L.idx_k_norm, d_posn_, nullptr, 0, idx_, b.qi, st_, rows, compact_);
     qsa_prep(b.qg, b.k, b.vv, L.q_norm, L.k_norm, d_posn_, b.qn, b.agate, kv_k_, kv_v_, st_, nullptr, rows);
     advance_pos(d_posn_, st_, false, rows);
 }
@@ -386,14 +408,14 @@ void Mtp::forward_merge(int rows, const int32_t* draft, const int32_t* next, con
     gemv2_batch(b.attn.d, b.attn.n, b.attn.total, rows, st_);
 
     // Empty base. Each row selects cells using pos + r, including earlier writes from this batch.
-    idx_prep(b.kraw, b.qraw, L.idx_q_norm, L.idx_k_norm, d_posn_, nullptr, 0, idx_, b.qi, st_, rows);
+    idx_prep(b.kraw, b.qraw, L.idx_q_norm, L.idx_k_norm, d_posn_, nullptr, 0, idx_, b.qi, st_, rows, compact_);
     if (!next) {
         qsa_prep(b.qg, b.k, b.vv, L.q_norm, L.k_norm, d_posn_, b.qn, b.agate, kv_k_, kv_v_, st_, nullptr, rows);
         advance_pos(d_posn_, st_, false, rows);
         return;
     }
-    idx_score(b.qi, d_posn_, nullptr, 0, idx_, max_ctx_ / KPOOL, b.score, st_, rows);
-    idx_select(b.score, d_posn_, b.cells, b.ncells, st_, rows);
+    idx_score(b.qi, d_posn_, nullptr, 0, idx_, max_pools_, b.score, st_, rows, compact_, max_pools_);
+    idx_select(b.score, d_posn_, max_pools_, b.cells, b.ncells, st_, rows);
     qsa_prep(b.qg, b.k, b.vv, L.q_norm, L.k_norm, d_posn_, b.qn, b.agate, kv_k_, kv_v_, st_, nullptr, rows);
     qsa_attn(b.qn, nullptr, nullptr, 0, kv_k_, kv_v_, b.cells, b.ncells, b.agate, b.o, st_, nullptr, b.qo, rows);
     gemv2(b.out, rows, st_);

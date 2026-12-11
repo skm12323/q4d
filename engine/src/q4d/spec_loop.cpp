@@ -82,8 +82,8 @@ SpecLoop::SpecLoop(Decoder& dec, Mtp& mtp, const ModelW& w, int depth, int max_o
     for (int h = 0; h < 16; ++h) { p.vocab[h] = w.ple_vocab[h]; p.offset[h] = w.ple_offset[h]; }
     p.eos = w.ple_eos; p.scale = w.ple_scale;
 
-    const int max_ctx = IDX_MAX_POOLS * KPOOL + dec.max_tail_;   // 索引器上限 + tail
-    d_hist_ = dalloc<int32_t>(max_ctx);
+    // All graph writes (including deep lookup commits) are bounded by the MTP context.
+    d_hist_ = dalloc<int32_t>(mtp.max_ctx_);
     d_x_ = dalloc<int32_t>(1); d_draft_ = dalloc<int32_t>(rows); d_vtok_ = dalloc<int32_t>(rows);
     d_a_ = dalloc<int32_t>(1); d_P_ = dalloc<int32_t>(1); d_out_ = dalloc<int32_t>(max_out + rows + 1);
     d_nout_ = dalloc<int32_t>(1); d_stop_ = dalloc<int32_t>(1); d_stats_ = dalloc<int32_t>(2); d_ncyc_ = dalloc<int32_t>(1);
@@ -127,9 +127,11 @@ SpecLoop::~SpecLoop() {
     if (st3_) cudaStreamDestroy(st3_);
     if (st2_) cudaStreamDestroy(st2_);
     cudaFree(tok_embd_);
+    cudaFree(d_hist_);
 }
 
 void SpecLoop::start(const std::vector<int32_t>& hist, int32_t x, const float* hprev_dev) {
+    if (hist.size() > size_t(mtp_.max_ctx_)) { std::fprintf(stderr, "q4d: SpecLoop history exceeds MTP capacity\n"); std::abort(); }
     Q4D_CK(cudaMemcpy(d_hist_, hist.data(), hist.size() * 4, cudaMemcpyHostToDevice));
     Q4D_CK(cudaMemcpy(d_x_, &x, 4, cudaMemcpyHostToDevice));
     Q4D_CK(cudaMemcpy(d_hprev_, hprev_dev, (size_t) HC * N_EMBD * 4, cudaMemcpyDeviceToDevice));

@@ -1,9 +1,12 @@
 // Standalone CUDA test. Include the implementation to launch the frozen
 // reference kernels and public dispatch in the same process and graph.
 #include "../src/q4d/qsa_idx.cu"
+#include <algorithm>
 #include <cstring>
 #include <initializer_list>
+#include <numeric>
 #include <random>
+#include <vector>
 
 using namespace q4d;
 
@@ -53,27 +56,43 @@ template <class T> void compare(const Buffer<T>& ref, const Buffer<T>& got, int 
     }
 }
 
-void check_select(std::mt19937& rng, int rows) {
-    Buffer<float> scores(rows * IDX_MAX_POOLS);
+void select_cpu(const float* scores, int p, int* cells, int* count) {
+    const int pools = (p + 1) / KPOOL, top = std::min(pools, IDX_WINNERS);
+    std::vector<int> ids(pools);
+    std::iota(ids.begin(), ids.end(), 0);
+    std::partial_sort(ids.begin(), ids.begin() + top, ids.end(), [&](int a, int b) {
+        return scores[a] == scores[b] ? a < b : scores[a] > scores[b];
+    });
+    std::sort(ids.begin(), ids.begin() + top);
+    int n = 0;
+    for (int j = 0; j < top; ++j)
+        for (int k = 0; k < KPOOL; ++k) cells[n++] = ids[j] * KPOOL + k;
+    for (int t = 0; t < (p + 1) % KPOOL; ++t) cells[n++] = p - t;
+    *count = n;
+}
+
+void check_select(std::mt19937& rng, int rows, int capacity) {
+    const int stride = idx_score_stride(capacity);
+    Buffer<float> scores(idx_score_elements(capacity, rows));
     Buffer<int> pos(2), ref(rows * IDX_CELL_STRIDE), got(rows * IDX_CELL_STRIDE);
     Buffer<int> nref(rows * IDX_COUNT_STRIDE), ngot(rows * IDX_COUNT_STRIDE);
     Replay graph([&](cudaStream_t st) {
-        for (auto* b : {&ref, &got, &nref, &ngot}) Q4D_CK(cudaMemsetAsync(b->p, 0xa5, b->bytes, st));
-        q4d_launch(rows == 1 ? k_idx_select_rs<false> : k_idx_select_rs<true>,
-                   dim3(1, rows), 1024, 0, st, scores.p, pos.p, ref.p, nref.p);
-        idx_select(scores.p, pos.p, got.p, ngot.p, st, rows);
+        for (auto* b : {&got, &ngot}) Q4D_CK(cudaMemsetAsync(b->p, 0xa5, b->bytes, st));
+        idx_select(scores.p, pos.p, capacity, got.p, ngot.p, st, rows);
     });
-    for (int pattern = 0; pattern < 7; ++pattern) {
+    for (int pattern = 0; pattern < 9; ++pattern) {
         for (int r = 0; r < rows; ++r) {
-            for (int j = 0; j < IDX_MAX_POOLS; ++j) {
-                float& s = scores.p[r * IDX_MAX_POOLS + j];
+            for (int j = 0; j < capacity; ++j) {
+                float& s = scores.p[r * stride + j];
                 switch (pattern) {
                     case 0: s = std::uniform_real_distribution<float>(-4.f, 11.f)(rng); break;
-                    case 1: s = 0.f; break;
+                    case 1: s = j % 2 ? 0.f : -0.f; break;
                     case 2: s = float(rng() % 5); break;
                     case 3: s = float(j); break;
                     case 4: s = -float(j); break;
                     case 5: s = j % 97 == 0 ? 2.f : 0.f; break;
+                    case 6: s = j % 521 == r ? 1.f : -INFINITY; break;
+                    case 7: s = j >= capacity - IDX_WINNERS ? INFINITY : -1.f; break;
                     default: { // Common exponent and leading mantissa bits
                         uint32_t bits = 0x3f800000u + (rng() & 1023u);
                         std::memcpy(&s, &bits, sizeof(s));
@@ -81,9 +100,16 @@ void check_select(std::mt19937& rng, int rows) {
                 }
             }
         }
-        for (int p : {0, 2046, 2047, 2051, 2062, 8191, 16382, 32767, 98304, IDX_MAX_POOLS * KPOOL - rows}) {
+        for (int p : {0, 2046, 2047, 2051, 2062, 8191, 16382, 32767, 98304,
+                      IDX_CLUSTER_POOLS * KPOOL - 3, 65536 * KPOOL + 1, 131072 * KPOOL - 1,
+                      capacity * KPOOL - rows}) {
+            if (p + rows > capacity * KPOOL) continue;
             pos.p[0] = p;
             graph.run();
+            std::memset(ref.p, 0xa5, ref.bytes);
+            std::memset(nref.p, 0xa5, nref.bytes);
+            for (int r = 0; r < rows; ++r)
+                select_cpu(scores.p + r * stride, p + r, ref.p + r * IDX_CELL_STRIDE, nref.p + r * IDX_COUNT_STRIDE);
             compare(nref, ngot, rows, p, "counts", pattern);
             compare(ref, got, rows, p, "cells", pattern);
         }
@@ -103,17 +129,19 @@ void check_score(std::mt19937& rng) {
     for (size_t i = 0; i < query.bytes / sizeof(float); ++i)
         query.p[i] = std::uniform_real_distribution<float>(-1.f, 1.f)(rng);
     for (int rows = 1; rows <= VMAX_DEEP; ++rows) {
-        const int split = rows % 2 ? 8193 : 0;
+        const int split = capacity / 2 + rows % KPOOL;
         const uint16_t* base = split ? cache.p + size_t(capacity - split) * 256 : nullptr;
+        Buffer<uint16_t> compact(size_t(split / KPOOL) * IDX_DIM);
         Buffer<float> ref(rows * IDX_MAX_POOLS), got(rows * IDX_MAX_POOLS);
         Replay graph([&](cudaStream_t st) {
             Q4D_CK(cudaMemsetAsync(ref.p, 0xa5, ref.bytes, st));
             Q4D_CK(cudaMemsetAsync(got.p, 0xa5, got.bytes, st));
-            q4d_launch(rows == 1 ? k_idx_score<false> : k_idx_score<true>, dim3((IDX_MAX_POOLS + 7) / 8, rows),
-                       256, 0, st, query.p, pos.p, base, split, cache.p, ref.p);
-            idx_score(query.p, pos.p, base, split, cache.p, IDX_MAX_POOLS, got.p, st, rows);
+            q4d_launch(rows == 1 ? k_idx_score<false, false> : k_idx_score<true, false>, dim3((IDX_MAX_POOLS + 7) / 8, rows),
+                       256, 0, st, query.p, pos.p, base, split, cache.p, ref.p, IDX_MAX_POOLS, base, 0);
+            idx_gather_pooled(base, split / KPOOL, compact.p, st);
+            idx_score(query.p, pos.p, base, split, cache.p, IDX_MAX_POOLS, got.p, st, rows, compact.p, split / KPOOL);
         });
-        for (int p : {0, 2047, 2050, 8190, 32765, 98301, capacity - rows}) {
+        for (int p : {0, 2047, 2050, 8190, 32765, 98301, split - 1, capacity - rows}) {
             pos.p[0] = p;
             graph.run();
             compare(ref, got, rows, p, "scores");
@@ -135,10 +163,14 @@ int main() {
             return 2;
         }
     }
-    resources("select_cluster", k_idx_select_cluster);
-    resources("score_tiled", k_idx_score_tiled);
+    resources("select_cluster", k_idx_select_cluster<SelectStage::Direct>);
+    resources("select_shard", k_idx_select_cluster<SelectStage::Shard>);
+    resources("select_merge", k_idx_select_cluster<SelectStage::Merge>);
+    resources("score_tiled", k_idx_score_tiled<true>);
     std::mt19937 rng(0x514153);
-    for (int rows : {1, 6, 13}) check_select(rng, rows);
+    for (int rows : {1, 6, 13})
+        for (int capacity : {IDX_CLUSTER_POOLS, IDX_CLUSTER_POOLS + 1, 131075, IDX_MAX_POOLS})
+            check_select(rng, rows, capacity);
     check_score(rng);
-    std::puts("PASS: selected cells, counts and score bits match the original kernels");
+    std::puts("PASS: cells and counts match CPU top-k through 262144 pools; compact scores match direct score bits");
 }

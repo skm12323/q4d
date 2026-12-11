@@ -68,7 +68,7 @@ private:
     cudaGraphExec_t vgraph_[VMAX_DEEP + 1] = {};
     // 每行缓冲（行距固定，row r = base + r*stride）
     float *v_R_, *v_xw_, *v_P_, *v_v_, *v_mixed_, *v_ss_, *v_qkvz_, *v_ba_, *v_c_, *v_beta_, *v_g_, *v_o_, *v_on_;
-    float *v_qg_, *v_k_, *v_vv_, *v_kraw_, *v_qraw_, *v_qi_, *v_score_, *v_qn_, *v_agate_, *v_y_, *v_rl_, *v_rw_;
+    float *v_qg_, *v_k_, *v_vv_, *v_kraw_, *v_qraw_, *v_qi_, *v_qn_, *v_agate_, *v_y_, *v_rl_, *v_rw_;
     float *v_ge_, *v_ue_, *v_he_, *v_ye_, *v_shg_, *v_x0_, *v_pemb_, *v_pkey_, *v_pval_, *v_logits_, *v_tv_;
     int32_t *v_ids_, *v_cells_, *v_ncells_, *v_ti_, *v_tok_;
     Q8_1Block *v_qmixed_, *v_qon_, *v_qo_, *v_qhe_;
@@ -126,7 +126,10 @@ private:
     uint16_t* tail_v_[N_LAYER] = {};
     const uint16_t* idx_base_[N_LAYER] = {};   // llama.cpp 索引器缓存（只读）
     uint16_t* idx_tail_[N_LAYER] = {};
-    float *d_kraw_, *d_qraw_, *d_qi_, *d_score_;
+    uint16_t* idx_compact_[N_LAYER] = {};
+    int max_pools_ = 0;
+    float* d_score_ = nullptr;   // reused by step and verify on the decoder stream
+    float *d_kraw_, *d_qraw_, *d_qi_;
     int32_t *d_cells_, *d_ncells_;
     int n_base_ = 0, n_tail_ = 0;
     std::vector<int32_t> hist_;

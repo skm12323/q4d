@@ -51,9 +51,9 @@ __device__ __forceinline__ const uint16_t* idx_row(const uint16_t* base, int n_b
 }
 
 // 1 个块 / 行，128 线程
-template <bool MultiRow>
+template <bool MultiRow, bool WriteCompact>
 __global__ void k_idx_prep(const float* kraw, const float* qraw, const float* qnw, const float* knw, const int32_t* pos_n,
-                           const uint16_t* ibase, int n_base, uint16_t* itail, float* qi) {
+                           const uint16_t* ibase, int n_base, uint16_t* itail, float* qi, uint16_t* compact) {
     pdl_sync();
     __shared__ float x[IDX_DIM];
     __shared__ float sh[32];
@@ -99,8 +99,27 @@ __global__ void k_idx_prep(const float* kraw, const float* qraw, const float* qn
         const float ss = bsum(m * m, sh);
         x[t] = m / sqrtf(ss / IDX_DIM + RMS_EPS) * knw[t];
         rope128(x, p - (KPOOL - 1), 0, 0);
-        row[IDX_DIM + t] = f2h_(x[t]);
+        const auto key = f2h_(x[t]);
+        row[IDX_DIM + t] = key;
+        if constexpr (WriteCompact) compact[size_t(p / KPOOL) * IDX_DIM + t] = key;
     }
+}
+
+// 16 lanes copy the 256 bytes of one complete base pool. No FP conversions.
+__global__ void k_gather_pooled(const uint4* base, int pools, uint4* compact) {
+    pdl_sync();
+    constexpr int vectors = IDX_DIM * sizeof(uint16_t) / sizeof(uint4);
+    const int i = blockIdx.x * blockDim.x + threadIdx.x, j = i / vectors;
+    if (j < pools) compact[i] = base[((j + 1) * KPOOL * 2 - 1) * vectors + i % vectors];
+}
+
+template <bool Compact>
+__device__ __forceinline__ const uint16_t* pooled_row(int j, const uint16_t* ibase, int n_base,
+        const uint16_t* itail, const uint16_t* compact, int compact_pools) {
+    if constexpr (Compact) {
+        if (j < compact_pools) return compact + size_t(j) * IDX_DIM;
+    }
+    return idx_row(ibase, n_base, itail, (j + 1) * KPOOL - 1) + IDX_DIM;
 }
 
 __device__ __forceinline__ void idx_score_pool(const float* qi, const uint16_t* r, float* score) {
@@ -121,9 +140,9 @@ __device__ __forceinline__ void idx_score_pool(const float* qi, const uint16_t* 
 }
 
 // Each warp scores a pool in one row, with the same dot and head sum as T=1.
-template <bool MultiRow>
+template <bool MultiRow, bool Compact>
 __global__ void k_idx_score(const float* qi, const int32_t* pos_n, const uint16_t* ibase, int n_base, const uint16_t* itail,
-                            float* score) {
+                            float* score, int stride, const uint16_t* compact, int compact_pools) {
     pdl_sync();
     constexpr int Warps = 8;
     const int rr = MultiRow ? blockIdx.y : 0;
@@ -132,13 +151,13 @@ __global__ void k_idx_score(const float* qi, const int32_t* pos_n, const uint16_
     if constexpr (MultiRow) {
         if (nv <= IDX_TOPK / KPOOL) return;
         qi += rr * IDX_HEADS * IDX_DIM;
-        score += rr * IDX_MAX_POOLS;
+        score += rr * stride;
         for (int j = first; j < nv; j += gridDim.x * Warps) {
-            const auto* pooled = idx_row(ibase, n_base, itail, KPOOL * j + KPOOL - 1) + IDX_DIM;
+            const auto* pooled = pooled_row<Compact>(j, ibase, n_base, itail, compact, compact_pools);
             idx_score_pool(qi, pooled, score + j);
         }
     } else if (first < nv) {
-        const auto* pooled = idx_row(ibase, n_base, itail, KPOOL * first + KPOOL - 1) + IDX_DIM;
+        const auto* pooled = pooled_row<Compact>(first, ibase, n_base, itail, compact, compact_pools);
         idx_score_pool(qi, pooled, score + first);
     }
 }
@@ -147,8 +166,10 @@ __global__ void k_idx_score(const float* qi, const int32_t* pos_n, const uint16_
 // the first two XOR stages can then run locally in exactly the old tree.
 constexpr int ScoreThreads = 128, ScoreTile = 32;
 static_assert(IDX_DIM == 128 && IDX_HEADS == 4);
+template <bool Compact>
 __global__ void k_idx_score_tiled(const float* qi, const int32_t* pos_n, const uint16_t* ibase,
-                                  int n_base, const uint16_t* itail, float* score, int rows) {
+                                  int n_base, const uint16_t* itail, float* score, int rows, int stride,
+                                  const uint16_t* compact, int compact_pools) {
     pdl_sync();
     extern __shared__ float4 query[];
     const int t = threadIdx.x, lane = t & 7;
@@ -169,7 +190,7 @@ __global__ void k_idx_score_tiled(const float* qi, const int32_t* pos_n, const u
         for (int b = 0; b < 2; ++b) {
             // Keep the full warp active for the reduction in the last tile.
             const int pool = min(j + 4 * b, nv_last - 1);
-            const auto* r = idx_row(ibase, n_base, itail, KPOOL * (pool + 1) - 1) + IDX_DIM;
+            const auto* r = pooled_row<Compact>(pool, ibase, n_base, itail, compact, compact_pools);
 #pragma unroll
             for (int l = 0; l < 4; ++l)
 #pragma unroll
@@ -205,7 +226,7 @@ __global__ void k_idx_score_tiled(const float* qi, const int32_t* pos_n, const u
 #pragma unroll
             for (int b = 0; b < 2; ++b)
                 if (!lane && j + 4 * b < nv)
-                    score[r * IDX_MAX_POOLS + j + 4 * b] = sum[b] * (1.f / sqrtf((float) IDX_DIM));
+                    score[r * stride + j + 4 * b] = sum[b] * (1.f / sqrtf((float) IDX_DIM));
         }
     }
 }
@@ -218,7 +239,7 @@ __global__ void __launch_bounds__(1024) k_idx_select(const float* score, const i
     __shared__ int si[IDX_BITONIC_MAX];
     const int rr = MultiRow ? blockIdx.y : 0;
     if constexpr (MultiRow) {
-        score += rr * IDX_MAX_POOLS;
+        score += rr * IDX_CLUSTER_POOLS;
         cells += rr * IDX_CELL_STRIDE;
         n_cells += rr * IDX_COUNT_STRIDE;
     }
@@ -255,21 +276,22 @@ __global__ void __launch_bounds__(1024) k_idx_select(const float* score, const i
 }
 
 // 选块的基数选择版（M4 长上下文，Claude）：找出"分数降序、同分小编号优先"全序下的前 ntop 个池，按池编号升序输出。
-// 与双调排序版选中的集合完全相同，只是输出顺序不同（编号升序而不是分数降序）。1 个块 1024 线程，nv ≤ IDX_MAX_POOLS。
+// 与双调排序版选中的集合完全相同，只是输出顺序不同（编号升序而不是分数降序）。单块回退限于 IDX_CLUSTER_POOLS。
 __device__ __forceinline__ unsigned idx_key(float f) {
     const unsigned u = __float_as_uint(f);
-    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+    // Negation reverses negative magnitudes and maps -0 and +0 to the same key.
+    return (u & 0x80000000u) ? 0u - u : (u | 0x80000000u);
 }
 template <bool MultiRow>
 __global__ void __launch_bounds__(1024) k_idx_select_rs(const float* score, const int32_t* pos_n, int32_t* cells, int32_t* n_cells) {
     pdl_sync();
-    constexpr int PER = IDX_MAX_POOLS / 1024;   // 每线程负责连续 PER 个池
+    constexpr int PER = IDX_CLUSTER_POOLS / 1024;   // 每线程负责连续 PER 个池
     __shared__ unsigned hist[256];
     __shared__ unsigned s_prefix, s_krem;
     __shared__ int wsum[32], wsum2[32];
     const int rr = MultiRow ? blockIdx.y : 0;
     if constexpr (MultiRow) {
-        score += rr * IDX_MAX_POOLS;
+        score += rr * IDX_CLUSTER_POOLS;
         cells += rr * IDX_CELL_STRIDE;
         n_cells += rr * IDX_COUNT_STRIDE;
     }
@@ -351,7 +373,7 @@ __global__ void __launch_bounds__(1024) k_idx_select_rs(const float* score, cons
 }
 
 constexpr int SelectCTAs = 8, SelectThreads = 256, SelectWarps = SelectThreads / 32;
-constexpr int GroupsPerCTA = (IDX_MAX_POOLS + SelectCTAs * 32 - 1) / (SelectCTAs * 32);
+constexpr int GroupsPerCTA = (IDX_CLUSTER_POOLS + SelectCTAs * 32 - 1) / (SelectCTAs * 32);
 static_assert(SelectWarps == SelectCTAs && SelectThreads == 256); // 32 histogram bins per rank
 static_assert(GroupsPerCTA <= SelectThreads && KPOOL == 4);
 static_assert(IDX_CELL_STRIDE % 4 == 0);
@@ -373,26 +395,57 @@ __device__ __forceinline__ unsigned select_inclusive(unsigned x, unsigned* warp_
     return x + __reduce_add_sync(0xffffffffu, lane < w ? warp_sum[lane] : 0u);
 }
 
-// One portable cluster per row. Rank order, then group order, then lane order
+// One portable cluster per row or shard. Rank order, then group order, then lane order
 // is exactly pool ID order. Keys stay in local SMEM throughout selection.
+enum class SelectStage { Direct, Shard, Merge };
+template <SelectStage Stage>
 __global__ void __cluster_dims__(SelectCTAs, 1, 1)
-k_idx_select_cluster(const float* score, const int32_t* pos_n, int32_t* cells, int32_t* n_cells) {
+k_idx_select_cluster(const float* score, const int32_t* pos_n, int32_t* cells, int32_t* n_cells,
+                     int stride, float* winners, int* ids, int candidate_stride) {
     pdl_sync();
     auto cluster = cooperative_groups::this_cluster();
     const int rank = cluster.block_rank(), r = blockIdx.y;
     const int t = threadIdx.x, w = t >> 5, lane = t & 31;
-    const int p = pos_n[0] + r, nv = (p + 1) / KPOOL, tail = (p + 1) % KPOOL;
-    const int top = min(nv, IDX_TOPK / KPOOL);
+    const int p = pos_n[0] + r, pools = (p + 1) / KPOOL, tail = (p + 1) % KPOOL;
+    int nv = pools;
+    const int shard = blockIdx.x / SelectCTAs;
     cells += r * IDX_CELL_STRIDE;
-    score += r * IDX_MAX_POOLS;
-    if (rank == 0) {
-        if (t < tail) cells[top * KPOOL + t] = p - t;
-        if (!t) n_cells[r * IDX_COUNT_STRIDE] = top * KPOOL + tail;
+    if constexpr (Stage == SelectStage::Direct) {
+        score += r * IDX_CLUSTER_POOLS;
+    } else if constexpr (Stage == SelectStage::Shard) {
+        nv = min(IDX_CLUSTER_POOLS, pools - shard * IDX_CLUSTER_POOLS);
+        if (nv <= 0 || pools <= IDX_WINNERS) return;
+        score += r * stride + shard * IDX_CLUSTER_POOLS;
+        winners += r * candidate_stride + shard * IDX_WINNERS;
+        ids += r * candidate_stride + shard * IDX_WINNERS;
+    } else {
+        nv = pools / IDX_CLUSTER_POOLS * IDX_WINNERS + min(pools % IDX_CLUSTER_POOLS, IDX_WINNERS);
+        score = winners + r * candidate_stride;
+        ids += r * candidate_stride;
     }
-    if (nv <= IDX_TOPK / KPOOL) {
-        if (!rank)
-            for (int j = t; j < nv; j += blockDim.x)
-                for (int k = 0; k < KPOOL; ++k) cells[KPOOL * j + k] = KPOOL * j + k;
+    const int top = min(nv, IDX_WINNERS);
+    if constexpr (Stage != SelectStage::Shard) {
+        if (!rank) {
+            if (t < tail) cells[top * KPOOL + t] = p - t;
+            if (!t) n_cells[r * IDX_COUNT_STRIDE] = top * KPOOL + tail;
+        }
+        if (pools <= IDX_WINNERS) {
+            if (!rank) for (int j = t; j < pools; j += blockDim.x) emit_pool(cells, j, j);
+            return;
+        }
+    }
+    auto emit = [&](int slot, int j) {
+        if constexpr (Stage == SelectStage::Shard) {
+            winners[slot] = score[j];
+            ids[slot] = shard * IDX_CLUSTER_POOLS + j;
+        } else if constexpr (Stage == SelectStage::Merge) {
+            emit_pool(cells, slot, ids[j]);
+        } else {
+            emit_pool(cells, slot, j);
+        }
+    };
+    if (nv <= IDX_WINNERS) {
+        if (!rank) for (int j = t; j < nv; j += blockDim.x) emit(j, j);
         return;
     }
 
@@ -422,7 +475,7 @@ k_idx_select_cluster(const float* score, const int32_t* pos_n, int32_t* cells, i
     if (!diff) {
         cluster.sync(); // peers have finished reading local_diff before any CTA exits
         for (int j = rank * SelectThreads + t; j < top; j += SelectCTAs * SelectThreads)
-            emit_pool(cells, j, j);
+            emit(j, j);
         return;
     }
 
@@ -497,44 +550,67 @@ k_idx_select_cluster(const float* score, const int32_t* pos_n, int32_t* cells, i
         const unsigned eq_before = (base >> 16) + __popc(bits.y & (bit - 1));
         if ((bits.x & bit) || ((bits.y & bit) && eq_before < quota)) {
             const unsigned gt_before = (base & 65535u) + __popc(bits.x & (bit - 1));
-            emit_pool(cells, gt_before + min(eq_before, quota), start + 32 * g + lane);
+            emit(gt_before + min(eq_before, quota), start + 32 * g + lane);
         }
     }
 }
 
 }  // namespace
 
+void idx_gather_pooled(const uint16_t* base, int pools, uint16_t* compact, cudaStream_t st) {
+    if (pools) q4d_launch(k_gather_pooled, (pools + 15) / 16, 256, 0, st,
+                          reinterpret_cast<const uint4*>(base), pools, reinterpret_cast<uint4*>(compact));
+}
+
 void idx_prep(const float* kraw, const float* qraw, const float* qnw, const float* knw, const int32_t* pos_n,
-              const uint16_t* ibase, int n_base, uint16_t* itail, float* qi, cudaStream_t st, int rows) {
-    q4d_launch(rows > 1 ? k_idx_prep<true> : k_idx_prep<false>, dim3(1, rows), IDX_DIM, 0,
-               st, kraw, qraw, qnw, knw, pos_n, ibase, n_base, itail, qi);
+              const uint16_t* ibase, int n_base, uint16_t* itail, float* qi, cudaStream_t st, int rows,
+              uint16_t* compact_out) {
+    auto kernel = rows > 1 ? k_idx_prep<true, false> : k_idx_prep<false, false>;
+    if (compact_out) kernel = rows > 1 ? k_idx_prep<true, true> : k_idx_prep<false, true>;
+    q4d_launch(kernel, dim3(1, rows), IDX_DIM, 0, st, kraw, qraw, qnw, knw, pos_n, ibase, n_base, itail, qi, compact_out);
 }
 void idx_score(const float* qi, const int32_t* pos_n, const uint16_t* ibase, int n_base, const uint16_t* itail, int max_pools,
-               float* score, cudaStream_t st, int rows) {
+               float* score, cudaStream_t st, int rows, const uint16_t* compact, int compact_pools) {
+    if (!max_pools) return;
+    const int stride = idx_score_stride(max_pools);
     if (rows > 1 && rows <= VMAX_DEEP) {
         static const bool old = [] { const char* e = std::getenv("Q4D_IDXSCORE_OLD"); return e && e[0] == '1'; }();
         if (!old) {
             const int tiles = (max_pools + ScoreTile - 1) / ScoreTile;
-            q4d_launch(k_idx_score_tiled, tiles, ScoreThreads, rows * IDX_HEADS * IDX_DIM * sizeof(float),
-                       st, qi, pos_n, ibase, n_base, itail, score, rows);
+            q4d_launch(compact ? k_idx_score_tiled<true> : k_idx_score_tiled<false>, tiles, ScoreThreads,
+                       rows * IDX_HEADS * IDX_DIM * sizeof(float), st, qi, pos_n, ibase, n_base, itail, score,
+                       rows, stride, compact, compact_pools);
             return;
         }
     }
     int blocks = (max_pools + 7) / 8;
     // 多行原来限制 64 块（全选路径时少些空块），96K 上下文时 2.4 万个池只有 64 块在扫（10 层 269 µs）。空块提前退出，代价很小。
-    q4d_launch(rows > 1 ? k_idx_score<true> : k_idx_score<false>, dim3(blocks, rows), 256, 0,
-               st, qi, pos_n, ibase, n_base, itail, score);
+    auto kernel = rows > 1 ? k_idx_score<true, false> : k_idx_score<false, false>;
+    if (compact) kernel = rows > 1 ? k_idx_score<true, true> : k_idx_score<false, true>;
+    q4d_launch(kernel, dim3(blocks, rows), 256, 0, st, qi, pos_n, ibase, n_base, itail, score, stride, compact, compact_pools);
 }
-void idx_select(const float* score, const int32_t* pos_n, int32_t* cells, int32_t* n_cells, cudaStream_t st, int rows) {
+void idx_select(float* score, const int32_t* pos_n, int max_pools, int32_t* cells, int32_t* n_cells, cudaStream_t st, int rows) {
+    if (max_pools > IDX_CLUSTER_POOLS) {
+        const int shards = idx_shards(max_pools), stride = idx_score_stride(max_pools);
+        const int candidates = shards * IDX_WINNERS;
+        float* winners = score + rows * stride;
+        int* ids = reinterpret_cast<int*>(winners + rows * candidates);
+        q4d_launch(k_idx_select_cluster<SelectStage::Shard>, dim3(shards * SelectCTAs, rows), SelectThreads, 0,
+                   st, score, pos_n, cells, n_cells, stride, winners, ids, candidates);
+        q4d_launch(k_idx_select_cluster<SelectStage::Merge>, dim3(SelectCTAs, rows), SelectThreads, 0,
+                   st, score, pos_n, cells, n_cells, stride, winners, ids, candidates);
+        return;
+    }
     static const bool old = [] { const char* e = std::getenv("Q4D_IDXSEL_OLD"); return e && e[0] == '1'; }();
-    if (old) { q4d_launch(rows > 1 ? k_idx_select<true> : k_idx_select<false>, dim3(1, rows), 1024, 0, st, score, pos_n, cells, n_cells); return; }
+    if (old && max_pools <= IDX_BITONIC_MAX) { q4d_launch(rows > 1 ? k_idx_select<true> : k_idx_select<false>, dim3(1, rows), 1024, 0, st, score, pos_n, cells, n_cells); return; }
     static const bool old2 = [] { const char* e = std::getenv("Q4D_IDXSEL_OLD2"); return e && e[0] == '1'; }();
     if (old2) {
         q4d_launch(rows > 1 ? k_idx_select_rs<true> : k_idx_select_rs<false>, dim3(1, rows), 1024, 0,
                    st, score, pos_n, cells, n_cells);
         return;
     }
-    q4d_launch(k_idx_select_cluster, dim3(SelectCTAs, rows), SelectThreads, 0, st, score, pos_n, cells, n_cells);
+    q4d_launch(k_idx_select_cluster<SelectStage::Direct>, dim3(SelectCTAs, rows), SelectThreads, 0,
+               st, score, pos_n, cells, n_cells, 0, static_cast<float*>(nullptr), static_cast<int*>(nullptr), 0);
 }
 
 }  // namespace q4d
