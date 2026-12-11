@@ -1427,9 +1427,12 @@ __device__ __forceinline__ void expert_stripe(const Gemv2Args& j, int stripe, in
 }
 
 // Q5_K down keeps 12 activation registers per token live across tile iterations.
+#ifndef Q4D_EXPERT_DOWN_MINB
+#define Q4D_EXPERT_DOWN_MINB 3   // T=2..4 v3 down：4 块 / SM（64 寄存器）溢出 16–72 B；原来只有 T=4 Q5 用 3
+#endif
 template <int T, bool DOWN, int KT, bool V3 = false, bool PIPE = false>
 __global__ void __launch_bounds__(PIPE ? 32 * EXPERT_PIPE_WARPS : 256,
-                                 PIPE ? (DOWN ? 5 : 4) : (V3 && DOWN && KT == 5 && T == 4 ? 3 : 4))
+                                 PIPE ? (DOWN ? 5 : 4) : (V3 && DOWN && T >= 2 ? Q4D_EXPERT_DOWN_MINB : 4))
 k_expert_gemv(ExpertGemvPlan p, const Gemv2Args* jobs) {
     constexpr int WARPS = PIPE ? EXPERT_PIPE_WARPS : 8;
     constexpr int STAGES = PIPE ? EXPERT_PIPE_STAGES : 2;
