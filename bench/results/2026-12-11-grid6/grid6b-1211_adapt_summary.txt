@@ -1,0 +1,4 @@
+base adapt: code | 597.8 tok/s | 1727 tokens in 2.889 s | GPU == GREEDY 8/8 prose | 414.8 tok/s | 1947 tokens in 4.694 s | GPU == GREEDY 8/8 zh | 417.2 tok/s | 2048 tokens in 4.909 s | GPU == GREEDY 8/8 
+k48 adapt: code | 598.6 tok/s | 1727 tokens in 2.885 s | GPU == GREEDY 8/8 prose | 414.9 tok/s | 1947 tokens in 4.693 s | GPU == GREEDY 8/8 zh | 417.2 tok/s | 2048 tokens in 4.909 s | GPU == GREEDY 8/8 
+k64 adapt: code | 598.4 tok/s | 1727 tokens in 2.886 s | GPU == GREEDY 8/8 prose | 414.7 tok/s | 1947 tokens in 4.695 s | GPU == GREEDY 8/8 zh | 417.3 tok/s | 2048 tokens in 4.908 s | GPU == GREEDY 8/8 
+k96 adapt: code | 598.4 tok/s | 1727 tokens in 2.886 s | GPU == GREEDY 8/8 prose | 414.7 tok/s | 1947 tokens in 4.695 s | GPU == GREEDY 8/8 zh | 417.2 tok/s | 2048 tokens in 4.909 s | GPU == GREEDY 8/8 

@@ -1,0 +1,4 @@
+c96_k24 rc=0 | 421.8 tok/s tokens/cycle 2.35  | (GPU == GREEDY)
+c96_k96 rc=0 | 420.9 tok/s tokens/cycle 2.35  | (GPU == GREEDY)
+L256_k24 rc=0 | 388.4 tok/s tokens/cycle 2.44  | (GPU == GREEDY)
+L256_k96 rc=0 | 387.7 tok/s tokens/cycle 2.44  | (GPU == GREEDY)
