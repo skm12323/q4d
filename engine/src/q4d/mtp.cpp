@@ -70,11 +70,13 @@ Mtp::Mtp(const ModelW& w, int max_ctx) : w_(w), m_(w.mtp), max_ctx_(max_ctx) {
         m_.head_down = hc_to_q8_0(m_.head_down); m_.head_up = hc_to_q8_0(m_.head_up);
     }
     Q4D_CK(cudaStreamCreateWithFlags(&st_, cudaStreamNonBlocking));
-    // > 128K 上下文（或 Q4D_MTP_KV_HOST=1）：MTP 的 K/V 放 pinned 主机内存，kernel 经 UVA 读写（每步只读选中的 2048 个 cell）；
+    // > 约 600K 上下文（或 Q4D_MTP_KV_HOST=1）：MTP 的 K/V 放 pinned 主机内存，kernel 经 UVA 读写（每步只读选中的 2048 个 cell）；
     // 索引器缓存（每 cell 512 B，打分要读全部池化键）仍在显存。Q4D_MTP_KV_HOST=0 强制显存。
     {
         const char* e = std::getenv("Q4D_MTP_KV_HOST");
-        const bool host = e ? e[0] == '1' : max_ctx > IDX_SMALL_POOLS * KPOOL;
+        // 12-11 实测：269K 时 MTP K/V 放主机比放显存慢 4.6%（每个草稿步跨 PCIe 读 2048 个 cell）；放显存每 token 2 KiB，
+        // 512K 约 1 GiB 还放得下且不挤掉深验证，1M（约 1.8 GiB）才放主机
+        const bool host = e ? e[0] == '1' : max_ctx > 600000;
         if (host) {
             Q4D_CK(cudaMallocHost(&kv_k_, (size_t) max_ctx * 512 * 2)); Q4D_CK(cudaMallocHost(&kv_v_, (size_t) max_ctx * 512 * 2));
             std::fprintf(stderr, "q4d: MTP K/V in host memory (%.0f MiB)\n", (double) max_ctx * 2048 / (1 << 20));
