@@ -1,5 +1,7 @@
 # M4 路线（2026-12-06 定稿；依据 Claude 与 Codex 两份独立分析）
 
+> 历史文档（只作记录，数字与计划已过时）；当前状态见仓库根目录 README.md 与 docs/TODO.md。
+
 - 分析原文：`docs/proposals/ROADMAP-2026-12-06-claude.md`（含无 PDL 的 T=1 / T=3 剖析）、`docs/attempts/roadmap-sol.md`（Codex sol）。
 - 量化：**保留 UD-Q4_K_XL**（`docs/research/NVFP4-VS-Q4KXL-QUALITY.md`）。
 - 目标（同口径三提示，对标 Strata 主线 456.2 / 336.8 / 336.0）：**代码 ≥ 460、英文 ≥ 340、中文 ≥ 340**，全程投机输出 == 贪心。

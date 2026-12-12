@@ -1,5 +1,7 @@
 # 计划
 
+> 历史文档（只作记录，数字与计划已过时）；当前状态见仓库根目录 README.md 与 docs/TODO.md。
+
 ## 阶段 0：环境与基线（约 2–3 天）
 - 服务器初始化：内存用 cgroup 卡到 64GB（见 WORKFLOW.md）、驱动/CUDA 13.x、编译工具链、Nsight Systems/Compute、数据盘挂载与备份。
 - 下载 Unsloth `Qwen4-35B-A3B-GGUF`（UD-Q4_K_XL、UD-IQ3_XXS）与官方 FP8 权重（作数值参考）。

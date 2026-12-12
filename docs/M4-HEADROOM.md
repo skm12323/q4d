@@ -1,5 +1,7 @@
 # P1 之后的优化空间与方向（2026-12-06）
 
+> 历史文档（只作记录，数字与计划已过时）；当前状态见仓库根目录 README.md 与 docs/TODO.md。
+
 依据：
 - P1 main 的无 PDL nsys 剖析，按 CUDA graph 发射分组（`tools/nsys_graph_breakdown.py`）。无 PDL 的验证耗时与循环内实测基本一致（T=2：4.97 对 4.92 ms），所以下面的数字可以直接对应循环内时间。
 - 用微调后的 MTP 跑的 `bench/m4_suite.sh`。
