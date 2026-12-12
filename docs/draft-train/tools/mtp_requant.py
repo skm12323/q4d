@@ -12,7 +12,8 @@ usage: mtp_requant.py <trained.pt> <src shard1.gguf> --deq-out <requantized-dequ
 import argparse, ctypes, os, sys, time
 import numpy as np, gguf, torch
 
-LIB = os.path.expanduser("~/draft-study/llama.cpp-tap/build/bin/libggml-base.so")
+# libggml-base.so of a llama.cpp build; override with GGML_BASE_LIB
+LIB = os.environ.get("GGML_BASE_LIB", os.path.expanduser("~/draft-study/llama.cpp-tap/build/bin/libggml-base.so"))
 GGML_TYPE = {"F32": 0, "Q5_K": 13, "Q6_K": 14, "Q8_0": 8, "BF16": 30, "Q4_K": 12}
 
 

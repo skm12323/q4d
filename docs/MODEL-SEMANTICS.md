@@ -1,6 +1,8 @@
 # Qwen4-35B-A3B（qwen4exp）decode 语义（T=1）
 
-依据：llama.cpp `dd6b0fad`，`src/models/qwen4exp.cpp`、`delta-net-base.cpp`、`llama-memory-hybrid-idx.cpp`，以及 ggml CPU 参考实现（副本在 `docs/ref/llama/`）。自研引擎逐算子对齐的就是这里写的东西；有歧义的地方以 llama.cpp 的中间张量转储为准（名字写在【】里，就是 `cb()` 的名字）。
+依据：llama.cpp `dd6b0fad`（引擎现在构建在 `4f96610ea` + `engine/patches/` 上；两者之间 `qwen4exp.cpp` 只改了 MTP 的 `hnorm`，见下面的注），`src/models/qwen4exp.cpp`、`delta-net-base.cpp`、`llama-memory-hybrid-idx.cpp`，以及 ggml CPU 参考实现（副本在 `docs/ref/llama/`）。自研引擎逐算子对齐的就是这里写的东西；有歧义的地方以 llama.cpp 的中间张量转储为准（名字写在【】里，就是 `cb()` 的名字）。
+
+> **注（12-12 公开前复核）**：`4f96610ea` 把 MTP 输入的 `nextn.hnorm` 从“每路 HC 流各自 RMS”（`[n_embd, hc]`，dd6b0fad）改成“对整个 hc·n_embd 残差做一次 RMS”（`[hc_dim]`，提交注释说这与参考 MTP 一致）。本引擎的 `k_mtp_input`（`kernels.cu`）和 `docs/draft-train` 的微调都还按每路 RMS 做。只影响草稿质量，不影响输出（输出只由验证前向决定）；微调权重是按每路语义训的，所以 `mtp-n2a` 不受影响，但原版 MTP 层在本引擎里的接受率可能偏低。
 
 ## 超参数（GGUF）
 | | |

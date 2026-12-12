@@ -138,7 +138,7 @@ __device__ __forceinline__ float row_dot_float(const uint8_t* row, WType t, int 
         }
         break;
     case WType::F16: for (int i = lane + 32 * part; i < n; i += 32 * nparts) s += h2f(((const uint16_t*) row)[i]) * x[i]; break;
-    default: break;
+    default: break;   // 不支持的类型返回 0；load_model_views 加载时已拒绝 F32/F16/BF16/Q8_0/Q4_K/Q5_K/Q6_K 以外的类型
     }
     return s;
 }

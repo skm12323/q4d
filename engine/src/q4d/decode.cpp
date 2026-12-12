@@ -15,7 +15,8 @@
 #include <unordered_map>
 #include <functional>
 #include <vector>
-// 只为读 KV 的私有 layers；固定 llama.cpp commit dd6b0fad
+// 只为读 KV 的私有 layers。依赖 llama.cpp 内部头文件的私有成员布局：
+// 只在 4f96610ea + engine/patches/*.patch 上编译和测试过（语义最初对照的是 dd6b0fad），换版本需重新核对。
 #define private public
 #include "llama.h"
 #include "llama-context.h"

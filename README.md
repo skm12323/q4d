@@ -2,20 +2,29 @@
 
 针对 Qwen4-35B-A3B（UD-Q4_K_XL GGUF）在单张 RTX 5090（sm_120，32 GB）上的单路解码做极限优化。llama.cpp 负责加载与预填充，并作为数值参考；解码路径（投机起草、验证、提交）全部由自研 CUDA 引擎在 GPU 上完成。
 
-**硬约束：贪心输出与 llama.cpp 逐步解码逐位一致。** 每次改动都要通过 `Q4D_VERIFY_CHECK=1`（T = 1..13 的 logits、隐藏状态、所有前缀提交逐位对拍），端到端要求 GPU == GREEDY 与 SPEC == GREEDY。
+**硬约束：投机解码的输出与本引擎自身的单步（T = 1）贪心解码逐位一致。** 每次改动都要通过 `Q4D_VERIFY_CHECK=1`（T = 1..13 的验证前向与单步前向的 logits、隐藏状态、所有前缀提交逐位对拍），端到端要求 GPU == GREEDY 与 SPEC == GREEDY（两者都和引擎单步贪心比）。
+
+本引擎的单步解码与 llama.cpp 的单步解码数值接近，但**不保证逐位一致**：两边的 kernel 实现不同（例如累加次序），长生成里会在几十个 token 后出现分叉（实测 KL 0.003–0.044、top-1 一致率 90–99%，见 [docs/M4-LONGCTX.md](docs/M4-LONGCTX.md)）。`Q4D_LLAMA_REF=1` 可以额外打印与 llama.cpp 贪心的 token 对比。
 
 ## 现状（2026-12-12，标签 `m5-checkpoint-2026-12-12`）
 
 单路解码 tok/s，贪心、关思考，不含预填充（详见 [bench/BASELINES.md](bench/BASELINES.md)）：
 
-| 负载 | 本引擎 | Strata 7db50583b 最佳档 | llama-server（12-04） |
+| 负载 | 本引擎 | Strata 7db50583b（每列取最佳档） | llama-server（12-04） |
 |---|---|---|---|
-| 原 24 条：代码 / 英文 / 中文 | **671 / 427 / 435** | 671 / 432 / 320 | 197 / 151 / —（标准 3 条提示，MTP 深度 2） |
+| 原 24 条：代码 / 英文 / 中文 | 671 / 427 / **435** | 671 / 432 / 349 | 197 / 151 / —（标准 3 条提示，MTP 深度 2） |
 | 编码智能体（n=1024）：改代码 / 复述 / 多轮 | **1341 / 1033 / 1176** | 916 / 859 / 868 | — |
 | 不投机单步（T=1） | ~295（3.39 ms/步） | ~303 | 173 |
 
-- 长上下文：96K 预填充 17 s、解码 413；269K 370；468K 391；936K 预填充 5.3 分钟、解码 343（主机 KV + GPU 热区缓存，全部逐位一致）。
-- Strata 的输出与 llama.cpp 不逐位一致（BF16 张量、张量核 int8 验证）；本引擎逐位一致。
+- 长上下文：96K 预填充 17 s、解码 413；269K 370；468K 391；936K 预填充 5.3 分钟、解码 343（主机 KV + GPU 热区缓存，投机输出与引擎单步贪心全部逐位一致）。
+- 两边的输出都不和 llama.cpp 逐位一致：Strata 用 BF16 张量和张量核 int8 验证；本引擎与自身单步贪心逐位一致，与 llama.cpp 只是数值接近（见上）。
+
+**这些数字怎么读：**
+- 本引擎的数字用的是**微调过的 MTP 草稿层**（N2a，见下文“运行要求”）和英文草稿子词表 `engine/data/sub64k_p1.i32`。用原版 GGUF 自带 MTP 层的 m5 数字还没有测；`docs/TODO.md` 里 12-09、12-10 的旧版本对比显示，草稿层不同，原 24 条代码类可以差 10% 以上。
+- 计时口径不同：Strata 取服务端 timings，本引擎取 GPU 循环内计时，都不含预填充。每条提示只跑一遍（12-12 一天内 N2a 与上一版对比跑过三遍，结果一致）。
+- 两边生成的文本不同，所以每类的总 token 数也不同（例如原 24 条代码类：本引擎 1727 token、Strata 1616 token），tok/s 是“各自总 token / 各自总时间”。
+- Strata 一列是每列各自的最佳档（代码、英文来自 `draftvocab` / `dv_arch`，中文来自 `base`），不是同一个配置；各档完整数字见 [bench/BASELINES.md](bench/BASELINES.md)。
+- 智能体提示由 `bench/make_agent_prompts.py` 在运行时从 llama.cpp 和本仓库源文件切出来，没有提交到仓库；换了源码版本，提示内容就会变。
 
 ## 架构概览
 
@@ -31,16 +40,27 @@
   所有多行版本都保持每个输出的累加次序与单步相同（例如 `warp_sum_multirow` 转置蝶形归约）。
 - **长上下文**：KV 放 pinned 主机内存（`LLAMA_KV_HOST`），引擎经 UVA 读并在 GPU 维护每层 8192 池的热区缓存（`kv_cache.cu`）；索引器容量 1M（`IDX_MAX_POOLS = 262144`）、大池数快速选块；MTP K/V 在 600K 以内放显存。
 
+## 运行要求
+
+- GPU：RTX 5090（sm_120，32 GB）。kernel 只为 `sm_120a` 编译，其他卡不能运行。
+- 主机内存：约 64 GB。PLE 表（约 11.5 GB）常驻 pinned 主机内存；长上下文时 KV 也放在主机内存（1M 上下文需要更多）。
+- CUDA 13.0（开发机用 `/usr/local/cuda-13.0`），CMake + Ninja，Linux。
+- 模型：Unsloth 发布的 `Qwen4-35B-A3B` `UD-Q4_K_XL` GGUF（两个分片）。引擎按这个量化方案写死了张量类型（例如 `token_embd` 和 PLE 表必须是 IQ4_NL），加载时会检查张量类型和主要形状（专家、词表、嵌入），不符合就报错退出；其他量化（包括同一模型的其他 GGUF）不受支持。
+- 草稿模型：默认路径 `~/models/mtp-n2a` 是上述 GGUF 分片 1 的副本，只有 MTP 层（`blk.40`）被替换：先换成 Qwen 12-07 更新的官方 MTP 层（HF 修订 e45bb952，重新量化成 Q5_K），再在它上面做了两轮微调（N1 → N2a），重新量化到原类型后原位覆盖，其余张量不变。微调权重本仓库没有发布；没有它时，把 `M` 指向原版分片 1 也能运行，只是草稿接受率更低（12-10 的对比见 `docs/TODO.md`）。微调流程见 `docs/draft-train/`。
+
 ## 构建与运行（服务器）
 
 ```bash
 # llama.cpp：基线 4f96610ea（2026-12-06 主线）上依次 git am engine/patches/*.patch，然后正常编译到 ~/src/llama.cpp/build
+#   （需要 -DGGML_CUDA=ON，引擎会链接 build/bin 下的 libllama / libggml*）
 cmake -S engine -B engine/build -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DLLAMA_DIR=$HOME/src/llama.cpp -DCMAKE_CUDA_ARCHITECTURES=120a -DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.0/bin/nvcc
 cmake --build engine/build --target q4d_spec -j 10
 
 M=~/models/mtp-n2a/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf
 # q4d_spec <shard1> <生成 token 数> <MTP 最大深度> "<提示>" | @<提示文件>
+# q4d_spec 是研究与基准用的命令行工具，不是服务端：一次只跑一条提示，提示模板固定为
+# 单轮 user + 关思考（<think></think>），不支持多轮对话、采样或流式输出。
 Q4D_SUBVOCAB=engine/data/sub64k_p1.i32 engine/build/q4d_spec $M 256 5 "Write a Python function ..."
 Q4D_VERIFY_CHECK=1 engine/build/q4d_spec $M 64 5 @/tmp/agentp/agent_edit_0.txt   # 逐位对拍
 Q4D_VERIFY_BENCH=30 engine/build/q4d_spec $M 64 5 "..."                        # T=1..13 固定窗口验证耗时
@@ -74,3 +94,7 @@ Q4D_VERIFY_BENCH=30 engine/build/q4d_spec $M 64 5 "..."                        #
 - `docs/`：待办、任务说明、记录
 - `scripts/`：远程执行（`qssh.sh`）、双实现（`codex_attempt.sh`）、备份、服务器测试工具（`scripts/server/`）
 - `tools/`：分析与回放脚本
+
+## 许可证
+
+本仓库的代码与文档采用 [MIT License](LICENSE)。仓库中包含的 llama.cpp / ggml 源码摘录与补丁、Strata 文档副本，以及与 Qwen4-35B-A3B 模型相关的文件，各自保留原许可证，见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。本仓库不包含模型权重。

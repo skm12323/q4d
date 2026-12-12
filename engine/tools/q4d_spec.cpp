@@ -154,7 +154,14 @@ static void bench_verify(q4d::Decoder& dec, llama_context* ctx, const std::vecto
 }
 
 int main(int argc, char** argv) {
-    if (argc < 2) return 1;
+    if (argc < 2) {
+        std::fprintf(stderr,
+                     "usage: %s <model shard 1 .gguf> [n_gen=256] [mtp_depth=5] [\"prompt\" | @prompt_file]\n"
+                     "  research / benchmark tool: one single-turn prompt, greedy, thinking off (fixed chat template).\n"
+                     "  env switches are listed in README.md (e.g. Q4D_VERIFY_CHECK=1, Q4D_LLAMA_REF=1, Q4D_SUBVOCAB=...).\n",
+                     argv[0]);
+        return 1;
+    }
     const int n_gen = argc > 2 ? std::atoi(argv[2]) : 256;
     int D = argc > 3 ? std::atoi(argv[3]) : 5;   // MTP 最大草稿深度（12-10：5 比 3 智能体复述 / 多轮 +4–5%，代码 +3%；自适应深度逐轮决定实际深度）
     std::string user = argc > 4 ? argv[4] : "Write a calm paragraph about a harbour town at dusk.";
@@ -425,8 +432,9 @@ int main(int argc, char** argv) {
         llama_batch b2 = llama_batch_init(1, 0, 1);
         for (int i = 0; i < K && i < (int) ref.size(); ++i) {
             b2.n_tokens = 1; b2.token[0] = ref[i]; b2.pos[0] = N + i; b2.n_seq_id[0] = 1; b2.seq_id[0][0] = 0; b2.logits[0] = 1;
-            llama_decode(ctx, b2);
+            if (llama_decode(ctx, b2) != 0) { std::fprintf(stderr, "llama decode failed\n"); llama_batch_free(b2); return 1; }
         }
+        llama_batch_free(b2);
         std::copy(llama_get_logits_ith(ctx, 0), llama_get_logits_ith(ctx, 0) + q4d::N_VOCAB, ll.begin());
         llama_memory_seq_rm(llama_get_memory(ctx), 0, N, -1);   // 还原 llama 缓存到提示末尾
         auto top = [&](const std::vector<float>& v) { std::vector<int> id(v.size()); for (size_t i = 0; i < id.size(); ++i) id[i] = (int) i;
@@ -471,6 +479,7 @@ int main(int argc, char** argv) {
             kls.push_back(kl); agree += ae == al;
             gap_sum += std::exp(ll[al] - ml - zl) - std::exp(ll[ae] - ml - zl);   // 引擎选错时在 llama 分布下损失的概率
         }
+        llama_batch_free(b3);
         std::vector<double> sk = kls; std::sort(sk.begin(), sk.end());
         double mean = 0; for (double v : kls) mean += v; mean /= kls.empty() ? 1 : kls.size();
         std::printf("kl sweep: N=%d positions %zu | KL mean %.3e median %.3e p90 %.3e | top-1 agree %.1f%% | mean prob gap %.4f\n",
@@ -491,6 +500,7 @@ int main(int argc, char** argv) {
             int best = 0; for (int t = 1; t < q4d::N_VOCAB; ++t) if (l[t] > l[best]) best = t;
             y = best;
         }
+        llama_batch_free(b1);
         size_t ls = 0; while (ls < ref.size() && ls < lref.size() && ref[ls] == lref[ls]) ++ls;
         std::printf("llama.cpp reference: identical prefix %zu / %zu %s\n", ls, std::min(ref.size(), lref.size()),
                     ls == std::min(ref.size(), lref.size()) ? "(ENGINE == LLAMA)" : "(ENGINE != LLAMA)");

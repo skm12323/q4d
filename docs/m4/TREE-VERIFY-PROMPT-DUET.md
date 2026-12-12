@@ -1,4 +1,4 @@
-请阅读 GitHub 私有仓库 skm12323/Qwen（main 分支）里的 `docs/m4/TREE-VERIFY-TASK.md`，按其中的要求完成 #2 树形验证任务。
+请阅读 GitHub 仓库 skm12323/Qwen（main 分支）里的 `docs/m4/TREE-VERIFY-TASK.md`，按其中的要求完成 #2 树形验证任务。
 
 补充说明：
 - 你无法访问 GPU 服务器，只写代码和文档；编译、逐位对拍、计时由维护者在 RTX 5090 上完成。
