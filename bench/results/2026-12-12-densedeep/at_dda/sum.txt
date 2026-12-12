@@ -1,0 +1,6 @@
+== both (X=1): verify T=1..13: logits, hidden states and all prefix commits match step bitwise
+T1=3388.3 T2=3986.3 T3=4985.9 T4=5701.2 T5=4959.4 T6=5447.4 T7=5912.3 T8=6229.0 T9=6940.6 T10=7269.3 T11=7695.1 T12=7939.6 T13=8547.1 
+== dense_only (Q4D_ROUTER_DEEP4=0): verify T=1..13: logits, hidden states and all prefix commits match step bitwise
+T1=3389.0 T2=3985.2 T3=4987.8 T4=5695.7 T5=5083.0 T6=5580.8 T7=6079.5 T8=6386.5 T9=7128.0 T10=7466.3 T11=7902.9 T12=8131.2 T13=8789.2 
+== router_only (Q4D_DENSE_DEEP=0): verify T=1..13: logits, hidden states and all prefix commits match step bitwise
+T1=3389.3 T2=3985.5 T3=4988.9 T4=5695.7 T5=5474.2 T6=5974.3 T7=6583.0 T8=7006.8 T9=7741.2 T10=8301.1 T11=8813.4 T12=9127.0 T13=9778.2 

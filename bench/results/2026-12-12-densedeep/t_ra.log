@@ -1,0 +1,24 @@
+== ra (X=1): verify T=1..13: logits, hidden states and all prefix commits match step bitwise
+T1=3387.3 T2=3973.3 T3=4978.6 T4=5695.5 T5=5455.8 T6=5925.6 T7=6488.1 T8=6887.5 T9=7495.5 T10=7914.4 T11=8467.4 T12=8730.7 T13=9376.6 
+verify T=1..13: logits, hidden states and all prefix commits match step bitwise
+verify T=1..13: logits, hidden states and all prefix commits match step bitwise
+verify T=1..13: logits, hidden states and all prefix commits match step bitwise
+prompt Write a Python function that p
+qa-exp_dense-deep-claude
+1:3361.8 2:3926.8 3:4830.1 4:5548.1 5:5339.4 6:5804.2 7:6254.9 8:6745.2 9:7240.9 10:7625.0 11:8150.1 12:8419.3 13:9123.1 
+qa-exp_router-argmax
+1:3361.4 2:3925.0 3:4829.2 4:5548.9 5:5311.1 6:5769.1 7:6204.5 8:6665.7 9:7138.6 10:7525.7 11:8036.3 12:8301.4 13:8977.7 
+qa-exp_dense-deep-claude
+1:3360.9 2:3926.2 3:4829.0 4:5547.9 5:5341.3 6:5806.3 7:6254.5 8:6729.8 9:7236.6 10:7612.5 11:8137.4 12:8408.0 13:9111.4 
+qa-exp_router-argmax
+1:3362.2 2:3926.0 3:4829.0 4:5537.3 5:5309.4 6:5765.1 7:6203.5 8:6665.7 9:7138.9 10:7521.0 11:8035.7 12:8303.8 13:8984.8 
+prompt @/tmp/agentp/agent_edit_0.txt
+qa-exp_dense-deep-claude
+1:3388.4 2:3984.4 3:4987.8 4:5702.9 5:5488.8 6:5971.2 7:6549.0 8:6950.6 9:7586.8 10:8011.8 11:8571.0 12:8842.1 13:9509.8 
+qa-exp_router-argmax
+1:3390.3 2:3986.2 3:4980.5 4:5695.7 5:5457.6 6:5927.7 7:6498.3 8:6892.7 9:7497.5 10:7920.3 11:8470.7 12:8734.6 13:9390.9 
+qa-exp_dense-deep-claude
+1:3388.4 2:3984.7 3:4988.9 4:5696.6 5:5487.6 6:5965.6 7:6547.2 8:6954.4 9:7588.8 10:8009.5 11:8569.8 12:8832.9 13:9503.8 
+qa-exp_router-argmax
+1:3390.4 2:3984.6 3:4987.9 4:5697.7 5:5456.9 6:5925.6 7:6497.7 8:6898.0 9:7503.7 10:7926.5 11:8485.0 12:8746.9 13:9395.2 
+done

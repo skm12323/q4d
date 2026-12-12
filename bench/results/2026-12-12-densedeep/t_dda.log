@@ -1,0 +1,31 @@
+== both (X=1): verify T=1..13: logits, hidden states and all prefix commits match step bitwise
+T1=3388.3 T2=3986.3 T3=4985.9 T4=5701.2 T5=4959.4 T6=5447.4 T7=5912.3 T8=6229.0 T9=6940.6 T10=7269.3 T11=7695.1 T12=7939.6 T13=8547.1 
+== dense_only (Q4D_ROUTER_DEEP4=0): verify T=1..13: logits, hidden states and all prefix commits match step bitwise
+T1=3389.0 T2=3985.2 T3=4987.8 T4=5695.7 T5=5083.0 T6=5580.8 T7=6079.5 T8=6386.5 T9=7128.0 T10=7466.3 T11=7902.9 T12=8131.2 T13=8789.2 
+== router_only (Q4D_DENSE_DEEP=0): verify T=1..13: logits, hidden states and all prefix commits match step bitwise
+T1=3389.3 T2=3985.5 T3=4988.9 T4=5695.7 T5=5474.2 T6=5974.3 T7=6583.0 T8=7006.8 T9=7741.2 T10=8301.1 T11=8813.4 T12=9127.0 T13=9778.2 
+ptxas warning : Value of threads per SM for entry _ZN3q4d39_GLOBAL__N__f323f24b_7_gemv_cu_35bb76967k_gemv2ILi1EEEvNS_9Gemv2ArgsEPKS2_i is out of range. .minnctapersm will be ignored
+[13/14] Linking CXX static library libq4d.a
+[14/14] Linking CXX executable q4d_spec
+verify T=1..13: logits, hidden states and all prefix commits match step bitwise
+verify T=1..13: logits, hidden states and all prefix commits match step bitwise
+verify T=1..13: logits, hidden states and all prefix commits match step bitwise
+prompt Write a Python function that p
+qa-exp_router-argmax
+1:3363.8 2:3928.1 3:4829.2 4:5548.0 5:5308.6 6:5769.0 7:6202.3 8:6666.1 9:7140.1 10:7529.4 11:8043.6 12:8314.8 13:9001.1 
+qa-attempt_densedeep-astra
+1:3364.8 2:3933.1 3:4829.3 4:5544.0 5:4813.1 6:5275.1 7:5627.8 8:6007.5 9:6585.3 10:6882.5 11:7263.0 12:7503.8 13:8153.4 
+qa-exp_router-argmax
+1:3362.8 2:3928.3 3:4826.2 4:5543.2 5:5312.5 6:5771.0 7:6206.7 8:6666.1 9:7141.0 10:7526.6 11:8040.2 12:8313.9 13:8988.6 
+qa-attempt_densedeep-astra
+1:3363.7 2:3925.9 3:4829.0 4:5548.0 5:4811.6 6:5275.6 7:5627.4 8:6004.5 9:6576.9 10:6877.3 11:7262.0 12:7503.7 13:8148.6 
+prompt @/tmp/agentp/agent_edit_0.txt
+qa-exp_router-argmax
+1:3392.0 2:3985.4 3:4988.9 4:5698.4 5:5458.8 6:5931.1 7:6497.1 8:6897.8 9:7507.1 10:7928.3 11:8483.7 12:8759.7 13:9408.1 
+qa-attempt_densedeep-astra
+1:3392.4 2:3984.9 3:4984.6 4:5696.6 5:4953.1 6:5439.5 7:5910.1 8:6224.8 9:6942.4 10:7269.0 11:7705.8 12:7949.8 13:8553.3 
+qa-exp_router-argmax
+1:3397.4 2:3984.8 3:4980.8 4:5695.6 5:5457.0 6:5929.6 7:6498.2 8:6900.8 9:7507.9 10:7925.2 11:8491.7 12:8752.1 13:9403.6 
+qa-attempt_densedeep-astra
+1:3389.0 2:3984.5 3:4988.6 4:5698.5 5:4955.8 6:5440.5 7:5910.7 8:6234.3 9:6943.5 10:7274.2 11:7707.5 12:7947.2 13:8555.5 
+done
