@@ -1,0 +1,19 @@
+chunk 1 total 5662
+  n=1 mean 1.4 us void q4d::<unnamed>::k_hc_init_ss< grid 32x6 blk 256 smem 0
+  n=80 mean 7.9 us void q4d::gemv_hc_split_rows2< grid 130x4 blk 384 smem 0
+  n=81 mean 9.3 us void q4d::<unnamed>::k_hc_up_mix_deep< grid 64x3 blk 512 smem 0
+  n=80 mean 1.7 us void q4d::<unnamed>::k_hc_combine_ss< grid 32x6 blk 256 smem 0
+  n=1 mean 7.7 us void q4d::gemv_hc_split_rows2< grid 128x4 blk 384 smem 0
+chunk 6 total 5232
+  n=1 mean 1.3 us void q4d::<unnamed>::k_hc_init_ss< grid 32x5 blk 256 smem 0
+  n=80 mean 6.6 us void q4d::gemv_hc_split_rows2< grid 130x4 blk 320 smem 0
+  n=81 mean 8.8 us void q4d::<unnamed>::k_hc_up_mix_deep< grid 64x3 blk 512 smem 0
+  n=80 mean 1.6 us void q4d::<unnamed>::k_hc_combine_ss< grid 32x5 blk 256 smem 0
+  n=1 mean 6.4 us void q4d::gemv_hc_split_rows2< grid 128x4 blk 320 smem 0
+chunk 12 total 7409
+  n=1 mean 1.2 us void q4d::<unnamed>::k_hc_init_ss< grid 32x11 blk 256 smem 0
+  n=80 mean 12.4 us void q4d::gemv_hc_split_rows< grid 130x4 blk 352 smem 0
+  n=81 mean 11.2 us void q4d::<unnamed>::k_hc_up_mix_deep< grid 64x4 blk 512 smem 0
+  n=80 mean 1.9 us void q4d::<unnamed>::k_hc_combine_ss< grid 32x11 blk 256 smem 0
+  n=1 mean 12.1 us void q4d::gemv_hc_split_rows< grid 128x4 blk 352 smem 0
+done

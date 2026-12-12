@@ -1,0 +1,18 @@
+== def (X=1): verify T=1..13: logits, hidden states and all prefix commits match step bitwise
+T1=3388.4 T2=3975.3 T3=4976.5 T4=5683.0 T5=4841.4 T6=5316.9 T7=5765.7 T8=6095.6 T9=6711.3 T10=7108.6 T11=7474.2 T12=7705.7 T13=8334.9 
+== r2 (Q4D_HCS_R=2): verify T=1..13: logits, hidden states and all prefix commits match step bitwise
+T1=3388.3 T2=3974.1 T3=4977.4 T4=5694.6 T5=4990.0 T6=5348.9 T7=5831.6 T8=6234.4 T9=6720.8 T10=7110.8 T11=7488.7 T12=7713.9 T13=8347.1 
+== r4 (Q4D_HCS_R=4): verify T=1..13: logits, hidden states and all prefix commits match step bitwise
+T1=3387.0 T2=3984.2 T3=4988.5 T4=5696.4 T5=4972.9 T6=5490.8 T7=5951.5 T8=6250.8 T9=7029.8 T10=7300.8 T11=7916.8 T12=8290.3 T13=8603.3 
+== r8 (Q4D_HCS_R=8): verify T=1..13: logits, hidden states and all prefix commits match step bitwise
+T1=3388.4 T2=3984.4 T3=4988.5 T4=5695.4 T5=5000.1 T6=5466.0 T7=6145.8 T8=6427.8 T9=7223.0 T10=7613.5 T11=8553.4 T12=8905.8 T13=9084.8 
+== r12 (Q4D_HCS_R=12): verify T=1..13: logits, hidden states and all prefix commits match step bitwise
+T1=3390.4 T2=3985.4 T3=4987.2 T4=5697.6 T5=4851.7 T6=5329.9 T7=5786.6 T8=6126.2 T9=6971.2 T10=7402.6 T11=7827.9 T12=8020.7 T13=8639.6 
+== r14 (Q4D_HCS_R=14): verify T=1..13: logits, hidden states and all prefix commits match step bitwise
+T1=3393.4 T2=3985.5 T3=4988.8 T4=5696.2 T5=4911.1 T6=5245.8 T7=5711.7 T8=6045.5 T9=6734.8 T10=7114.3 T11=7522.2 T12=7702.4 T13=8358.6 
+== tok2 (Q4D_UPMIX_TOK=2): verify T=1..13: logits, hidden states and all prefix commits match step bitwise
+T1=3390.7 T2=3984.4 T3=4983.2 T4=5695.2 T5=4852.5 T6=5329.0 T7=5786.7 T8=6125.6 T9=6773.6 T10=7149.3 T11=7667.5 T12=7908.2 T13=8543.4 
+== tok3 (Q4D_UPMIX_TOK=3): verify T=1..13: logits, hidden states and all prefix commits match step bitwise
+T1=3390.7 T2=3985.3 T3=4982.5 T4=5696.4 T5=4873.1 T6=5358.5 T7=5852.7 T8=6179.8 T9=6746.3 T10=7161.7 T11=7519.2 T12=7746.7 T13=8370.0 
+== tok4 (Q4D_UPMIX_TOK=4): verify T=1..13: logits, hidden states and all prefix commits match step bitwise
+T1=3389.4 T2=3986.2 T3=4978.7 T4=5698.1 T5=4951.0 T6=5421.3 T7=5914.1 T8=6240.2 T9=6776.7 T10=7220.0 T11=7575.5 T12=7804.4 T13=8412.1 

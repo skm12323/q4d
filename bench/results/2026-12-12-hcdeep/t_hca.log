@@ -1,0 +1,32 @@
+== d2 (X=1): verify T=1..13: logits, hidden states and all prefix commits match step bitwise
+T1=3388.5 T2=3975.0 T3=4977.7 T4=5684.2 T5=4861.0 T6=5268.5 T7=5669.8 T8=5943.0 T9=6616.5 T10=7055.3 T11=7375.4 T12=7480.0 T13=8177.3 
+== old (Q4D_HC_DEEP2=0): verify T=1..13: logits, hidden states and all prefix commits match step bitwise
+T1=3387.3 T2=3974.4 T3=4976.6 T4=5695.3 T5=4953.8 T6=5440.2 T7=5907.3 T8=6222.0 T9=6921.6 T10=7248.8 T11=7681.6 T12=7919.7 T13=8530.7 
+verify T=1..13: logits, hidden states and all prefix commits match step bitwise
+verify T=1..13: logits, hidden states and all prefix commits match step bitwise
+      1 REG:42	STACK:0
+      1 REG:45	STACK:0
+      1 REG:51	STACK:0
+      2 REG:56	STACK:0
+      1 REG:62	STACK:0
+      1 REG:63	STACK:0
+verify T=1..13: logits, hidden states and all prefix commits match step bitwise
+prompt Write a Python function that p
+qa-exp_hc-deep-claude
+1:3361.0 2:3924.0 3:4828.0 4:5547.8 5:4701.3 6:5071.7 7:5431.5 8:5823.8 9:6366.0 10:6718.9 11:7045.3 12:7284.1 13:7958.6 
+qa-attempt_hcdeep-astra
+1:3362.9 2:3924.5 3:4819.9 4:5548.6 5:4756.4 6:5126.2 7:5429.5 8:5731.5 9:6266.5 10:6704.4 11:6970.5 12:7064.8 13:7786.3 
+qa-exp_hc-deep-claude
+1:3364.0 2:3925.0 3:4828.7 4:5548.0 5:4706.4 6:5089.2 7:5438.9 8:5836.7 9:6378.1 10:6753.8 11:7072.1 12:7276.3 13:7964.0 
+qa-attempt_hcdeep-astra
+1:3361.6 2:3924.7 3:4829.0 4:5548.1 5:4755.4 6:5128.1 7:5430.4 8:5731.0 9:6265.6 10:6693.5 11:6966.4 12:7064.9 13:7785.2 
+prompt @/tmp/agentp/agent_edit_0.txt
+qa-exp_hc-deep-claude
+1:3386.3 2:3985.5 3:4984.7 4:5695.5 5:4852.0 6:5245.9 7:5711.9 8:6038.3 9:6721.4 10:7111.5 11:7488.8 12:7729.4 13:8352.6 
+qa-attempt_hcdeep-astra
+1:3387.3 2:3983.3 3:4988.9 4:5697.8 5:4871.8 6:5276.6 7:5688.0 8:5951.7 9:6618.0 10:7058.4 11:7380.7 12:7484.5 13:8187.1 
+qa-exp_hc-deep-claude
+1:3389.7 2:3984.7 3:4984.8 4:5696.7 5:4855.8 6:5246.5 7:5711.9 8:6032.6 9:6717.3 10:7113.8 11:7501.8 12:7727.9 13:8360.0 
+qa-attempt_hcdeep-astra
+1:3388.1 2:3985.3 3:4988.7 4:5695.5 5:4871.9 6:5276.4 7:5684.6 8:5950.4 9:6621.1 10:7055.2 11:7373.8 12:7480.2 13:8188.6 
+done

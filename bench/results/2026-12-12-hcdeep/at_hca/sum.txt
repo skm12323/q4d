@@ -1,0 +1,4 @@
+== d2 (X=1): verify T=1..13: logits, hidden states and all prefix commits match step bitwise
+T1=3388.5 T2=3975.0 T3=4977.7 T4=5684.2 T5=4861.0 T6=5268.5 T7=5669.8 T8=5943.0 T9=6616.5 T10=7055.3 T11=7375.4 T12=7480.0 T13=8177.3 
+== old (Q4D_HC_DEEP2=0): verify T=1..13: logits, hidden states and all prefix commits match step bitwise
+T1=3387.3 T2=3974.4 T3=4976.6 T4=5695.3 T5=4953.8 T6=5440.2 T7=5907.3 T8=6222.0 T9=6921.6 T10=7248.8 T11=7681.6 T12=7919.7 T13=8530.7 
