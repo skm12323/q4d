@@ -1,0 +1,177 @@
+{
+ "tag": "strata-main-7db50583b-UD-Q4_K_XL-base-agent",
+ "n": 1024,
+ "results": {
+  "agent_edit_0": {
+   "median_tps": 697.4,
+   "runs": [
+    697.4
+   ],
+   "ntok": 960
+  },
+  "agent_edit_1": {
+   "median_tps": 884.7,
+   "runs": [
+    884.7
+   ],
+   "ntok": 1024
+  },
+  "agent_edit_2": {
+   "median_tps": 854.3,
+   "runs": [
+    854.3
+   ],
+   "ntok": 1024
+  },
+  "agent_edit_3": {
+   "median_tps": 877.4,
+   "runs": [
+    877.4
+   ],
+   "ntok": 1024
+  },
+  "agent_edit_4": {
+   "median_tps": 787.4,
+   "runs": [
+    787.4
+   ],
+   "ntok": 1024
+  },
+  "agent_edit_5": {
+   "median_tps": 822.1,
+   "runs": [
+    822.1
+   ],
+   "ntok": 918
+  },
+  "agent_edit_6": {
+   "median_tps": 877.8,
+   "runs": [
+    877.8
+   ],
+   "ntok": 1004
+  },
+  "agent_edit_7": {
+   "median_tps": 872.8,
+   "runs": [
+    872.8
+   ],
+   "ntok": 1024
+  },
+  "agent_multi_0": {
+   "median_tps": 788.5,
+   "runs": [
+    788.5
+   ],
+   "ntok": 1024
+  },
+  "agent_multi_1": {
+   "median_tps": 817.6,
+   "runs": [
+    817.6
+   ],
+   "ntok": 1024
+  },
+  "agent_multi_2": {
+   "median_tps": 880.9,
+   "runs": [
+    880.9
+   ],
+   "ntok": 1024
+  },
+  "agent_multi_3": {
+   "median_tps": 729.9,
+   "runs": [
+    729.9
+   ],
+   "ntok": 1024
+  },
+  "agent_multi_4": {
+   "median_tps": 833.5,
+   "runs": [
+    833.5
+   ],
+   "ntok": 1024
+  },
+  "agent_multi_5": {
+   "median_tps": 823.0,
+   "runs": [
+    823.0
+   ],
+   "ntok": 1024
+  },
+  "agent_multi_6": {
+   "median_tps": 832.7,
+   "runs": [
+    832.7
+   ],
+   "ntok": 998
+  },
+  "agent_multi_7": {
+   "median_tps": 760.6,
+   "runs": [
+    760.6
+   ],
+   "ntok": 986
+  },
+  "agent_quote_0": {
+   "median_tps": 906.8,
+   "runs": [
+    906.8
+   ],
+   "ntok": 1024
+  },
+  "agent_quote_1": {
+   "median_tps": 861.5,
+   "runs": [
+    861.5
+   ],
+   "ntok": 987
+  },
+  "agent_quote_2": {
+   "median_tps": 721.9,
+   "runs": [
+    721.9
+   ],
+   "ntok": 1024
+  },
+  "agent_quote_3": {
+   "median_tps": 840.9,
+   "runs": [
+    840.9
+   ],
+   "ntok": 1024
+  },
+  "agent_quote_4": {
+   "median_tps": 665.5,
+   "runs": [
+    665.5
+   ],
+   "ntok": 231
+  },
+  "agent_quote_5": {
+   "median_tps": 723.3,
+   "runs": [
+    723.3
+   ],
+   "ntok": 970
+  },
+  "agent_quote_6": {
+   "median_tps": 733.5,
+   "runs": [
+    733.5
+   ],
+   "ntok": 1024
+  },
+  "agent_quote_7": {
+   "median_tps": 734.1,
+   "runs": [
+    734.1
+   ],
+   "ntok": 1024
+  },
+  "agg_agent_edit": 830.6118712662961,
+  "agg_agent_multi": 806.018760429891,
+  "agg_agent_quote": 778.2516783318313
+ }
+}
