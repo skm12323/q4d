@@ -278,6 +278,8 @@ void Mtp::forward_head(const float* xw, const float* ss) {
         if (dev_mode_) copy_i32(dev_tok_out_, d_tok_, st_);
         else Q4D_CK(cudaMemcpyAsync(h_tok_, d_tok_, 4, cudaMemcpyDeviceToHost, st_));
     }
+    // 只统计（Q4D_TREE_SIM）：读同一份 logits，不写任何参与计算的缓冲
+    if (dev_mode_ && dev_top3_out_) top3_ids(d_logits_, n_head_, d_subids_, dev_top3_out_, st_);
 }
 
 void Mtp::forward(bool with_head) {

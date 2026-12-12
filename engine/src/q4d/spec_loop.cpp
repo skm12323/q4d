@@ -96,6 +96,16 @@ SpecLoop::SpecLoop(Decoder& dec, Mtp& mtp, const ModelW& w, int depth, int max_o
         d_stamps_ = dalloc<uint64_t>((size_t) LOG_CAP * NSTAMP); d_logp_ = dalloc<float>((size_t) LOG_CAP * (2 + D_));
         d_probs_ = dalloc<float>(rows); d_lcyc_ = dalloc<int32_t>(1);
     } else log_path_ = nullptr;
+    if (const char* ts = std::getenv("Q4D_TREE_SIM"); ts && *ts && std::strcmp(ts, "0") != 0) {
+        sim_ = true;
+        sim_path_ = std::strcmp(ts, "1") == 0 ? nullptr : ts;
+        d_sim_top_ = dalloc<int32_t>((size_t) 3 * rows);
+        d_sim_buf_ = dalloc<float>((size_t) LOG_CAP * (4 + D_));
+        d_sim_cyc_ = dalloc<int32_t>(1);
+        if (!d_probs_) d_probs_ = dalloc<float>(rows);
+        std::fprintf(stderr, "q4d: tree-sim stats on (output unchanged; timing not representative)%s%s\n",
+                     sim_path_ ? ", per-round records -> " : "", sim_path_ ? sim_path_ : "");
+    }
     if (const char* e = std::getenv("Q4D_ADAPT"); D_ >= 2 && !(e && e[0] == '0' && e[1] == '\0')) {   // 默认开；Q4D_ADAPT=0 关（固定深度）
         adapt_ = true;
         float t2 = 0.65f, t3 = 0.5f;   // 专家 v3 后验证更便宜，重新回放 + 24 条实测（12-07）   // 起草阈值 td、验证阈值 tv（均按累乘概率）
@@ -205,7 +215,8 @@ void SpecLoop::capture() {
         mtp_.dev_tok_in_ = k == 0 ? d_x_ : d_draft_ + (k - 1);
         mtp_.dev_h_in_ = k == 0 ? d_hprev_ : mtp_.d_R_;
         mtp_.dev_tok_out_ = d_draft_ + k;
-        mtp_.dev_prob_out_ = (adapt_ || log_path_ || (merge_ && k == 0)) ? d_probs_ + k : nullptr;
+        mtp_.dev_prob_out_ = (adapt_ || log_path_ || sim_ || (merge_ && k == 0)) ? d_probs_ + k : nullptr;
+        mtp_.dev_top3_out_ = sim_ ? d_sim_top_ + 3 * k : nullptr;
         mtp_.forward(true);
     };
     auto catchup = [&](cudaGraph_t graph) {
@@ -307,6 +318,13 @@ void SpecLoop::capture() {
         verify(T, st);
     }
     if (!deep_commits) accept(st);
+    if (sim_) {   // 只读 a / 草稿 / 验证 argmax / 前 3 名，写自己的环形缓冲；放在合并追赶改写 draft[0] 与 probs[0] 之前
+        TreeSimArgs ts;
+        ts.D = D_; ts.a = d_a_; ts.deff = d_deff_; ts.draft = d_draft_; ts.vout = dec_.v_tok_; ts.top3 = d_sim_top_;
+        ts.lk_use = lookup_ ? &d_lk_->use : nullptr; ts.probs = d_probs_;
+        ts.buf = d_sim_buf_; ts.cyc = d_sim_cyc_; ts.cap = LOG_CAP;
+        tree_sim_record(ts, st);
+    }
     if (log_path_) stamp(d_stamps_, d_lcyc_, 3, NSTAMP, LOG_CAP, st);
     if (merge_) {
         // Record this round's probabilities before the head overwrites probs[0].
@@ -318,6 +336,7 @@ void SpecLoop::capture() {
             mtp_.st_ = child;
             mtp_.dev_tok_out_ = d_draft_;
             mtp_.dev_prob_out_ = d_probs_;
+            mtp_.dev_top3_out_ = sim_ ? d_sim_top_ : nullptr;
             if (a == 0) {
                 mtp_.dev_tok_in_ = d_x_;
                 mtp_.dev_h_in_ = dec_.hrow_dev(0);
@@ -359,7 +378,52 @@ void SpecLoop::capture() {
     cudaGraphDestroy(G);
     dec_.dev_mode_ = mtp_.dev_mode_ = false;
     mtp_.dev_prob_out_ = nullptr;
+    mtp_.dev_top3_out_ = nullptr;
     mtp_.st_ = mst;
+}
+
+void SpecLoop::report_sim() {
+    int32_t nc = 0;
+    Q4D_CK(cudaMemcpy(&nc, d_sim_cyc_, 4, cudaMemcpyDeviceToHost));
+    const int n = std::min(nc, LOG_CAP), W = 4 + D_;
+    std::vector<float> buf((size_t) LOG_CAP * W);
+    Q4D_CK(cudaMemcpy(buf.data(), d_sim_buf_, buf.size() * 4, cudaMemcpyDeviceToHost));
+    Q4D_CK(cudaMemset(d_sim_cyc_, 0, 4));
+    ++sim_run_;
+    // 汇总：每轮 token（= a + 1）现在 vs 多验证一条分支（只算分支节点本身，+1 token / 命中，下界）
+    long tok = 0; int lk = 0, bad = 0, rej = 0, z0 = 0, h2_0 = 0, h3_0 = 0, h2 = 0, h3 = 0;
+    for (int i = nc - n; i < nc; ++i) {
+        const float* r = &buf[(size_t) (i % LOG_CAP) * W];
+        const int a = (int) r[0], use = (int) r[2], rank = (int) r[3];
+        tok += a + 1;
+        if (use) { ++lk; continue; }
+        if (rank < 0) { ++bad; continue; }
+        if (rank < 2 || rank > 4) continue;
+        ++rej;
+        if (a == 0) { ++z0; h2_0 += rank == 2; h3_0 += rank <= 3; }
+        h2 += rank == 2; h3 += rank <= 3;
+    }
+    const double R = n > 0 ? n : 1, now = tok / R;
+    auto pct = [&](int hits) { return tok > 0 ? 100.0 * hits / tok : 0.0; };
+    std::fprintf(stderr, "q4d: tree-sim run %d: rounds %d (lookup %d, self-check fail %d), tokens/round %.3f; MTP rejections %d (at pos 0: %d)\n",
+                 sim_run_, n, lk, bad, now, rej, z0);
+    std::fprintf(stderr, "q4d: tree-sim run %d: branch@0 top-2 hit %d -> %.3f (+%.1f%%), top-2/3 hit %d -> %.3f (+%.1f%%); "
+                 "first-reject oracle top-2 hit %d -> %.3f (+%.1f%%), top-2/3 hit %d -> %.3f (+%.1f%%)  [tokens/round, extra-row cost ignored]\n",
+                 sim_run_, h2_0, (tok + h2_0) / R, pct(h2_0), h3_0, (tok + h3_0) / R, pct(h3_0),
+                 h2, (tok + h2) / R, pct(h2), h3, (tok + h3) / R, pct(h3));
+    if (nc > LOG_CAP) std::fprintf(stderr, "q4d: tree-sim: %d rounds, only the last %d kept\n", nc, LOG_CAP);
+    if (sim_path_) {
+        if (FILE* f = std::fopen(sim_path_, "a")) {   // tools/tree_sim.py 读最后一个 run 块
+            std::fprintf(f, "# tree-sim run %d D %d rounds %d: a deff lookup rank p0..p%d\n", sim_run_, D_, n, D_ - 1);
+            for (int i = nc - n; i < nc; ++i) {
+                const float* r = &buf[(size_t) (i % LOG_CAP) * W];
+                std::fprintf(f, "%d %d %d %d", (int) r[0], (int) r[1], (int) r[2], (int) r[3]);
+                for (int k = 0; k < D_; ++k) std::fprintf(f, " %.4f", r[4 + k]);
+                std::fprintf(f, "\n");
+            }
+            std::fclose(f);
+        }
+    }
 }
 
 std::vector<int32_t> SpecLoop::run(int /*batch*/) {
@@ -398,6 +462,7 @@ std::vector<int32_t> SpecLoop::run(int /*batch*/) {
         }
         Q4D_CK(cudaMemset(d_lcyc_, 0, 4));
     }
+    if (sim_) report_sim();
     // 把主机侧镜像同步回 Decoder，便于之后继续用主机路径
     Q4D_CK(cudaMemcpy(posn, dec_.d_posn_, sizeof posn, cudaMemcpyDeviceToHost));
     dec_.hist_.resize(posn[0]);

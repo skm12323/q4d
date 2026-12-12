@@ -52,6 +52,11 @@ private:
     // P4 查找草稿（Q4D_LOOKUP=0 关；Q4D_LOOKUP_P=min_match,thr,kmax,alpha）
     bool lookup_ = false; int lk_min_ = 8, lk_kmax_ = 96; float lk_thr_ = 0.6f, lk_alpha_ = 0.3f;   // 12-11 网格（各两遍）：最长匹配 24 -> 96 智能体 edit/quote/multi +2.2/+3.6/+0.9%，24 条与 96K / 269K 长上下文不变；匹配 ≥ 8（12-11）
     LookupState* d_lk_ = nullptr;
+    // #2 树形验证阶段 0（Q4D_TREE_SIM=1 只打汇总；=<文件> 另追加逐轮记录）：只统计、不改输出。
+    // 每个草稿步记 MTP 前 3 名，每轮接受后记首个被拒位置的真 token 名次（见 TreeSimArgs），run() 结束时汇总。
+    bool sim_ = false; const char* sim_path_ = nullptr; int sim_run_ = 0;
+    int32_t* d_sim_top_ = nullptr; float* d_sim_buf_ = nullptr; int32_t* d_sim_cyc_ = nullptr;
+    void report_sim();
     // 在当前捕获流 st 上加一个 IF 节点，并把 body() 捕获进它的子图（在 st2_ 上）
     template <class F> void add_choices(cudaStream_t st, const std::vector<cudaGraphConditionalHandle>& root,
                                         int first, int last, const int32_t* value, bool cumulative, F&& body);

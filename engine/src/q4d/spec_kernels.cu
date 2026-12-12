@@ -165,7 +165,73 @@ __global__ void k_log_cycle(int32_t* cyc, const int32_t* a, const float* probs, 
     cyc[0] += 1;
 }
 
+// ---- #2 树形验证 阶段 0（Q4D_TREE_SIM）
+__device__ __forceinline__ bool t3_better(float v, int i, float w, int j) { return v > w || (v == w && i < j); }
+__device__ __forceinline__ void t3_insert(float (&v)[3], int (&id)[3], float x, int i) {
+    if (!t3_better(x, i, v[2], id[2])) return;
+    if (t3_better(x, i, v[1], id[1])) {
+        v[2] = v[1]; id[2] = id[1];
+        if (t3_better(x, i, v[0], id[0])) { v[1] = v[0]; id[1] = id[0]; v[0] = x; id[0] = i; }
+        else { v[1] = x; id[1] = i; }
+    } else { v[2] = x; id[2] = i; }
+}
+// 一个块（1024 线程）：每线程局部前 3 -> warp 内蝶形合并 -> 每 warp 写共享内存 -> 线程 0 合并
+__global__ void k_top3(const float* x, int n, const int32_t* subids, int32_t* out) {
+    pdl_sync();
+    float v[3] = {-INFINITY, -INFINITY, -INFINITY}; int id[3] = {0x7fffffff, 0x7fffffff, 0x7fffffff};
+    for (int i = threadIdx.x; i < n; i += blockDim.x) t3_insert(v, id, x[i], i);
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        float ov[3]; int oi[3];
+#pragma unroll
+        for (int k = 0; k < 3; ++k) { ov[k] = __shfl_xor_sync(0xffffffffu, v[k], off); oi[k] = __shfl_xor_sync(0xffffffffu, id[k], off); }
+#pragma unroll
+        for (int k = 0; k < 3; ++k) t3_insert(v, id, ov[k], oi[k]);
+    }
+    __shared__ float sv[32][3]; __shared__ int si[32][3];
+    const int w = threadIdx.x >> 5;
+    if ((threadIdx.x & 31) == 0) for (int k = 0; k < 3; ++k) { sv[w][k] = v[k]; si[w][k] = id[k]; }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        for (int ww = 1; ww < (int) (blockDim.x >> 5); ++ww)
+            for (int k = 0; k < 3; ++k) t3_insert(v, id, sv[ww][k], si[ww][k]);
+        for (int k = 0; k < 3; ++k) {
+            const int i = id[k];
+            out[k] = (i < 0 || i >= n) ? -1 : (subids ? subids[i] : i);
+        }
+    }
+}
+__global__ void k_tree_sim(TreeSimArgs g) {
+    pdl_sync();
+    if (threadIdx.x != 0) return;
+    const int a = *g.a;
+    const int depth = g.deff ? *g.deff : g.D;
+    const int use = g.lk_use ? *g.lk_use : 0;
+    int rank = 0;
+    if (a < depth) {
+        if (use) rank = 5;
+        else if (a >= g.D) rank = -1;
+        else {
+            const int32_t* t = g.top3 + 3 * a;
+            const int truth = g.vout[a];
+            if (t[0] != g.draft[a]) rank = -1;
+            else if (t[1] == truth) rank = 2;
+            else if (t[2] == truth) rank = 3;
+            else rank = 4;
+        }
+    }
+    float* row = g.buf + (size_t) (g.cyc[0] % g.cap) * (4 + g.D);
+    row[0] = (float) a; row[1] = (float) depth; row[2] = (float) use; row[3] = (float) rank;
+    for (int k = 0; k < g.D; ++k) row[4 + k] = g.probs ? g.probs[k] : -1.f;
+    g.cyc[0] += 1;
+}
+
 }  // namespace
+
+void top3_ids(const float* logits, int n, const int32_t* subids, int32_t* out, cudaStream_t st) {
+    q4d_launch(k_top3, 1, 1024, 0, st, logits, n, subids, out);
+}
+void tree_sim_record(const TreeSimArgs& a, cudaStream_t st) { q4d_launch(k_tree_sim, 1, 32, 0, st, a); }
 
 void stamp(uint64_t* buf, const int32_t* cyc, int slot, int nslots, int cap, cudaStream_t st, bool prev_cycle) {
     q4d_launch(k_stamp, 1, 32, 0, st, buf, cyc, slot, nslots, cap, prev_cycle);

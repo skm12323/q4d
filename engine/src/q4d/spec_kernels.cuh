@@ -82,4 +82,21 @@ void top1_prob(const float* logits, int n, float* out, cudaStream_t st);
 // Ring record: accepted count, D draft probabilities, actual verify row count.
 void log_cycle(int32_t* cyc, const int32_t* a, const float* probs, int D, const int32_t* deff, float* logbuf, int cap, cudaStream_t st);
 
+// ---- #2 树形验证 阶段 0（Q4D_TREE_SIM）：只统计、不改输出。
+// top3_ids：logits[0..n) 的前 3 名（值大优先、并列取小下标，与 argmax 同一全序），经可选子词表 subids 映射后写 out[0..3)。
+// out[0] 必然等于 argmax 草稿；记录核用它自检。
+void top3_ids(const float* logits, int n, const int32_t* subids, int32_t* out, cudaStream_t st);
+// 每轮一条记录（行宽 4 + D 个 float）：a、有效深度、本轮是否查找草稿、首个被拒位置真 token 在该位置 MTP 候选里的名次
+// （0 = 无拒绝；2 / 3 = 第 2 / 3 名命中；4 = 不在前 3；5 = 查找草稿轮被拒；-1 = 自检失败），然后 D 个草稿 top-1 概率。
+struct TreeSimArgs {
+    int D = 0;
+    const int32_t* a = nullptr; const int32_t* deff = nullptr;
+    const int32_t* draft = nullptr; const int32_t* vout = nullptr;
+    const int32_t* top3 = nullptr;    // [D][3]：每个草稿步 MTP 的前 3 名
+    const int32_t* lk_use = nullptr;  // 可空
+    const float* probs = nullptr;     // 可空
+    float* buf = nullptr; int32_t* cyc = nullptr; int cap = 0;
+};
+void tree_sim_record(const TreeSimArgs& a, cudaStream_t st);
+
 }  // namespace q4d
