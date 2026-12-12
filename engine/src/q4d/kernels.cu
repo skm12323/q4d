@@ -2748,16 +2748,13 @@ k_gate_router2_deep(const uint8_t* W, size_t row_bytes, const float* x, size_t x
     }
 }
 
-// v3 deep router (T = 5..13): grid (N_EXPERT / 8, ceil(T / 4)) x 512 threads. Each CTA: 8 experts x one 4-row chunk
-// (more CTAs for the logits GEMV); the last CTA does the tail with 16 warps (one per row, single round).
-// Per-row logits arithmetic and the whole tail are copied from k_gate_router2_deep -> bitwise identical.
+// V3 and V4 use the same two-warp F32 dot, visibility fence and last-CTA
+// protocol. V4 trades a little extra L2 traffic for shorter token chunks.
 __device__ int g_gate3_cnt;
-__global__ void __launch_bounds__(512)
-k_gate_router3_deep(const uint8_t* W, size_t row_bytes, const float* x, size_t xs, float* l,
-                    int32_t* ids, float* wout, int T, int vmax, int umax,
-                    int32_t* uids, int32_t* umap, float* uw, DeepExpertTasks* tasks, bool whole_slots) {
+template <int XCHUNK>
+__device__ __forceinline__ bool gate_deep_logits(const uint8_t* W, size_t row_bytes, const float* x, size_t xs,
+                                                 float* l, int T) {
     constexpr int NT = 512, RPB = NT / 64, NW = NT / 32;
-    constexpr int XCHUNK = 4, MAX_T = 16;
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     const int r = blockIdx.x * RPB + warp / 2, part = warp % 2;
     const float* wr = (const float*) (W + (size_t) r * row_bytes);
@@ -2795,7 +2792,7 @@ k_gate_router3_deep(const uint8_t* W, size_t row_bytes, const float* x, size_t x
             if (r0 + XCHUNK < T) __syncthreads();
         }
     }
-    if (g_gate_dbg == 2) return;
+    if (g_gate_dbg == 2) return false;
     __shared__ int last;
     __syncthreads();
     if (threadIdx.x == 0) {
@@ -2803,9 +2800,49 @@ k_gate_router3_deep(const uint8_t* W, size_t row_bytes, const float* x, size_t x
         last = atomicAdd(&g_gate3_cnt, 1) == (int) (gridDim.x * gridDim.y) - 1;
     }
     __syncthreads();
-    if (!last) return;
-    if (g_gate_dbg == 1) { if (threadIdx.x == 0) g_gate3_cnt = 0; return; }
+    if (!last) return false;
+    if (g_gate_dbg == 1) { if (threadIdx.x == 0) g_gate3_cnt = 0; return false; }
     __threadfence();
+    return true;
+}
+
+// All eight virtual warps keep the original XOR butterflies and the final
+// left-to-right additions. Selection must see rounded probabilities.
+__device__ __forceinline__ void gate_deep_softmax(const float* l, int rr, int lane, float (&pv)[8]) {
+    float v[8];
+#pragma unroll
+    for (int g = 0; g < 8; ++g) v[g] = __ldcg(l + (size_t) rr * N_EXPERT + g * 32 + lane);
+    float gm[8];
+#pragma unroll
+    for (int g = 0; g < 8; ++g) gm[g] = v[g];
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1)
+#pragma unroll
+        for (int g = 0; g < 8; ++g) gm[g] = fmaxf(gm[g], __shfl_xor_sync(0xffffffffu, gm[g], o));
+    float mx = -INFINITY;
+#pragma unroll
+    for (int g = 0; g < 8; ++g) mx = fmaxf(mx, gm[g]);
+    float ex[8], gs[8];
+#pragma unroll
+    for (int g = 0; g < 8; ++g) { ex[g] = expf(v[g] - mx); gs[g] = ex[g]; }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1)
+#pragma unroll
+        for (int g = 0; g < 8; ++g) gs[g] += __shfl_xor_sync(0xffffffffu, gs[g], o);
+    float sum = 0.f;
+#pragma unroll
+    for (int g = 0; g < 8; ++g) sum += gs[g];
+#pragma unroll
+    for (int g = 0; g < 8; ++g) pv[g] = ex[g] / sum;
+}
+
+__global__ void __launch_bounds__(512)
+k_gate_router3_deep(const uint8_t* W, size_t row_bytes, const float* x, size_t xs, float* l,
+                    int32_t* ids, float* wout, int T, int vmax, int umax,
+                    int32_t* uids, int32_t* umap, float* uw, DeepExpertTasks* tasks, bool whole_slots) {
+    constexpr int NT = 512, NW = NT / 32, MAX_T = 16;
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    if (!gate_deep_logits<4>(W, row_bytes, x, xs, l, T)) return;
 
     __shared__ float cpv[NW][64]; __shared__ int cpi[NW][64];
     __shared__ int sid[MAX_T][TOPK]; __shared__ float sw[MAX_T][TOPK];
@@ -2813,32 +2850,10 @@ k_gate_router3_deep(const uint8_t* W, size_t row_bytes, const float* x, size_t x
         for (int i = (warp - T) * 32 + lane; i < umax * vmax; i += (NW - T) * 32) uw[i] = 0.f;
     }
     for (int rr = warp; rr < T; rr += NW) {
-        float v[8];
-#pragma unroll
-        for (int g = 0; g < 8; ++g) v[g] = __ldcg(l + (size_t) rr * N_EXPERT + g * 32 + lane);
-        float gm[8];
-#pragma unroll
-        for (int g = 0; g < 8; ++g) gm[g] = v[g];
-#pragma unroll
-        for (int o = 16; o > 0; o >>= 1)
-#pragma unroll
-            for (int g = 0; g < 8; ++g) gm[g] = fmaxf(gm[g], __shfl_xor_sync(0xffffffffu, gm[g], o));
-        float mx = -INFINITY;
-#pragma unroll
-        for (int g = 0; g < 8; ++g) mx = fmaxf(mx, gm[g]);
-        float ex[8], gs[8];
-#pragma unroll
-        for (int g = 0; g < 8; ++g) { ex[g] = expf(v[g] - mx); gs[g] = ex[g]; }
-#pragma unroll
-        for (int o = 16; o > 0; o >>= 1)
-#pragma unroll
-            for (int g = 0; g < 8; ++g) gs[g] += __shfl_xor_sync(0xffffffffu, gs[g], o);
-        float sum = 0.f;
-#pragma unroll
-        for (int g = 0; g < 8; ++g) sum += gs[g];
         float pv[8]; int pi[8];
+        gate_deep_softmax(l, rr, lane, pv);
 #pragma unroll
-        for (int g = 0; g < 8; ++g) { pv[g] = ex[g] / sum; pi[g] = g * 32 + lane; }
+        for (int g = 0; g < 8; ++g) pi[g] = g * 32 + lane;
 #pragma unroll
         for (int k = 2; k <= 32; k <<= 1) {
 #pragma unroll
@@ -2958,6 +2973,121 @@ k_gate_router3_deep(const uint8_t* W, size_t row_bytes, const float* x, size_t x
     }
 }
 
+// One warp per token. Softmax returns nonnegative FP32 values, so their
+// signed integer bits are ordered like the floats, including underflow to
+// +0. A removed expert gets -1. Keep all 32 bits: ties AFTER division
+// must choose the smallest expert id (gr_better), even across groups.
+__device__ __forceinline__ void gate_deep_select(const float (&pv)[8], int lane, int& id, float& weight) {
+    int p[8];
+#pragma unroll
+    for (int g = 0; g < 8; ++g) p[g] = __float_as_int(pv[g]);
+    float ws = 0.f;
+#pragma unroll
+    for (int k = 0; k < TOPK; ++k) {
+        const int a = max(p[0], p[1]), b = max(p[2], p[3]);
+        const int c = max(p[4], p[5]), d = max(p[6], p[7]);
+        const int lo = max(a, b), hi = max(c, d), local = max(lo, hi);
+        const int best = __reduce_max_sync(0xffffffffu, local);
+        // Resolve the local tie in parallel with the warp max. At each
+        // level the left subtree contains the smaller expert indices.
+        const int gl = a >= b ? (p[0] >= p[1] ? 0 : 1) : (p[2] >= p[3] ? 2 : 3);
+        const int gh = c >= d ? (p[4] >= p[5] ? 4 : 5) : (p[6] >= p[7] ? 6 : 7);
+        const int candidate = (lo >= hi ? gl : gh) * 32 + lane;
+        const int winner = __reduce_min_sync(0xffffffffu, local == best ? candidate : N_EXPERT);
+        const float prob = __int_as_float(best);
+        ws += prob;
+        if (lane == k) { id = winner; weight = prob; }
+#pragma unroll
+        for (int g = 0; g < 8; ++g)
+            if (winner == g * 32 + lane) p[g] = -1;
+    }
+    weight /= fmaxf(ws, 6.103515625e-05f);
+}
+
+constexpr int GATE4_CHUNK = 3;
+__global__ void __launch_bounds__(512)
+k_gate_router4_deep(const uint8_t* W, size_t row_bytes, const float* x, size_t xs, float* l,
+                    int32_t* ids, float* wout, int T, int vmax, int umax,
+                    int32_t* uids, int32_t* umap, float* uw, DeepExpertTasks* tasks, bool whole_slots) {
+    constexpr int NW = 16, MAX_HITS = VMAX_DEEP * TOPK;
+    static_assert(N_EXPERT == 256 && TOPK == 8 && VMAX_DEEP < NW && MAX_HITS <= 128);
+    if (!gate_deep_logits<GATE4_CHUNK>(W, row_bytes, x, xs, l, T)) return;
+
+    const int i = threadIdx.x, warp = i / 32, lane = i % 32;
+    __shared__ unsigned hits[N_EXPERT], leaders[4];
+    __shared__ int sid[MAX_HITS], slot_of[N_EXPERT], task_count;
+    __shared__ float sw[MAX_HITS];
+    if (i < N_EXPERT) hits[i] = 0;
+    if (!i) { task_count = 0; g_gate3_cnt = 0; }
+    __syncthreads();
+    if (warp < T) {
+        float pv[8], weight = 0.f;
+        int id = 0;
+        gate_deep_softmax(l, warp, lane, pv);
+        gate_deep_select(pv, lane, id, weight);
+        if (lane < TOPK) {
+            const int j = warp * TOPK + lane;
+            ids[j] = sid[j] = id;
+            wout[j] = sw[j] = weight;
+            atomicOr(hits + id, 1u << warp);
+        }
+    } else {
+        for (int j = (warp - T) * 32 + lane; j < umax * vmax; j += (NW - T) * 32) uw[j] = 0.f;
+    }
+    if (g_gate_dbg == 3) return;
+    __syncthreads();
+
+    // An expert occurs at most once per row. Its lowest hit bit therefore
+    // identifies the first (row, rank) in the original row-major scan.
+    const bool live = i < T * TOPK;
+    const int e = live ? sid[i] : 0;
+    const unsigned mask = live ? hits[e] : 0;
+    const bool first = live && __ffs(mask) == i / TOPK + 1;
+    if (warp < 4) {
+        const unsigned fm = __ballot_sync(0xffffffffu, first);
+        if (!lane) leaders[warp] = fm;
+    }
+    __syncthreads();
+    if (warp < 4) {
+        const int n0 = __popc(leaders[0]), n1 = __popc(leaders[1]);
+        const int n2 = __popc(leaders[2]), n3 = __popc(leaders[3]);
+        const int count = n0 + n1 + n2 + n3;
+        if (!i) {
+            atomicAdd(&g_union_stat[0], (unsigned long long) count);
+            atomicAdd(&g_union_stat[1], 1ull);
+            if (tasks && whole_slots) tasks->count = count;
+        }
+        for (int u = count + i; u < umax; u += 128) uids[u] = -1;
+        if (first) {
+            const int off = (warp > 0 ? n0 : 0) + (warp > 1 ? n1 : 0) + (warp > 2 ? n2 : 0);
+            const int slot = off + __popc(leaders[warp] & ((1u << lane) - 1u));
+            slot_of[e] = slot;
+            uids[slot] = e;
+            if (tasks && whole_slots) tasks->masks[slot] = uint16_t(mask);
+            if (tasks && !whole_slots) {
+                unsigned bits = mask;
+                int dst = atomicAdd(&task_count, (__popc(bits) + 3) / 4);
+                while (bits) {
+                    const int nh = min(__popc(bits), 4);
+                    unsigned rows = 0;
+                    for (int h = 0; h < nh; ++h) {
+                        rows |= (__ffs(bits) - 1) << (4 * h);
+                        bits &= bits - 1;
+                    }
+                    tasks->groups[dst++] = {uint16_t(rows), uint8_t(nh), uint8_t(slot)};
+                }
+            }
+        }
+    }
+    __syncthreads();
+    if (live) {
+        const int slot = slot_of[e];
+        umap[i] = slot;
+        uw[slot * vmax + i / TOPK] = sw[i];
+    }
+    if (!i && tasks && !whole_slots) tasks->count = task_count;
+}
+
 template <bool CommitState> __global__ void k_advance(int32_t* p, int rows) {
     pdl_sync();
     p[0] += rows; p[1] += rows;
@@ -2998,7 +3128,16 @@ void gate_router(const WView& w, const float* x, size_t xs, float* logits, int32
         if (T > 4) {
             if (T > VMAX_DEEP) { std::fprintf(stderr, "q4d: gate_router deep path supports T <= %d, got %d\n", VMAX_DEEP, T); std::abort(); }
             static const bool deep_old = std::getenv("Q4D_GATE_DEEP_OLD") != nullptr;   // 回退 Gemini 版（64 CTA、尾部 8 warp）
-            if (!deep_old)
+            static const bool deep4 = [] {
+                const char* e = std::getenv("Q4D_ROUTER_DEEP4");
+                return !e || e[0] != '0';
+            }();
+            if (!deep_old && deep4)
+                q4d_launch(k_gate_router4_deep, dim3(N_EXPERT / 8, (T + GATE4_CHUNK - 1) / GATE4_CHUNK),
+                           512, GATE4_CHUNK * N_EMBD * sizeof(float), st,
+                           w.p, w.row_bytes, x, xs, logits, ids, rw, T, vmax, umax, uids, umap, uw, tasks,
+                           tasks && expert_deep2_enabled());
+            else if (!deep_old)
                 q4d_launch(k_gate_router3_deep, dim3(N_EXPERT / 8, (T + 3) / 4), 512, (size_t) std::min(T, 4) * N_EMBD * 4, st,
                            w.p, w.row_bytes, x, xs, logits, ids, rw, T, vmax, umax, uids, umap, uw, tasks,
                            tasks && expert_deep2_enabled());

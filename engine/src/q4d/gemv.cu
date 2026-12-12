@@ -955,6 +955,254 @@ __global__ void __launch_bounds__(32 * GEMV_WARPS, T <= 8 ? Q4D_GEMV2_MINB : Q4D
     }
 }
 
+// Deep verify attention projections only. The small, immutable batch travels
+// in the graph node's kernel parameters. No device-side job-table search or
+// change to the block prefixes used by k_gemv2 / the expert kernels.
+constexpr int DENSE_WARPS = 4;
+struct DenseJob {
+    const uint8_t* w;
+    float* y;
+    size_t stride;
+    WType type;
+    int block0, rows, bytes;
+};
+struct DenseBatch {
+    const Q8_1Block* qx;
+    const float* x;
+    DenseJob jobs[5];
+    int count;
+};
+
+template <int T, int R, int WPR>
+__device__ __forceinline__ void dense_store(float (&sum)[R][T], float* red, float* y, size_t stride) {
+    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    constexpr int N = multirow_n<T>, ROWS = R * DENSE_WARPS / WPR;
+    // Invert multirow_lane. Any unused lane has a reversed index >= N.
+    const int mt = __brev((unsigned) lane) >> 27;
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        float v[N];
+#pragma unroll
+        for (int t = 0; t < N; ++t) v[t] = t < T ? sum[r][t] : 0.f;
+        const float s = warp_sum_multirow<N>(v, lane);
+        if (mt < T) {
+            if constexpr (WPR == 1) y[mt * stride + warp * R + r] = s;
+            else red[((warp % WPR) * ROWS + (warp / WPR) * R + r) * T + mt] = s;
+        }
+    }
+    if constexpr (WPR > 1) {
+        static_assert(ROWS * T <= 32 * DENSE_WARPS);
+        __syncthreads();
+        const int i = threadIdx.x;
+        if (i < ROWS * T) {
+            float s = red[i];
+#pragma unroll
+            for (int p = 1; p < WPR; ++p) s += red[p * ROWS * T + i];
+            y[(i % T) * stride + i / T] = s;
+        }
+    }
+}
+
+// Same four blocks per warp step as dp_q8_0. Keep the eight steps
+// rolled, and consume a single (q,d) across all R rows before advancing t.
+template <int IN, int T, int R>
+__device__ __forceinline__ void dense_q8(const uint8_t* w, const Q8_1Block* x, float (&sum)[R][T]) {
+    constexpr int NX = IN / 32, WPR = IN / 1024;
+    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    const int word = lane & 7;
+    w += (warp / WPR) * R * NX * 34;
+#pragma unroll 1
+    for (int b = 4 * (warp % WPR) + lane / 8; b < NX; b += 4 * WPR) {
+        float d[R];
+        int q[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const uint8_t* blk = w + (r * NX + b) * 34;
+            d[r] = h2f(*(const uint16_t*) blk);
+            q[r] = (int) load_word_u16(blk + 2 + 4 * word);
+        }
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            const Q8_1Block& a = x[t * NX + b];
+            const int xq = a.qs[word];
+            const float xd = a.d;
+#pragma unroll
+            for (int r = 0; r < R; ++r)
+                sum[r][t] = __fmaf_rn(d[r] * xd, (float) __dp4a(q[r], xq, 0), sum[r][t]);
+        }
+    }
+}
+
+// K formats visit b = part, part + WPR, ... as in dp_q45_K / dp_q6_K.
+// Q6 uses the (group, group + 2) pair. Q4/5 use adjacent blocks and
+// round the corrected product before adding it to the running sum.
+template <int IN, int KT, int T, int R>
+__device__ __forceinline__ void dense_k(const uint8_t* w, const Q8_1Block* x, float (&sum)[R][T]) {
+    constexpr int NX = IN / 32, WPR = IN / 2048, BB = KT == 6 ? 210 : KT == 5 ? 176 : 144;
+    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    const int word = lane & 7, half = lane / 16, pair = (lane / 8) & 1;
+    const int group = KT == 6 ? 4 * half + pair : 2 * (lane / 8);
+    constexpr uint32_t LO4 = 0x0f0f0f0fu, HI1 = 0x10101010u, HI2 = 0x30303030u;
+    w += (warp / WPR) * R * (NX / 8) * BB;
+#pragma unroll 1
+    for (int b = warp % WPR; b < NX / 8; b += WPR) {
+        int w0[R], w1[R], s0[R], s1[R];
+        float d[R], dm[R], m0[R], m1[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const uint8_t* blk = w + (r * (NX / 8) + b) * BB;
+            if constexpr (KT == 6) {
+                const uint32_t ql = load_word_u16(blk + 4 * lane);
+                const uint32_t qh = load_word_u16(blk + 128 + half * 32 + 4 * word) >> (2 * pair);
+                w0[r] = (int) __vsub4((ql & LO4) | ((qh << 4) & HI2), 0x20202020u);
+                w1[r] = (int) __vsub4(((ql >> 4) & LO4) | (qh & HI2), 0x20202020u);
+                const int scale = 8 * half + 2 * pair + word / 4;
+                const int8_t* sc = (const int8_t*) (blk + 192);
+                s0[r] = sc[scale]; s1[r] = sc[scale + 4];
+                d[r] = h2f(*(const uint16_t*) (blk + 208));
+            } else {
+                int a, c;
+                expert_scale_pair(group, blk + 4, s0[r], a, s1[r], c);
+                m0[r] = (float) a; m1[r] = (float) c;
+                d[r] = h2f(*(const uint16_t*) blk);
+                dm[r] = h2f(*(const uint16_t*) (blk + 2)) * 0.125f;
+                const uint32_t q = ((const uint32_t*) (blk + BB - 128))[lane];
+                w0[r] = q & LO4; w1[r] = (q >> 4) & LO4;
+                if constexpr (KT == 5) {
+                    const uint32_t hi = (((const uint32_t*) (blk + 16))[word] >> group) << 4;
+                    w0[r] |= hi & HI1;
+                    w1[r] |= (hi >> 1) & HI1;
+                }
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            const Q8_1Block* a = x + t * NX + b * 8 + group;
+            const Q8_1Block& hi = a[KT == 6 ? 2 : 1];
+            const int q0 = a->qs[word], q1 = hi.qs[word];
+            const float d0 = a->d, d1 = hi.d;
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const int i0 = s0[r] * __dp4a(w0[r], q0, 0);
+                const int i1 = s1[r] * __dp4a(w1[r], q1, 0);
+                const float dot = __fmaf_rn(d1, (float) i1, d0 * i0);
+                if constexpr (KT == 6) sum[r][t] = __fmaf_rn(d[r], dot, sum[r][t]);
+                else {
+                    const float mins = __fmaf_rn(hi.s, m1[r], a->s * m0[r]);
+                    sum[r][t] += __fmaf_rn(-dm[r], mins, d[r] * dot);
+                }
+            }
+        }
+    }
+}
+
+// The BF16 indexer jobs share the QSA launch but consume the original FP32
+// input. Keep their float4 expression identical to row_dot_float.
+template <int IN, int T>
+__device__ __forceinline__ void dense_index(const uint8_t* w, const float* x, float (&sum)[1][T]) {
+    constexpr int WPR = IN / 1024;
+    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    const auto* row = (const uint16_t*) w + (warp / WPR) * IN;
+#pragma unroll 1
+    for (int i = 4 * (lane + 32 * (warp % WPR)); i < IN; i += 128 * WPR) {
+        const uint2 a = *(const uint2*) (row + i);
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            const float4 b = *(const float4*) (x + t * IN + i);
+            sum[0][t] += bf2f(a.x & 0xFFFF) * b.x + bf2f(a.x >> 16) * b.y
+                       + bf2f(a.y & 0xFFFF) * b.z + bf2f(a.y >> 16) * b.w;
+        }
+    }
+}
+
+// Separate the common Q8_0 (+ BF16 indexer) path from the heavier mixed-K
+// register budget. Use more independent warps for the small output matrix.
+template <int IN, bool MIXED>
+constexpr int dense_r = IN == 2048 && !MIXED ? 4 : 2;
+
+template <int T, int IN, bool MIXED>
+__global__ void __launch_bounds__(128, MIXED ? 3 : (T <= 8 ? 6 : 4))
+k_gemv2_dense_deep(const __grid_constant__ DenseBatch batch) {
+    constexpr int R = dense_r<IN, MIXED>, WPR = IN / 1024;
+    __shared__ float red[DENSE_WARPS * R * T];
+    int idx = 0;
+#pragma unroll
+    for (int i = 1; i < 5; ++i)
+        if (i < batch.count && (int) blockIdx.x >= batch.jobs[i].block0) idx = i;
+    const DenseJob& j = batch.jobs[idx];
+    const bool bf = j.type == WType::BF16;
+    const bool k = MIXED && !bf && j.type != WType::Q8_0;
+    const int block = (int) blockIdx.x - j.block0;
+    const uint8_t* w = j.w + (size_t) block * j.bytes;
+    for (int o = threadIdx.x * 128; o < j.bytes; o += DENSE_WARPS * 32 * 128)
+        asm volatile("prefetch.global.L2 [%0];" :: "l"(w + o));
+    pdl_sync();
+
+    float* y = j.y + block * j.rows;
+    if (bf) {
+        float sum[1][T] = {};
+        dense_index<IN>(w, batch.x, sum);
+        dense_store<T, 1, WPR>(sum, red, y, j.stride);
+        return;
+    }
+    float sum[R][T] = {};
+    if constexpr (MIXED) {
+        if (k) {
+            if (j.type == WType::Q6_K) dense_k<IN, 6>(w, batch.qx, sum);
+            else if (j.type == WType::Q5_K) dense_k<IN, 5>(w, batch.qx, sum);
+            else dense_k<IN, 4>(w, batch.qx, sum);
+            dense_store<T, R, WPR / 2>(sum, red, y, j.stride);
+            return;
+        }
+    }
+    dense_q8<IN>(w, batch.qx, sum);
+    dense_store<T, R, WPR>(sum, red, y, j.stride);
+}
+
+template <int IN, bool MIXED>
+bool launch_dense(const Gemv2Args* jobs, int n, int tokens, cudaStream_t st) {
+    DenseBatch batch{};
+    batch.count = n;
+    batch.qx = jobs[0].qx;
+    batch.x = jobs[0].a.x;
+    int blocks = 0;
+    for (int i = 0; i < n; ++i) {
+        const auto& j = jobs[i];
+        const auto& a = j.a;
+        const auto& w = a.w;
+        if (w.in != IN || w.out <= 0 || a.mat || a.mat_ids || a.r0 || a.nrows >= 0 || a.mode || a.y_scale ||
+            a.xmode != XM_PLAIN || j.sg || j.su || j.skip_neg || j.qx != batch.qx || a.x != batch.x) return false;
+        int bytes;
+        switch (w.type) {
+        case WType::BF16: bytes = IN * 2; break;
+        case WType::Q8_0: bytes = IN / 32 * 34; break;
+        case WType::Q4_K: bytes = IN / 256 * 144; break;
+        case WType::Q5_K: bytes = IN / 256 * 176; break;
+        case WType::Q6_K: bytes = IN / 256 * 210; break;
+        default: return false;
+        }
+        const bool bf = w.type == WType::BF16;
+        const int rows = DENSE_WARPS / gemv2_wpr(w.type, IN) * (bf ? 1 : dense_r<IN, MIXED>);
+        if (w.row_bytes != (size_t) bytes || w.out % rows || (bf ? !batch.x : !batch.qx)) return false;
+        batch.jobs[i] = {w.p, a.y, j.y_stride ? j.y_stride : (size_t) w.out, w.type, blocks, rows, rows * bytes};
+        blocks += w.out / rows;
+    }
+#define Q4D_DENSE_CASE(T) case T: q4d_launch(k_gemv2_dense_deep<T, IN, MIXED>, blocks, 128, 0, st, batch); return true
+    switch (tokens) {
+        Q4D_DENSE_CASE(5);
+        Q4D_DENSE_CASE(6);
+        Q4D_DENSE_CASE(7);
+        Q4D_DENSE_CASE(8);
+        Q4D_DENSE_CASE(9);
+        Q4D_DENSE_CASE(10);
+        Q4D_DENSE_CASE(11);
+        Q4D_DENSE_CASE(12);
+        Q4D_DENSE_CASE(13);
+        default: return false;
+    }
+#undef Q4D_DENSE_CASE
+}
+
 // ---- Deep verify LM head (Q6_K, in = 2048, T = 5..13): each warp handles R rows and reuses every activation load for
 // all R rows (k_gemv2 reloads the T activations from L1 for every row; at T = 13 that is ~18x the weight bytes).
 // Per row: the same lane split, superblock order b = 0..7, dp4a / scale / fmaf sequence as dp_q6_K and the same
@@ -2368,6 +2616,24 @@ void gemv2(const Gemv2Args& j, int tokens, cudaStream_t st) {
 
 void gemv2_batch(const Gemv2Args* d_jobs, int n_jobs, int total_blocks, int tokens, cudaStream_t st) {
     if (n_jobs > 0) launch_gemv2({}, d_jobs, n_jobs, total_blocks, tokens, st);
+}
+
+bool gemv2_dense_deep(const Gemv2Args* jobs, int n, int tokens, cudaStream_t st) {
+    static const bool enabled = [] {
+        const char* e = std::getenv("Q4D_DENSE_DEEP");
+        return !e || e[0] != '0';
+    }();
+    if (!enabled || tokens < 5 || tokens > VMAX_DEEP || n < 1 || n > 5) return false;
+    bool mixed = false;
+    for (int i = 0; i < n; ++i) {
+        const WType type = jobs[i].a.w.type;
+        mixed |= type == WType::Q4_K || type == WType::Q5_K || type == WType::Q6_K;
+    }
+    switch (jobs[0].a.w.in) {
+    case 2048: return mixed ? launch_dense<2048, true>(jobs, n, tokens, st) : launch_dense<2048, false>(jobs, n, tokens, st);
+    case 4096: return mixed ? launch_dense<4096, true>(jobs, n, tokens, st) : launch_dense<4096, false>(jobs, n, tokens, st);
+    default: return false;
+    }
 }
 
 bool gemv2_head_q6k(const Gemv2Args& j, int T, cudaStream_t st) {
