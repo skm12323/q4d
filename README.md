@@ -16,11 +16,12 @@
 | 编码智能体（n=1024）：改代码 / 复述 / 多轮 | **1341 / 1033 / 1176** | 916 / 859 / 868 | — |
 | 不投机单步（T=1） | ~295（3.39 ms/步） | ~303 | 173 |
 
+- 通用对话（Spec-Bench 子集 130 条）：开思考时本引擎在 MT-Bench / 问答 / RAG 领先 Strata 8–14%；关思考时 Strata 在对话 / 问答 / RAG / 翻译领先 5–10%（见 `bench/BASELINES.md` 12-13 一节）。上表的智能体与代码负载是本引擎最强的场景。
 - 长上下文：96K 预填充 17 s、解码 413；269K 370；468K 391；936K 预填充 5.3 分钟、解码 343（主机 KV + GPU 热区缓存，投机输出与引擎单步贪心全部逐位一致）。
 - 两边的输出都不和 llama.cpp 逐位一致：Strata 用 BF16 张量和张量核 int8 验证；本引擎与自身单步贪心逐位一致，与 llama.cpp 只是数值接近（见上）。
 
 **这些数字怎么读：**
-- 本引擎的数字用的是**微调过的 MTP 草稿层**（N2a，见下文“运行要求”）和英文草稿子词表 `engine/data/sub64k_p1.i32`。用原版 GGUF 自带 MTP 层的 m5 数字还没有测；`docs/TODO.md` 里 12-09、12-10 的旧版本对比显示，草稿层不同，原 24 条代码类可以差 10% 以上。
+- 本引擎的数字用的是开发机上微调过的 MTP 草稿层 N2a（未发布）和英文草稿子词表 `engine/data/sub64k_p1.i32`。用公开的 Qwen 12-07 新版 MTP 层（构建方法见"运行要求"）速度基本相同：英文 / 中文低 2–4%、代码高 5%；用原版 GGUF 自带的旧 MTP 层则慢 7–45%（`bench/BASELINES.md` 12-13 一节）。
 - 计时口径不同：Strata 取服务端 timings，本引擎取 GPU 循环内计时，都不含预填充。每条提示只跑一遍（12-12 一天内 N2a 与上一版对比跑过三遍，结果一致）。
 - 两边生成的文本不同，所以每类的总 token 数也不同（例如原 24 条代码类：本引擎 1727 token、Strata 1616 token），tok/s 是“各自总 token / 各自总时间”。
 - Strata 一列是每列各自的最佳档（代码、英文来自 `draftvocab` / `dv_arch`，中文来自 `base`），不是同一个配置；各档完整数字见 [bench/BASELINES.md](bench/BASELINES.md)。
@@ -57,7 +58,15 @@
 - 主机内存：约 64 GB。PLE 表（约 11.5 GB）常驻 pinned 主机内存；长上下文时 KV 也放在主机内存（1M 上下文需要更多）。
 - CUDA 13.0（开发机用 `/usr/local/cuda-13.0`），CMake + Ninja，Linux。
 - 模型：Unsloth 发布的 `Qwen4-35B-A3B` `UD-Q4_K_XL` GGUF（两个分片）。引擎按这个量化方案写死了张量类型（例如 `token_embd` 和 PLE 表必须是 IQ4_NL），加载时会检查张量类型和主要形状（专家、词表、嵌入），不符合就报错退出；其他量化（包括同一模型的其他 GGUF）不受支持。
-- 草稿模型：默认路径 `~/models/mtp-n2a` 是上述 GGUF 分片 1 的副本，只有 MTP 层（`blk.40`）被替换：先换成 Qwen 12-07 更新的官方 MTP 层（HF 修订 e45bb952，重新量化成 Q5_K），再在它上面做了两轮微调（N1 → N2a），重新量化到原类型后原位覆盖，其余张量不变。微调权重本仓库没有发布；没有它时，把 `M` 指向原版分片 1 也能运行，只是草稿接受率更低（12-10 的对比见 `docs/TODO.md`）。微调流程见 `docs/draft-train/`。
+- 草稿模型（推荐用公开的 Qwen 12-07 新版 MTP 层，不需要本项目的微调权重）：
+  1. 从 ModelScope `unsloth/Qwen4-35B-A3B-GGUF` 下载 `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf`（2,006,805,984 B，对应 HF 修订 e45bb952）；
+  2. `python docs/draft-train/tools/mtp_weights.py mtp-Qwen4-35B-A3B-Q8_0.gguf mtp_init.pt`；
+  3. 复制一份 UD-Q4_K_XL 分片 1（例如 `~/models/mtp-new/…-00001-of-00002.gguf`，分片 2 软链或复制到同一目录），然后
+     `python docs/draft-train/tools/mtp_requant.py mtp_init.pt <原版分片 1> --deq-out mtp_deq.pt --patch <分片 1 副本>`。
+     它把 MTP 层（`blk.40`）按原张量类型重新量化后原位写入，其余张量不变；开发机上得到的分片 1 sha256 以 `a61c6275f378a246` 开头。
+  4. 运行时把 `M` 指向这个分片 1（各基准脚本都读 `M`）。
+  这两个脚本需要 PyTorch 与 llama.cpp 的 `gguf-py`；`mtp_requant.py` 调用 libggml 做量化（`GGML_BASE_LIB` 指向 `libggml-base.so`）。
+  原版 GGUF 自带的旧 MTP 层也能直接用，但明显更慢（12-13：原 24 条 472 / 399 / 400、智能体 1276 / 814 / 1092，新版 MTP 为 703 / 418 / 420、1346 / 1030 / 1182）。本仓库表格里的数字用的是开发机上的微调版 N2a（`~/models/mtp-n2a`，未发布），它与公开新版 MTP 相比英文 / 中文 +2 / +4%、代码 −5%、智能体持平（见 `bench/BASELINES.md` 12-13 一节）。
 
 ## 构建与运行（服务器）
 
