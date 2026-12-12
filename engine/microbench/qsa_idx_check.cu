@@ -1,3 +1,6 @@
+// STALE (12-12): written for attempt/idxsel-astra; no longer compiles against the current
+// qsa_idx.cu and is not built by CMake. Kept only as a record of that attempt.
+//
 // Standalone CUDA test. Include the implementation to launch the frozen
 // reference kernels and public dispatch in the same process and graph.
 #include "../src/q4d/qsa_idx.cu"

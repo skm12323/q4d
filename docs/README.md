@@ -1,5 +1,7 @@
 # 文档索引
 
+> 说明：`m4/`、`attempts/`、`proposals/`、`research/`、`draft-study/` 里的大部分文档是开发过程中由 AI 助手（Claude、Codex、Gemini）起草的任务说明、实现总结和方案原文，按当时的状态原样保留，可能含有过时的数字、路径和结论；以 `TODO.md` 和根目录 README 为准。文中出现的本地路径（如 `C:\Users\...`、`~/...`）是开发机上的位置，不是仓库内文件。
+
 ## 当前（先看这些）
 | 文档 | 内容 |
 |---|---|
@@ -25,7 +27,7 @@
 - `proposals/`：路线与提速方案的多方提案（Claude / Codex / Gemini）原文。
 
 ## 草稿模型
-- `draft-train/`：MTP 草稿层微调（R2A 配方、N1 / N2 两轮、脚本与工具 `tools/mtp_weights.py`、`mtp_requant.py`）。当前默认草稿模型 `~/models/mtp-n2a`，重建方法见本机备份 `server-backup/2026-12-12/README.txt`。
+- `draft-train/`：MTP 草稿层微调（R2A 配方、N1 / N2 两轮、脚本与工具 `tools/mtp_weights.py`、`mtp_requant.py`）。当前默认草稿模型 `~/models/mtp-n2a`（微调权重未随仓库发布，见根目录 README 的“运行要求”）。
 - `draft-study/`：早期草稿方案研究（DFlash2 等）。
 
 ## 历史阶段文档（只作记录，内容已过时）

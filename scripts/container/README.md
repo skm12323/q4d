@@ -1,6 +1,6 @@
 # 容器环境（无 systemd）下的内存限制
 
-适用于并行科技等云容器。这类容器没有 systemd，现有脚本里的 `systemd-run --user --scope -p MemoryMax=…` 用不了。
+适用于没有 systemd 的云容器：现有脚本里的 `systemd-run --user --scope -p MemoryMax=…` 用不了。
 
 | 文件 | 作用 |
 |---|---|

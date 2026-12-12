@@ -8,7 +8,7 @@ if [ ! -d $W ]; then git -C ~/work/qwen4 worktree add -q --detach $W $BR || { mk
 cd $W || exit 1; git checkout -q --detach $(git -C ~/work/qwen4 rev-parse $BR) || exit 1
 rm -rf $O; mkdir -p $O; git log --oneline -1 > $O/commit.txt
 mkdir -p engine/data; cp -n ~/work/qwen4/engine/data/sub64k_p1.i32 engine/data/ 2>/dev/null
-[ -f engine/build/build.ninja ] || cmake -S engine -B engine/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DLLAMA_DIR=/home/ubuntu/src/llama.cpp -DCMAKE_CUDA_ARCHITECTURES=120a -DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.0/bin/nvcc > $O/cmake.log 2>&1
+[ -f engine/build/build.ninja ] || cmake -S engine -B engine/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DLLAMA_DIR=$HOME/src/llama.cpp -DCMAKE_CUDA_ARCHITECTURES=120a -DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.0/bin/nvcc > $O/cmake.log 2>&1
 cmake --build engine/build -j 10 --target q4d_spec > $O/build.log 2>&1 || { echo BUILD_FAIL > $O/DONE; exit 1; }
 M=~/models/mtp-n2a/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf
 P=${P:-/tmp/agentp/agent_edit_0.txt}
