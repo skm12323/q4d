@@ -5,7 +5,9 @@
 优先读服务端返回的 timings.predicted_per_second（llama.cpp 与 Strata 都提供），否则用客户端计时。
 用法: python bench/server_decode.py --url http://127.0.0.1:8080 --runs 5 --n 256 --tag llamacpp-q4-mtp2
 """
-import argparse, json, statistics, time, urllib.request, pathlib, datetime
+import argparse, json, os, statistics, time, urllib.request, pathlib, datetime
+
+THINK = os.environ.get("BENCH_THINK") == "1"   # 12-12：开思考模式测速（默认关）
 
 PROMPTS = {
     "code": "Write a Python function that parses an ISO-8601 duration string like 'P3DT4H5M' into total seconds. "
@@ -20,8 +22,8 @@ def one(url, prompt, n):
     body = {
         "messages": [{"role": "user", "content": prompt}],
         "max_tokens": n, "temperature": 0, "top_k": 1, "stream": False,
-        "chat_template_kwargs": {"enable_thinking": False},
-        "reasoning_effort": "off",
+        "chat_template_kwargs": {"enable_thinking": THINK},
+        "reasoning_effort": "medium" if THINK else "off",
     }
     req = urllib.request.Request(url.rstrip("/") + "/v1/chat/completions", json.dumps(body).encode(),
                                  {"Content-Type": "application/json"})

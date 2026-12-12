@@ -173,7 +173,10 @@ int main(int argc, char** argv) {
         std::fclose(f);
         user = s;
     }
-    const std::string prompt = "<|im_start|>user\n" + user + "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+    // Q4D_THINK=1：开思考模式（助手以 "<think>\n" 开头，模型自己写推理）；默认关思考（空 think 块）
+    const bool think = std::getenv("Q4D_THINK") && std::getenv("Q4D_THINK")[0] == '1';
+    const std::string prompt = "<|im_start|>user\n" + user + "<|im_end|>\n<|im_start|>assistant\n" +
+                               (think ? "<think>\n" : "<think>\n\n</think>\n\n");
     if (D < 0 || D + 1 > q4d::VMAX_DEEP) { std::fprintf(stderr, "depth must be 0..%d\n", q4d::VMAX_DEEP - 1); return 1; }
 
     llama_backend_init();
