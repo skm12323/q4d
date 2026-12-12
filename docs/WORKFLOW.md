@@ -22,7 +22,7 @@
 
 ## 网络（2026-12-04 实测）
 - 服务器出口限速 100Mbps（按流量计费）。hf-mirror 单连接会中途卡死；用 aria2 16 连接从 ModelScope（`modelscope.cn/models/<repo>/resolve/master/<file>`）下载可跑满约 11 MB/s，下完用 HF 的 sha256 校验（`~/models/*/SHA256SUMS`）。
-- GitHub：服务器上 `git fetch` 连 github.com 会显示成功但拿不到新提交（12-12 发现）。拉第三方仓库（如 Strata）时在本机 fetch，打增量 `git bundle` 传到服务器再 fetch。本仓库推送：本机 `git push server`（裸仓库）+ `git push github main`（GitHub 仓库 skm12323/Qwen，SSH）。
+- GitHub：服务器上 `git fetch` 连 github.com 会显示成功但拿不到新提交（12-12 发现）。拉第三方仓库（如 Strata）时在本机 fetch，打增量 `git bundle` 传到服务器再 fetch。本仓库推送：本机 `git push server`（裸仓库）+ `git push github main`（GitHub 仓库 skm12323/q4d，SSH）。
 - pip 用阿里云镜像（`~/.config/pip/pip.conf`）。
 - 注意：远程 `pkill -f`/`pgrep -f` 的模式若出现在自身命令行里会杀掉 ssh 会话本身，用 `pidof` 或 `[x]` 括号技巧。
 
