@@ -81,3 +81,11 @@ Files derived from the model's tokenizer or outputs:
 
 Anyone redistributing model weights (for example a fine-tuned MTP draft layer) must follow the model's
 Apache-2.0 license, including keeping its license and NOTICE files and stating the changes made.
+
+## Spec-Bench (Apache-2.0)
+
+- `bench/prompts/specbench/`: first-turn prompts taken from Spec-Bench `data/spec_bench/question.jsonl`
+  (10 each of translation / summarization / qa / math_reasoning / rag, and the 80 MT-Bench questions it includes).
+  Unmodified text; see `bench/prompts/specbench/README.txt`.
+
+Source: https://github.com/hemingkx/Spec-Bench (Apache License 2.0, https://www.apache.org/licenses/LICENSE-2.0).
