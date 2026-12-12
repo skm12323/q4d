@@ -102,7 +102,7 @@ __device__ __forceinline__ int multirow_index(int lane) {
 }
 template <int N>
 __device__ __forceinline__ float warp_sum_multirow(float (&v)[N], int lane) {
-    static_assert(N == 1 || N == 2 || N == 4 || N == 8 || N == 16);
+    static_assert(N == 1 || N == 2 || N == 4 || N == 8 || N == 16 || N == 32);
     int o = 16;
 #pragma unroll
     for (int cnt = N; cnt > 1; cnt >>= 1, o >>= 1) {
@@ -118,7 +118,7 @@ __device__ __forceinline__ float warp_sum_multirow(float (&v)[N], int lane) {
     for (; o > 0; o >>= 1) v[0] += __shfl_xor_sync(0xffffffffu, v[0], o);
     return v[0];
 }
-template <int T> constexpr int multirow_n = T <= 1 ? 1 : T <= 2 ? 2 : T <= 4 ? 4 : T <= 8 ? 8 : 16;
+template <int T> constexpr int multirow_n = T <= 1 ? 1 : T <= 2 ? 2 : T <= 4 ? 4 : T <= 8 ? 8 : T <= 16 ? 16 : 32;
 
 __device__ __forceinline__ float row_dot_float(const uint8_t* row, WType t, int n, const float* x, int lane,
                                                int part, int nparts) {

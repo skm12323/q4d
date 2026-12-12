@@ -237,6 +237,9 @@ __global__ void __launch_bounds__(TILE_ROWS * 64 * T) split_kernel(GemvArgs a, f
 }
 }  // namespace hca
 
+#ifndef Q4D_HC_MR
+#define Q4D_HC_MR 1   // 深验证 HC split 用转置多值归约（0 = 逐个 warp_sum）
+#endif
 // Deep verify (T = 5..16): 1 output row x 1 route per CTA, T warps share one cp.async weight tile.
 // Preserves the exact lane assignment and even/odd accumulation of gemv_hc_split_kernel<1> -> bitwise identical.
 __global__ void __launch_bounds__(512)
@@ -312,6 +315,18 @@ gemv_hc_split_rows(WView w, const float* x, float* P, size_t xs, size_t ps) {
             acc1[rr] += h2f(*(const uint16_t*) odd) * (float) ((const int8_t*) (odd + 2))[lane] * xo;
         }
     }
+    if constexpr (Q4D_HC_MR) {
+        // 转置多值归约：值 2rr = acc0[rr]、2rr+1 = acc1[rr]（每个值的加法树与 warp_sum 相同）；a1 所在 lane = a0 的 lane ^ 16
+        constexpr int N = multirow_n<2 * R>;
+        float pv[N];
+#pragma unroll
+        for (int i = 0; i < N; ++i) pv[i] = i < 2 * R ? ((i & 1) ? acc1[i / 2] : acc0[i / 2]) : 0.f;
+        const float a = warp_sum_multirow<N>(pv, lane);
+        const float a1 = __shfl_xor_sync(0xffffffffu, a, 16);
+        const int idx = multirow_index<N>(lane);
+        if (idx >= 0 && idx < 2 * R && !(idx & 1) && r0 + idx / 2 < w.out) P[route * w.out + r0 + idx / 2] = a + a1;
+        return;
+    }
 #pragma unroll
     for (int rr = 0; rr < R; ++rr) {
         const float a0 = warp_sum(acc0[rr]), a1 = warp_sum(acc1[rr]);
@@ -356,6 +371,19 @@ gemv_hc_split_rows2(WView w, const float* x, float* P, size_t xs, size_t ps) {
             const uint8_t* blk = tile[rr] + b * HC_Q8_BLOCK_BYTES;
             acc[rr] += h2f(*(const uint16_t*) blk) * (float) ((const int8_t*) (blk + 2))[lane] * xv;
         }
+    }
+    if constexpr (Q4D_HC_MR && R >= 2) {
+        constexpr int N = multirow_n<R>;
+        float pv[N];
+#pragma unroll
+        for (int i = 0; i < N; ++i) pv[i] = i < R ? acc[i] : 0.f;
+        const float a = warp_sum_multirow<N>(pv, lane);
+        const int rr = multirow_index<N>(lane);
+        const bool mine = rr >= 0 && rr < R;
+        if (part == 1 && mine) odd[rr][token] = a;
+        __syncthreads();
+        if (part == 0 && mine && r0 + rr < w.out) P[route * w.out + r0 + rr] = a + odd[rr][token];
+        return;
     }
 #pragma unroll
     for (int rr = 0; rr < R; ++rr) {
@@ -471,7 +499,7 @@ void gemv_hc_split(const GemvArgs& a, float* P, cudaStream_t st, int rows, size_
         if (!deep_chunk_old() && rows >= 5 && rows <= 16) {
             // 显式 Q4D_HCS_R 仍选择原 kernel：0 = v1，x = 单 warp/token，1x = 双 warp/token，每 CTA x 行。
             static const int Renv = [] { const char* e = std::getenv("Q4D_HCS_R"); return e ? std::atoi(e) : -1; }();
-            if (Renv < 0 && rows <= VMAX_DEEP && hc_deep2_enabled()) {
+            if (Renv < 0 && rows >= 7 && rows <= VMAX_DEEP && hc_deep2_enabled()) {   // 12-12 组合：T = 5..6 用多值归约后的旧 kernel
                 const int threads = 64 * ((rows + 1) / 2);
                 if (rows <= 8)
                     q4d_launch(gemv_hc_split_deep2<4>, dim3((a.w.out + 3) / 4, HC), threads, 0, st,
@@ -481,7 +509,7 @@ void gemv_hc_split(const GemvArgs& a, float* P, cudaStream_t st, int rows, size_
                                a.w, a.x, P, x_stride, p_stride, rows);
                 return;
             }
-            const int R = Renv >= 0 ? Renv : (rows <= 8 ? 12 : 2);
+            const int R = Renv >= 0 ? Renv : (rows <= 5 ? 12 : rows <= 8 ? 14 : 2);   // 12-12 多值归约后重扫：T=6..8 用 14
             switch (R) {
             case 11: q4d_launch(gemv_hc_split_rows2<1>, dim3(a.w.out, HC), 64 * rows, 0, st, a.w, a.x, P, x_stride, p_stride); return;
             case 12: q4d_launch(gemv_hc_split_rows2<2>, dim3((a.w.out + 1) / 2, HC), 64 * rows, 0, st, a.w, a.x, P, x_stride, p_stride); return;
