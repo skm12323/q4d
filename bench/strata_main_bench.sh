@@ -32,10 +32,13 @@ EOF
 run() {  # arm
   local arm=$1 extra="" envs=""
   # nospec：运行配置写 "drafting": "off"（追加 --spec 0 不生效；直接删 --mtp 引擎起不来），测不投机的单步速度
-  if [ "$arm" = draftvocab ]; then
+  if [ "$arm" = draftvocab ] || [ "$arm" = dv_arch ] || [ "$arm" = dv_archx ]; then
     extra=", \"--mtp-draft-vocab\", \"$TREE/terminal/data/draft_vocab_en.bin\""
     envs="STRATA_HC_Q8=1 STRATA_SPEC_COST=1"
   fi
+  # 12-12：Qwen4 架构套件（7db50583b 起，默认关）；dv_arch = 快速档 STRATA_Q4_ARCH=1，dv_archx = 精确档 STRATA_Q4_ARCH_EXACT=1
+  [ "$arm" = dv_arch ] && envs="$envs STRATA_Q4_ARCH=1"
+  [ "$arm" = dv_archx ] && envs="$envs STRATA_Q4_ARCH_EXACT=1"
   local cfg="$HOME/models/strata/$TAG-$arm.json"; mkcfg "$cfg" "$extra"
   if [ "$arm" = nospec ]; then "$PY" - "$cfg" <<'PYX'
 import json, sys
