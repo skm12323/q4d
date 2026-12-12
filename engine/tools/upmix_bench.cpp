@@ -9,7 +9,7 @@ using namespace q4d;
 
 namespace {
 constexpr int MIXES = 2 * N_LAYER + 1;
-constexpr int MAX_T = 6, REPLAYS = 50;
+constexpr int MAX_T = VMAX_DEEP, REPLAYS = 50;
 constexpr int Q8_BLOCK_BYTES = 34;
 constexpr size_t ROW_BYTES = HC_LR / 32 * Q8_BLOCK_BYTES;
 constexpr size_t MAT_BYTES = HC * N_EMBD * ROW_BYTES;

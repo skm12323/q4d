@@ -9,7 +9,7 @@ using namespace q4d;
 
 namespace {
 constexpr int MIXES = 2 * N_LAYER + 1;
-constexpr int MAX_T = 4;
+constexpr int MAX_T = VMAX_DEEP;
 constexpr int REPLAYS = 50;
 constexpr int IN = HC * N_EMBD;
 constexpr size_t X_STRIDE = IN, P_STRIDE = HC * 512;
