@@ -49,4 +49,13 @@ inline bool deep_chunk_old() {
     return old;
 }
 
+// Only consulted by the deep HC dispatchers, outside the graph's device work.
+inline bool hc_deep2_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("Q4D_HC_DEEP2");
+        return !e || e[0] != '0';
+    }();
+    return on;
+}
+
 }  // namespace q4d

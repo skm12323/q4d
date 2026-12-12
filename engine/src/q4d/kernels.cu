@@ -1,6 +1,7 @@
 #include "launch.cuh"
 #include <algorithm>
 #include "kernels.cuh"
+#include "gemv.cuh"
 #include <cuda_fp16.h>
 #include <cooperative_groups.h>
 #include <cmath>
@@ -14,12 +15,6 @@ namespace {
 
 __device__ __forceinline__ float sigm(float x) { return 1.f / (1.f + expf(-x)); }
 __device__ __forceinline__ float silu(float x) { return x / (1.f + expf(-x)); }
-
-__device__ __forceinline__ float warp_sum(float v) {
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
-    return v;
-}
 
 // 整块求和（blockDim 为 32 的倍数，≤ 1024）；结果广播给所有线程
 __device__ float block_sum(float v) {
@@ -597,6 +592,127 @@ k_hc_up_mix_deep(const uint8_t* W, const float* P, int rows, const float* ss,
         for (int sr = 0; sr < HC; ++sr) m += xwk[sr * N_EMBD + d] * sc[k][sr] * sigm(gate[k][sr][lane]);
         const float value = m * (1.f / HC);
         mixed[(size_t) t * ro.mixed + d] = value;
+        if (qm) quant_warp_q8_1(value, qm + (size_t) t * ro.qm + blockIdx.x);
+    }
+}
+
+// Two token groups for the whole window. 32 warps/CTA keeps each warp
+// at four output dimensions even with 6 or 7 simultaneous tokens.
+template <int TOKENS>
+__global__ void __launch_bounds__(1024)
+k_hc_up_mix_deep2(const uint8_t* W, const float* P, int rows, const float* ss,
+                  const float* xw, float* mixed, float* v, Q8_1Block* qm, HcRows ro) {
+    constexpr int THREADS = 1024, WPR = THREADS / (32 * HC);
+    constexpr int DPW = UPMIX_GROUP / WPR, PAIRS = (TOKENS + 1) / 2;
+    constexpr int PASSES = (TOKENS * HC_LR + THREADS - 1) / THREADS;
+    static_assert(DPW == 4 && THREADS == 4 * HC_LR && TOKENS >= 3 && TOKENS <= 7);
+    __shared__ __align__(16) uint8_t tile[HC][UPMIX_ROUTE_BYTES];
+    __shared__ float sc[TOKENS][HC], lo[TOKENS][HC_LR];
+    // The two sets of four consecutive gate stores land in different banks.
+    __shared__ float gate[TOKENS][HC * UPMIX_GROUP + DPW];
+
+    const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
+    const int route = warp / WPR, dl = (warp % WPR) * DPW;
+    const int d0 = blockIdx.x * UPMIX_GROUP;
+    const uint8_t* src = W + (size_t) (route * N_EMBD + d0) * UPMIX_ROW_BYTES;
+    const unsigned dst = (unsigned) __cvta_generic_to_shared(tile[route]);
+#pragma unroll
+    for (int base = 0; base < UPMIX_ROUTE_BYTES / 16; base += WPR * 32) {
+        const int chunk = base + tid % (WPR * 32);
+        if (chunk < UPMIX_ROUTE_BYTES / 16) {
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
+                         :: "r"(dst + chunk * 16), "l"(src + chunk * 16) : "memory");
+        }
+    }
+    asm volatile("cp.async.commit_group;" ::: "memory");
+    pdl_sync();
+
+    const int t0 = blockIdx.y * TOKENS, nt = min(TOKENS, ro.n - t0);
+    const int i = tid % HC_LR;
+    // Issue P and the final mix inputs before the scale barrier. Each
+    // thread owns at most two lo values. Only the first nt warps need xw.
+    float p[PASSES][HC] = {}, xn[HC] = {};
+#pragma unroll
+    for (int j = 0; j < PASSES; ++j) {
+        const int k = tid / HC_LR + 4 * j;
+        if (k < nt) {
+            const float* pt = P + (size_t) (t0 + k) * ro.P;
+#pragma unroll
+            for (int s = 0; s < HC; ++s) p[j][s] = pt[s * rows + i];
+        }
+    }
+    if (warp < nt) {
+        const float* xt = xw + (size_t) (t0 + warp) * ro.xw;
+#pragma unroll
+        for (int s = 0; s < HC; ++s) xn[s] = xt[s * N_EMBD + d0 + lane];
+    }
+    // Block zero also produces the four inject rows. Fetch them before
+    // the barrier so this block need not wait for another P load afterwards.
+    const int tk = tid / HC, h = tid % HC;
+    const bool inject = blockIdx.x == 0 && rows == HC_LR + HC && tk < nt;
+    float extra[HC] = {};
+    if (inject) {
+        const float* pt = P + (size_t) (t0 + tk) * ro.P;
+#pragma unroll
+        for (int s = 0; s < HC; ++s) extra[s] = pt[s * rows + HC_LR + h];
+    }
+    if (tid < nt * HC) {
+        sc[tk][h] = hc_rms_scale(ss + (size_t) (t0 + tk) * ro.ss, h);
+    }
+    __syncthreads();
+    if (inject) {
+        float y = 0.f;
+#pragma unroll
+        for (int s = 0; s < HC; ++s) y += sc[tk][s] * extra[s];
+        v[(size_t) (t0 + tk) * ro.v + HC_LR + h] = y;
+    }
+#pragma unroll
+    for (int j = 0; j < PASSES; ++j) {
+        const int k = tid / HC_LR + 4 * j;
+        if (k < nt) {
+            float x = 0.f;
+#pragma unroll
+            for (int s = 0; s < HC; ++s) x += sc[k][s] * p[j][s];
+            lo[k][i] = silu(x * (1.f / HC));
+            if (blockIdx.x == 0) v[(size_t) (t0 + k) * ro.v + i] = x;
+        } else if (k < TOKENS) {
+            lo[k][i] = 0.f;  // odd window: avoid testing nt on every gate load
+        }
+    }
+    asm volatile("cp.async.wait_group 0;" ::: "memory");
+    __syncthreads();
+
+    // Keep b sequential and limit the live dequantization temporaries.
+    // One scale/byte decode feeds every token in the group.
+    float g[PAIRS][2 * DPW] = {};
+#pragma unroll 1
+    for (int b = 0; b < HC_LR / 32; ++b) {
+        float lx[TOKENS];
+#pragma unroll
+        for (int k = 0; k < TOKENS; ++k) lx[k] = lo[k][b * 32 + lane];
+#pragma unroll
+        for (int j = 0; j < DPW; ++j) {
+            const uint8_t* blk = tile[route] + (dl + j) * UPMIX_ROW_BYTES + b * UPMIX_BLOCK_BYTES;
+            const float wv = h2f(*(const uint16_t*) blk) * (float) ((const int8_t*) (blk + 2))[lane];
+#pragma unroll
+            for (int k = 0; k < TOKENS; ++k) g[k / 2][k % 2 * DPW + j] += wv * lx[k];
+        }
+    }
+    const int idx = __brev((unsigned) lane) >> 27;
+#pragma unroll
+    for (int pair = 0; pair < PAIRS; ++pair) {
+        const float sum = warp_sum_multirow<2 * DPW>(g[pair], lane);
+        const int k = 2 * pair + idx / DPW;
+        if (idx < 2 * DPW && k < nt) gate[k][route * UPMIX_GROUP + dl + idx % DPW] = sum;
+    }
+    __syncthreads();
+    if (warp < nt) {
+        const int t = t0 + warp;
+        float m = 0.f;
+#pragma unroll
+        for (int s = 0; s < HC; ++s) m += xn[s] * sc[warp][s] * sigm(gate[warp][s * UPMIX_GROUP + lane]);
+        const float value = m * (1.f / HC);
+        mixed[(size_t) t * ro.mixed + d0 + lane] = value;
         if (qm) quant_warp_q8_1(value, qm + (size_t) t * ro.qm + blockIdx.x);
     }
 }
@@ -2203,6 +2319,16 @@ void hc_up_mix(const WView& up, const float* P, int rows, const float* ss, const
         return launch_up_mix_async<1, 512, true>(up, P, rows, ss, xw, mixed, v, st, qm, ro);
     }
     if (tokens_per_cta == 2) return launch_up_mix_async<2, 1024, true>(up, P, rows, ss, xw, mixed, v, st, qm, ro);
+    if (ro.n <= VMAX_DEEP && (rows == HC_LR || rows == HC_LR + HC) &&
+        hc_deep2_enabled() && !(ro.n == 5 && std::getenv("Q4D_UPMIX_T5_OLD"))) {
+        static_assert(VMAX_DEEP == 13);
+        const auto kernel = ro.n <= 6  ? k_hc_up_mix_deep2<3> :
+                            ro.n <= 8  ? k_hc_up_mix_deep2<4> :
+                            ro.n <= 10 ? k_hc_up_mix_deep2<5> :
+                            ro.n <= 12 ? k_hc_up_mix_deep2<6> : k_hc_up_mix_deep2<7>;
+        q4d_launch(kernel, dim3(N_EMBD / UPMIX_GROUP, 2), 1024, 0, st, up.p, P, rows, ss, xw, mixed, v, qm, ro);
+        return;
+    }
     // 12-10 扫描（每 CTA token 数 1..7，逐位一致）：T=5 用 2（6231 → 6160 µs），T=9 用 3（9070 → 9008），其余维持
     if (ro.n == 5 && !std::getenv("Q4D_UPMIX_T5_OLD")) {
         q4d_launch(k_hc_up_mix_deep<2>, dim3(N_EMBD / UPMIX_GROUP, 3), 512, 0, st, up.p, P, rows, ss, xw, mixed, v, qm, ro);

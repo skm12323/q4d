@@ -370,6 +370,84 @@ gemv_hc_split_rows2(WView w, const float* x, float* P, size_t xs, size_t ps) {
     }
 }
 
+// Two warps per token pair. A warp owns one parity, reuses each dequantized
+// weight twice and each x across R rows. Only a short window of x is live.
+template <int R>
+__global__ void __launch_bounds__(448, 2)
+gemv_hc_split_deep2(WView w, const float* x, float* P, size_t xs, size_t ps, int n) {
+    constexpr int PAIRS = (VMAX_DEEP + 1) / 2;
+    static_assert(R == 4 || R == 8);
+    __shared__ __align__(16) uint8_t tile[R][HC_ROUTE_BYTES];
+    __shared__ float odd[PAIRS][2][R];
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int pair = warp / 2, part = warp % 2, t = pair * 2;
+    const int r0 = blockIdx.x * R, route = blockIdx.y;
+
+    // At least 6 warps for R=4, 10 for R=8. The last inject tile has
+    // only four rows: give unused slots a valid source and mask stores.
+    if (warp < R) {
+        const int r = r0 + warp < w.out ? r0 + warp : r0;
+        hc_split_load(tile[warp], w.p + (size_t) r * w.row_bytes + route * HC_ROUTE_BYTES, lane);
+    }
+    asm volatile("cp.async.commit_group;" ::: "memory");
+    pdl_sync();
+
+    const float* x0 = x + (size_t) t * xs + route * N_EMBD + part * 32 + lane;
+    const bool two = t + 1 < n;
+    const float* x1 = two ? x0 + xs : x0;
+    // Keep 16 weight decodes (32 FMAs) between x refills in both shapes.
+    // Issue the first x loads while the weight tile is in flight.
+    constexpr int STEP = 16 / R;  // block pairs per window
+    static_assert(HC_ROUTE_BLOCKS % (2 * STEP) == 0);
+    float a[STEP], b[STEP];
+#pragma unroll
+    for (int i = 0; i < STEP; ++i) {
+        a[i] = x0[i * 64];
+        b[i] = two ? x1[i * 64] : 0.f;
+    }
+    asm volatile("cp.async.wait_group 0;" ::: "memory");
+    __syncthreads();
+
+    float acc0[R] = {}, acc1[R] = {};  // tokens t and t+1, both on 'part'
+#pragma unroll 1
+    for (int k = 0; k < HC_ROUTE_BLOCKS; k += 2 * STEP) {
+        const int next = k + 2 * STEP;
+        float next0[STEP], next1[STEP];
+#pragma unroll
+        for (int i = 0; i < STEP; ++i) {
+            const int off = (next + 2 * i) * 32;
+            next0[i] = next < HC_ROUTE_BLOCKS ? x0[off] : 0.f;
+            next1[i] = two && next < HC_ROUTE_BLOCKS ? x1[off] : 0.f;
+        }
+#pragma unroll
+        for (int i = 0; i < STEP; ++i) {
+            const int block = k + 2 * i + part;
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const uint8_t* blk = tile[r] + block * HC_Q8_BLOCK_BYTES;
+                const float wv = h2f(*(const uint16_t*) blk) * (float) ((const int8_t*) (blk + 2))[lane];
+                acc0[r] += wv * a[i];
+                acc1[r] += wv * b[i];
+            }
+            a[i] = next0[i];
+            b[i] = next1[i];
+        }
+    }
+    const float sum0 = warp_sum_multirow<R>(acc0, lane);
+    const float sum1 = warp_sum_multirow<R>(acc1, lane);
+    const int r = __brev((unsigned) lane) >> 27;  // inverse multirow_lane
+    if (part && r < R) {
+        odd[pair][0][r] = sum0;
+        odd[pair][1][r] = sum1;
+    }
+    __syncthreads();
+    if (!part && r < R && r0 + r < w.out) {
+        float* out = P + (size_t) t * ps + route * w.out + r0 + r;
+        out[0] = sum0 + odd[pair][0][r];
+        if (two) out[ps] = sum1 + odd[pair][1][r];
+    }
+}
+
 void gemv_hc_split(const GemvArgs& a, float* P, cudaStream_t st, int rows, size_t x_stride, size_t p_stride) {
     if ((reinterpret_cast<uintptr_t>(a.w.p) | a.w.row_bytes) & 15) {
         return gemv_hc_split_legacy(a, P, st, rows, x_stride, p_stride);
@@ -391,9 +469,18 @@ void gemv_hc_split(const GemvArgs& a, float* P, cudaStream_t st, int rows, size_
     }
     default:
         if (!deep_chunk_old() && rows >= 5 && rows <= 16) {
-            // Q4D_HCS_R：每 CTA 输出行数（默认 2）；0 = v1（每 CTA 1 行）；1x = 每 token 两个 warp（奇偶链各一）、x 行
-            // 默认按 T 选（实测）：T = 5..8 用双 warp/token、每 CTA 2 行（12），T ≥ 9 用单 warp/token、每 CTA 2 行（2）
+            // 显式 Q4D_HCS_R 仍选择原 kernel：0 = v1，x = 单 warp/token，1x = 双 warp/token，每 CTA x 行。
             static const int Renv = [] { const char* e = std::getenv("Q4D_HCS_R"); return e ? std::atoi(e) : -1; }();
+            if (Renv < 0 && rows <= VMAX_DEEP && hc_deep2_enabled()) {
+                const int threads = 64 * ((rows + 1) / 2);
+                if (rows <= 8)
+                    q4d_launch(gemv_hc_split_deep2<4>, dim3((a.w.out + 3) / 4, HC), threads, 0, st,
+                               a.w, a.x, P, x_stride, p_stride, rows);
+                else
+                    q4d_launch(gemv_hc_split_deep2<8>, dim3((a.w.out + 7) / 8, HC), threads, 0, st,
+                               a.w, a.x, P, x_stride, p_stride, rows);
+                return;
+            }
             const int R = Renv >= 0 ? Renv : (rows <= 8 ? 12 : 2);
             switch (R) {
             case 11: q4d_launch(gemv_hc_split_rows2<1>, dim3(a.w.out, HC), 64 * rows, 0, st, a.w, a.x, P, x_stride, p_stride); return;
