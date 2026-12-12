@@ -40,6 +40,17 @@
   所有多行版本都保持每个输出的累加次序与单步相同（例如 `warp_sum_multirow` 转置蝶形归约）。
 - **长上下文**：KV 放 pinned 主机内存（`LLAMA_KV_HOST`），引擎经 UVA 读并在 GPU 维护每层 8192 池的热区缓存（`kv_cache.cu`）；索引器容量 1M（`IDX_MAX_POOLS = 262144`）、大池数快速选块；MTP K/V 在 600K 以内放显存。
 
+## 测试机规格（全部数字均在这台机器上测得）
+
+| 项 | 规格 |
+|---|---|
+| GPU | NVIDIA GeForce RTX 5090，32 GB GDDR7（32607 MiB），功耗上限 575 W，SM 最高 3090 MHz，显存 14001 MHz |
+| 驱动 / CUDA | 595.58.03 / CUDA 13.0（nvcc 13.0） |
+| PCIe | Gen5 ×16（主机 → 显卡实测 memcpy 56.5 GB/s，GPU 直读 pinned 内存 51.4 GB/s） |
+| CPU | Intel Xeon Gold 6530，14 vCPU（每核 1 线程，云实例） |
+| 内存 | 120 GB；所有测试进程用 `systemd-run --scope -p MemoryMax=56G` 限制在 56 GB 以内（模拟消费级配置） |
+| 系统 | Ubuntu 24.04.3 LTS，内核 6.8.0-78 |
+
 ## 运行要求
 
 - GPU：RTX 5090（sm_120，32 GB）。kernel 只为 `sm_120a` 编译，其他卡不能运行。
