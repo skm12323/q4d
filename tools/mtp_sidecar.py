@@ -30,10 +30,9 @@ def extract(src, out):
     w = gguf.GGUFWriter(out, arch="qwen4-mtp-sidecar")
     w.add_string("sidecar.source_prefix", PREFIX)
     for t in sel:
-        raw = np.asarray(t.data).view(np.uint8).reshape(-1)
-        # 逻辑形状按 GGUF 顺序（ne0 在前）；raw_dtype 保留原量化类型
-        shape = [int(x) for x in reversed(t.shape.tolist())]
-        w.add_tensor(t.name, raw, raw_shape=shape, raw_dtype=t.tensor_type)
+        # GGUFReader 给出的 data 已是 numpy 顺序的形状（量化张量为 [..., 每行字节数] 的 uint8）；原样交给 writer，raw_dtype 保留原类型
+        data = np.asarray(t.data)
+        w.add_tensor(t.name, data, raw_shape=data.shape, raw_dtype=t.tensor_type)
     w.write_header_to_file()
     w.write_kv_data_to_file()
     w.write_tensors_to_file()
