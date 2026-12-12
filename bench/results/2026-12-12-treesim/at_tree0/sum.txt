@@ -1,0 +1,4 @@
+== base (X=1): verify T=1..13: logits, hidden states and all prefix commits match step bitwise
+T1=3386.2 T2=3973.9 T3=4976.5 T4=5683.1 T5=4843.4 T6=5235.7 T7=5674.9 T8=5939.2 T9=6601.7 T10=7048.5 T11=7364.4 T12=7456.0 T13=8161.1 
+== sim (Q4D_TREE_SIM=1): verify T=1..13: logits, hidden states and all prefix commits match step bitwise
+T1=3387.3 T2=3975.1 T3=4976.5 T4=5683.2 T5=4844.4 T6=5236.0 T7=5678.0 T8=5949.5 T9=6616.0 T10=7070.6 T11=7381.4 T12=7479.5 T13=8179.5 

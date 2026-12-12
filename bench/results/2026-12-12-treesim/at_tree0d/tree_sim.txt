@@ -1,0 +1,60 @@
+code_0 | 523.8 tok/s | (GPU == GREEDY)
+code_1 | 696.1 tok/s | (GPU == GREEDY)
+code_2 | 776.5 tok/s | (GPU == GREEDY)
+code_3 | 759.7 tok/s | (GPU == GREEDY)
+code_4 | 698.0 tok/s | (GPU == GREEDY)
+code_5 | 672.0 tok/s | (GPU == GREEDY)
+code_6 | 631.8 tok/s | (GPU == GREEDY)
+code_7 | 705.7 tok/s | (GPU == GREEDY)
+prose_0 | 381.3 tok/s | (GPU == GREEDY)
+prose_1 | 426.8 tok/s | (GPU == GREEDY)
+prose_2 | 397.2 tok/s | (GPU == GREEDY)
+prose_3 | 449.1 tok/s | (GPU == GREEDY)
+prose_4 | 368.6 tok/s | (GPU == GREEDY)
+prose_5 | 433.4 tok/s | (GPU == GREEDY)
+prose_6 | 447.2 tok/s | (GPU == GREEDY)
+prose_7 | 478.6 tok/s | (GPU == GREEDY)
+zh_0 | 418.2 tok/s | (GPU == GREEDY)
+zh_1 | 415.9 tok/s | (GPU == GREEDY)
+zh_2 | 445.8 tok/s | (GPU == GREEDY)
+zh_3 | 471.0 tok/s | (GPU == GREEDY)
+zh_4 | 472.1 tok/s | (GPU == GREEDY)
+zh_5 | 392.0 tok/s | (GPU == GREEDY)
+zh_6 | 425.9 tok/s | (GPU == GREEDY)
+zh_7 | 413.8 tok/s | (GPU == GREEDY)
+agent_edit_0 | 1169.2 tok/s | (GPU == GREEDY)
+agent_edit_1 | 1432.2 tok/s | (GPU == GREEDY)
+agent_edit_2 | 1381.3 tok/s | (GPU == GREEDY)
+agent_edit_3 | 1441.8 tok/s | (GPU == GREEDY)
+agent_edit_4 | 1206.7 tok/s | (GPU == GREEDY)
+agent_edit_5 | 1427.4 tok/s | (GPU == GREEDY)
+agent_edit_6 | 1338.6 tok/s | (GPU == GREEDY)
+agent_edit_7 | 1371.7 tok/s | (GPU == GREEDY)
+agent_quote_0 | 1403.4 tok/s | (GPU == GREEDY)
+agent_quote_1 | 1099.7 tok/s | (GPU == GREEDY)
+agent_quote_2 | 1414.1 tok/s | (GPU == GREEDY)
+agent_quote_3 | 1257.4 tok/s | (GPU == GREEDY)
+agent_quote_4 | 1258.7 tok/s | (GPU == GREEDY)
+agent_quote_5 | 770.0 tok/s | (GPU == GREEDY)
+agent_quote_6 | 822.4 tok/s | (GPU == GREEDY)
+agent_quote_7 | 798.7 tok/s | (GPU == GREEDY)
+agent_multi_0 | 1086.3 tok/s | (GPU == GREEDY)
+agent_multi_1 | 1314.2 tok/s | (GPU == GREEDY)
+agent_multi_2 | 1375.2 tok/s | (GPU == GREEDY)
+agent_multi_3 | 957.0 tok/s | (GPU == GREEDY)
+agent_multi_4 | 1173.7 tok/s | (GPU == GREEDY)
+agent_multi_5 | 1273.2 tok/s | (GPU == GREEDY)
+agent_multi_6 | 1250.1 tok/s | (GPU == GREEDY)
+agent_multi_7 | 1077.5 tok/s | (GPU == GREEDY)
+
+成本参数：多出的验证行按各运行实测 vt(T)；分支链每节点 0.35 ms MTP；每分支轮固定 0.0 µs
+类别 | 轮数 | 每轮 token 现在 | 首位被拒率 | 首位被拒时 top2 / top2-3 命中 | 任意首拒 top2 命中 | 最小形态 b0 top2：每轮 token / 理论 / 净 | 最佳策略：理论 / 净
+edit | 708 | 11.353 | 6.3% | 0.0% / 0.0% | 24.0% | 11.353 / +0.0% / -1.3% | b0<0.2 top2：+0.0% / -0.0%（分支 1 轮，命中 0）
+quote | 972 | 7.408 | 6.4% | 6.9% / 6.9% | 9.1% | 7.410 / +0.0% / -3.4% | b0<0.2 top2：+0.0% / -0.1%（分支 10 轮，命中 0）
+multi | 841 | 9.514 | 21.5% | 39.6% / 47.2% | 32.6% | 9.539 / +0.3% / -2.4% | b0<0.2 top3：+0.0% / -0.0%（分支 2 轮，命中 0）
+code | 439 | 3.957 | 10.5% | 54.3% / 63.0% | 52.3% | 4.014 / +1.4% / -8.5% | b0<0.2 top2：+0.0% / +0.0%（分支 0 轮，命中 0）
+prose | 952 | 2.047 | 32.6% | 29.7% / 45.8% | 32.7% | 2.144 / +4.7% / -10.4% | b0<0.2 top2：+0.1% / -0.6%（分支 38 轮，命中 2）
+zh | 978 | 2.101 | 33.1% | 37.3% / 50.9% | 38.6% | 2.225 / +5.9% / -8.9% | b0<0.2 top2：+0.2% / -0.6%（分支 42 轮，命中 4）
+
+理论收益（第一层分支、每轮 token，不计多验证行成本）各类最高 +9.3%；扣成本后的净收益各类最高 +0.0%。
+结论：理论收益 ≥ 3%，但扣掉多验证行的成本后净收益 < 3%：树形验证要先把多行成本压下来（或只在低置信轮分支）才值得做。
