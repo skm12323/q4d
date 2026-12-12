@@ -1,0 +1,8 @@
+bench/prompts/specbench/README.txt_*.txt: no gpu loop line
+README.txt | 0.0 tok/s | 0 tokens in 0.000 s | GPU == GREEDY 0/0
+math_reasoning | 458.8 tok/s | 1449 tokens in 3.158 s | GPU == GREEDY 10/10
+mtbench | 424.5 tok/s | 17266 tokens in 40.673 s | GPU == GREEDY 80/80
+qa | 401.0 tok/s | 1684 tokens in 4.200 s | GPU == GREEDY 10/10
+rag | 423.9 tok/s | 1745 tokens in 4.117 s | GPU == GREEDY 10/10
+summarization | 421.0 tok/s | 2061 tokens in 4.895 s | GPU == GREEDY 10/10
+translation | 421.1 tok/s | 582 tokens in 1.382 s | GPU == GREEDY 10/10
