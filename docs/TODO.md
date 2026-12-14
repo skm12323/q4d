@@ -116,6 +116,12 @@
 - 链：`docs/draft-train/scripts/ft_n2.sh`（生成 → 标签 / h_nextn 导出 → 训练两组 → 打补丁到 `~/models/mtp-n2a`、`mtp-n2b` → 引擎智能体 + 24 条基准，与 newft 同夜对比，结果 `/data/qwen4/ft-n2-eval/`），日志 `~/logs/ft_n2.log`，可续跑。8 条样本冒烟全流程通过（修了：draft-study venv 已删 → 用 draft-train venv；生成改用主线 llama-server；tokenizer 文件已清 → make_meta 沿用旧哈希）。预计 4–5 小时。
 - **结果（12-12 0:00–2:30）**：全流程跑通（生成 1080 条，导出 1010 条，两组各 74 步）。引擎基准（N2a / N2b / newft，N2a 与 newft 共三遍）：N2a 相对 newft edit 持平、quote +0.3%、multi +0.4%、code +0.7%（602.4 vs 597.9）、zh +0.9%（420.8 vs 417.2）、prose 持平，三遍一致、全部逐位一致；N2b 与 N2a 接近但 zh −1%。**默认草稿模型改为 `~/models/mtp-n2a`**（bench 脚本已改；gguf sha256 705e8213…，训练权重 `/data/draft-train/N2a_full_final.pt`）。收益小的原因：智能体负载大部分轮次由查找草稿主导，MTP 质量的边际作用有限。结果 `bench/results/2026-12-12-n2/`。
 
+### OpenAI 兼容服务端（12-15，分支 `feat/server`，待 5090 验证）
+- 目的：让 `llamaperf-bench` 等工具能直接测，别人也能用。代码 `engine/server/`，说明与验证步骤见 `engine/server/README.md`。
+- 已完成：HTTP / 模板 / 流式（假引擎 16 项测试通过）、引擎改动的主机代码编译通过。未做：内核编译、`--selftest`、回归测速、官方工具实测。
+- 发现：`q4d_spec` 与全部已有基准用的提示格式不是 Qwen4 官方模板（缺 `Reasoning effort is set to …` 系统行，关思考用了带换行的空 think 块）；预填充要了每个 token 的全词表 logits，约 1 GB / 1024 token。新服务器上应补测官方格式下的速度。
+- 以后可做：工具调用、前缀缓存。
+
 ### 12-12 待办复核：还开着的项
 - 用户暂缓：#9 的 1M MTP K/V GPU 缓存（只影响 600K 以上）。
 - 长上下文（只在 256K–1M 有意义）：#8 预填充紧凑收集（1M 预填充 5.3 → 约 2–3 分钟，约 1 周）；KV 缓存未命中预取（小）；索引器打分随长度线性增长（逐位一致下已近带宽下限，再降需非逐位方案，见三.0）。

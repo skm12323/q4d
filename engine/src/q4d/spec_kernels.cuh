@@ -35,6 +35,10 @@ struct AcceptArgs {
     int32_t* out = nullptr; int32_t* nout = nullptr; int32_t* stop = nullptr; int max_out = 0;
     const int32_t* eog = nullptr; int n_eog = 0;
     int32_t* stats = nullptr;         // [0] 轮数 [1] 接受总数
+    // 流式输出（服务端用，默认全空 = 原行为）：limit = 设备端的本次输出上限；h_* 在 pinned 主机内存，
+    // 每轮先写新 token、系统级 fence、再写总数；h_cancel 非 0 时本轮后停止。
+    const int32_t* limit = nullptr;
+    int32_t *h_out = nullptr, *h_nout = nullptr; const int32_t* h_cancel = nullptr;
 };
 void spec_accept(const AcceptArgs& a, cudaStream_t st);
 

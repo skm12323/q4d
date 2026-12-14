@@ -99,6 +99,10 @@ Q4D_VERIFY_BENCH=30 engine/build/q4d_spec $M 64 5 "..."                        #
 - 长上下文推荐：`LLAMA_KV_HOST=1`（1M 用 `=2`）`QWEN4_QSA_QCHUNK=256 Q4D_UBATCH=4096`；预填充不要开 `GGML_CUDA_HOST_ZERO_COPY`。
 - 所有 GPU 任务都用 `flock ~/gpu.lock systemd-run --user --scope -q -p MemoryMax=56G ...` 包起来（见 [docs/WORKFLOW.md](docs/WORKFLOW.md)）。
 
+### 服务端（开发中）
+
+`q4d_server` 把引擎包成 OpenAI 兼容的本地服务（流式、排队、仅贪心），见 [engine/server/README.md](engine/server/README.md)。HTTP 层已测试，GPU 部分尚未在 5090 上验证。
+
 ### 基准脚本（`bench/`）
 | 脚本 | 内容 |
 |---|---|

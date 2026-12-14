@@ -4,9 +4,12 @@
 #include "qsa_idx.cuh"
 #include "ggml.h"
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 #include <unistd.h>
 
 namespace q4d {
@@ -126,6 +129,18 @@ SpecLoop::~SpecLoop() {
     if (st3_) cudaStreamDestroy(st3_);
     if (st2_) cudaStreamDestroy(st2_);
     cudaFree(tok_embd_);
+    if (d_limit_) cudaFree(d_limit_);
+    if (h_out_) cudaFreeHost(h_out_);
+    if (h_ctl_) cudaFreeHost(h_ctl_);
+}
+
+void SpecLoop::enable_streaming() {
+    if (g_) { std::fprintf(stderr, "q4d: enable_streaming() must precede the first start()\n"); std::abort(); }
+    if (h_ctl_) return;
+    d_limit_ = dalloc<int32_t>(1);
+    Q4D_CK(cudaMallocHost(&h_out_, (size_t) (max_out_ + VMAX_DEEP + 1) * 4));
+    Q4D_CK(cudaMallocHost(&h_ctl_, 32 * 4));
+    std::memset(h_ctl_, 0, 32 * 4);
 }
 
 void SpecLoop::start(const std::vector<int32_t>& hist, int32_t x, const float* hprev_dev) {
@@ -276,6 +291,7 @@ void SpecLoop::capture() {
     aa.D = D_; aa.deff = d_deff_; aa.draft = d_draft_; aa.vtok = d_vtok_; aa.vout = dec_.v_tok_; aa.pos_n = dec_.d_posn_; aa.hist = d_hist_;
     aa.x = d_x_; aa.a_out = d_a_; aa.out = d_out_; aa.nout = d_nout_; aa.stop = d_stop_; aa.max_out = max_out_;
     aa.eog = d_eog_; aa.n_eog = n_eog_; aa.stats = d_stats_;
+    if (h_ctl_) { aa.limit = d_limit_; aa.h_out = h_out_; aa.h_nout = h_ctl_; aa.h_cancel = h_ctl_ + 16; }
     auto accept = [&](cudaStream_t stream) {
         if (log_path_) stamp(d_stamps_, d_lcyc_, 2, NSTAMP, LOG_CAP, stream);
         spec_accept(aa, stream);
@@ -361,15 +377,63 @@ void SpecLoop::capture() {
     mtp_.st_ = mst;
 }
 
-std::vector<int32_t> SpecLoop::run(int /*batch*/) {
+bool SpecLoop::launch() {
     cudaStream_t st = dec_.st_;
-    int32_t h_nout = 0, h_stop = 0, posn[3];
+    int32_t posn[3];
     Q4D_CK(cudaMemcpy(posn, dec_.d_posn_, sizeof posn, cudaMemcpyDeviceToHost));
     if (posn[1] + D_ + 1 > dec_.max_tail_ || posn[0] + D_ + 1 > mtp_.max_ctx_) {
-        std::fprintf(stderr, "q4d: SpecLoop out of context\n"); return {};
+        std::fprintf(stderr, "q4d: SpecLoop out of context\n"); return false;
     }
     Q4D_CK(cudaMemsetAsync(d_ncyc_, 0, 4, st));
     Q4D_CK(cudaGraphLaunch(g_, st));   // 一次发射跑完整段生成
+    return true;
+}
+
+void SpecLoop::sync_decoder() {
+    int32_t posn[3];
+    Q4D_CK(cudaMemcpy(posn, dec_.d_posn_, sizeof posn, cudaMemcpyDeviceToHost));
+    dec_.hist_.resize(posn[0]);
+    Q4D_CK(cudaMemcpy(dec_.hist_.data(), d_hist_, posn[0] * 4, cudaMemcpyDeviceToHost));
+    dec_.n_tail_ = posn[1];
+    dec_.recur_slot_ = posn[2];
+    dec_.vT_ = 0;
+}
+
+int SpecLoop::run_stream(int limit, const std::function<bool(const int32_t*, int)>& on_tokens) {
+    if (!h_ctl_) { std::fprintf(stderr, "q4d: run_stream without enable_streaming()\n"); std::abort(); }
+    cudaStream_t st = dec_.st_;
+    const int32_t lim = std::clamp(limit, 1, max_out_);
+    Q4D_CK(cudaMemcpy(d_limit_, &lim, 4, cudaMemcpyHostToDevice));
+    auto* count = reinterpret_cast<std::atomic<int32_t>*>(h_ctl_);
+    auto* cancel = reinterpret_cast<std::atomic<int32_t>*>(h_ctl_ + 16);
+    count->store(0); cancel->store(0);
+    if (!launch()) return -1;
+    int sent = 0;
+    bool open = true;
+    for (bool done = false; !done;) {
+        // 先查 stream 再读计数：stream 完成后的那次读取一定包含全部 token
+        const cudaError_t q = cudaStreamQuery(st);
+        if (q != cudaSuccess && q != cudaErrorNotReady) Q4D_CK(q);
+        done = q == cudaSuccess;
+        const int n = count->load(std::memory_order_acquire);
+        if (n > sent) {
+            if (open && !on_tokens(h_out_ + sent, n - sent)) { open = false; cancel->store(1, std::memory_order_release); }
+            sent = n;
+        } else if (!done) {
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+        }
+    }
+    Q4D_CK(cudaStreamSynchronize(st));
+    Q4D_CK(cudaMemcpy(stats_, d_stats_, 8, cudaMemcpyDeviceToHost));
+    sync_decoder();
+    return sent;
+}
+
+std::vector<int32_t> SpecLoop::run(int /*batch*/) {
+    cudaStream_t st = dec_.st_;
+    int32_t h_nout = 0, h_stop = 0;
+    if (d_limit_) Q4D_CK(cudaMemcpy(d_limit_, &max_out_, 4, cudaMemcpyHostToDevice));
+    if (!launch()) return {};
     Q4D_CK(cudaMemcpyAsync(&h_nout, d_nout_, 4, cudaMemcpyDeviceToHost, st));
     Q4D_CK(cudaMemcpyAsync(&h_stop, d_stop_, 4, cudaMemcpyDeviceToHost, st));
     Q4D_CK(cudaStreamSynchronize(st));
@@ -397,13 +461,7 @@ std::vector<int32_t> SpecLoop::run(int /*batch*/) {
         }
         Q4D_CK(cudaMemset(d_lcyc_, 0, 4));
     }
-    // 把主机侧镜像同步回 Decoder，便于之后继续用主机路径
-    Q4D_CK(cudaMemcpy(posn, dec_.d_posn_, sizeof posn, cudaMemcpyDeviceToHost));
-    dec_.hist_.resize(posn[0]);
-    Q4D_CK(cudaMemcpy(dec_.hist_.data(), d_hist_, posn[0] * 4, cudaMemcpyDeviceToHost));
-    dec_.n_tail_ = posn[1];
-    dec_.recur_slot_ = posn[2];
-    dec_.vT_ = 0;
+    sync_decoder();   // 便于之后继续用主机路径
     return out;
 }
 

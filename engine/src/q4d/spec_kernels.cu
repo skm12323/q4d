@@ -73,14 +73,22 @@ __global__ void k_accept(AcceptArgs g) {
     g.stats[0] += 1; g.stats[1] += a;
     if (*g.stop) return;
     auto is_eog = [&](int t) { for (int i = 0; i < g.n_eog; ++i) if (g.eog[i] == t) return true; return false; };
+    const int max_out = g.limit ? *g.limit : g.max_out;
     int n = *g.nout;
-    for (int r = 0; r <= a && n < g.max_out; ++r) {
+    const int n0 = n;
+    for (int r = 0; r <= a && n < max_out; ++r) {
         g.out[n++] = g.vtok[r];
         if (is_eog(g.vtok[r])) { *g.stop = 1; break; }
     }
-    if (!*g.stop && is_eog(g.vout[a]) && n < g.max_out) { g.out[n++] = g.vout[a]; *g.stop = 1; }
-    if (n >= g.max_out) *g.stop = 1;
+    if (!*g.stop && is_eog(g.vout[a]) && n < max_out) { g.out[n++] = g.vout[a]; *g.stop = 1; }
+    if (n >= max_out) *g.stop = 1;
     *g.nout = n;
+    if (g.h_nout) {
+        for (int i = n0; i < n; ++i) g.h_out[i] = g.out[i];
+        __threadfence_system();
+        *(volatile int32_t*) g.h_nout = n;
+        if (*(volatile const int32_t*) g.h_cancel) *g.stop = 1;
+    }
 }
 
 __global__ void k_select_rows(float* dst, const float* base, size_t stride, int n, const int32_t* a) {

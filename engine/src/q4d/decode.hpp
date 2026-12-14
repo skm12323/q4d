@@ -23,6 +23,10 @@ public:
     // 从 llama.cpp 的 context 拷贝/引用状态。n_past = 已预填充的 token 数；hist = 全部历史 token（PLE 用）
     void attach(llama_context* ctx, int n_past, const std::vector<int32_t>& hist, bool cache_base = true);
 
+    // 服务端用：attach 时 base 取 floor(n_past / q) * q，其余提示 token 的 KV / 索引器行拷进自己的 tail（两边行格式相同，数值不变）。
+    // 同一 base 内换提示长度不会让已捕获的 graph 失效。q 须是 KPOOL 的倍数且 < max_tail；0 = 原行为（base = n_past）。
+    void set_base_quantum(int q);
+
     // 前向一个 token，返回 argmax；logits 留在设备 logits() 里
     int32_t step(int32_t token);
     const float* logits_dev() const { return d_logits_; }
@@ -117,6 +121,7 @@ private:
     const uint16_t* kv_k_[N_LAYER] = {};   // llama.cpp KV（只读）
     const uint16_t* kv_v_[N_LAYER] = {};
     KvPoolCache kv_cache_[N_LAYER] = {};
+    int base_quantum_ = 0;
     uint64_t base_generation_ = 0;  // also invalidates base pointers captured by SpecLoop
     bool kv_stats_ = false;
     void report_kv_stats();

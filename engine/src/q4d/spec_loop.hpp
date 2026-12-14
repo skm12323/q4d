@@ -5,6 +5,7 @@
 #include "decode.hpp"
 #include "mtp.hpp"
 #include "spec_kernels.cuh"
+#include <functional>
 #include <vector>
 
 namespace q4d {
@@ -19,11 +20,18 @@ public:
     void start(const std::vector<int32_t>& hist, int32_t x, const float* hprev_dev);
     // 跑到 EOS 或 max_out 个 token；batch = 每次同步之间发射的轮数
     std::vector<int32_t> run(int batch = 8);
+    // 流式（服务端用）：须在第一次 start() 之前调用 enable_streaming()。run_stream 在 GPU 跑的同时把新 token 交给 on_tokens，
+    // 返回 false 则在当前轮之后停止；limit = 本次最多输出的 token 数（≤ 构造时的 max_out）。返回值 = 输出总数，< 0 表示上下文不足。
+    void enable_streaming();
+    int run_stream(int limit, const std::function<bool(const int32_t*, int)>& on_tokens);
     int cycles() const { return stats_[0]; }
     int accepted() const { return stats_[1]; }
 
 private:
     void capture();
+    bool launch();          // 检查余量并发射整段生成
+    void sync_decoder();    // 生成结束后把设备端位置 / 历史同步回 Decoder 的主机镜像
+    int32_t *d_limit_ = nullptr, *h_out_ = nullptr, *h_ctl_ = nullptr;   // h_ctl_: [0] 已输出总数 [16] 取消标志（分开缓存行）
     Decoder& dec_;
     Mtp& mtp_;
     const ModelW& w_;
