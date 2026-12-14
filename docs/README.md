@@ -27,7 +27,8 @@
 - `proposals/`：路线与提速方案的多方提案（Claude / Codex / Gemini）原文。
 
 ## 草稿模型
-- `draft-train/`：MTP 草稿层微调（R2A 配方、N1 / N2 两轮、脚本与工具 `tools/mtp_weights.py`、`mtp_requant.py`）。当前默认草稿模型 `~/models/mtp-n2a`（微调权重未随仓库发布，见根目录 README 的“运行要求”）。
+- [N2a 模型卡](release/mtp-n2a/README.md) 列出了适用分片、安装命令、校验值及性能对比。可直接[下载 N2a 权重](https://github.com/skm12323/q4d/releases/download/mtp-n2a-v1/qwen4-35b-a3b-mtp-n2a.gguf)或查看 [mtp-n2a-v1 发布说明](https://github.com/skm12323/q4d/releases/tag/mtp-n2a-v1)。基准脚本默认从 `~/models/mtp-n2a` 加载打好补丁的模型。
+- [draft-train/](draft-train/) 记录 MTP 草稿层微调（R2A 配方、N1 / N2 两轮、脚本与工具 `tools/mtp_weights.py`、`mtp_requant.py`）。
 - `draft-study/`：早期草稿方案研究（DFlash2 等）。
 
 ## 历史阶段文档（只作记录，内容已过时）

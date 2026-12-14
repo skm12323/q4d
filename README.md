@@ -21,7 +21,7 @@
 - 两边的输出都不和 llama.cpp 逐位一致：Strata 用 BF16 张量和张量核 int8 验证；本引擎与自身单步贪心逐位一致，与 llama.cpp 只是数值接近（见上）。
 
 **这些数字怎么读：**
-- 本引擎的数字用的是开发机上微调过的 MTP 草稿层 N2a（未发布）和英文草稿子词表 `engine/data/sub64k_p1.i32`。用公开的 Qwen 12-07 新版 MTP 层（构建方法见"运行要求"）速度基本相同：英文 / 中文低 2–4%、代码高 5%；用原版 GGUF 自带的旧 MTP 层则慢 7–45%（`bench/BASELINES.md` 12-13 一节）。
+- 表中 q4d 使用社区微调的 [N2a 草稿层](docs/release/mtp-n2a/README.md) 和草稿子词表 `engine/data/sub64k_p1.i32`。与 Qwen 12 月 7 日更新的 MTP 层相比，N2a 英文快约 2%、中文快约 4%、短代码慢约 5%，智能体三类差异均小于 1%。详见[草稿层对比](bench/BASELINES.md)。
 - 计时口径不同：Strata 取服务端 timings，本引擎取 GPU 循环内计时，都不含预填充。每条提示只跑一遍（12-12 一天内 N2a 与上一版对比跑过三遍，结果一致）。
 - 两边生成的文本不同，所以每类的总 token 数也不同（例如原 24 条代码类：本引擎 1727 token、Strata 1616 token），tok/s 是“各自总 token / 各自总时间”。
 - Strata 一列是每列各自的最佳档（代码、英文来自 `draftvocab` / `dv_arch`，中文来自 `base`），不是同一个配置；各档完整数字见 [bench/BASELINES.md](bench/BASELINES.md)。
@@ -58,15 +58,25 @@
 - 主机内存：约 64 GB。PLE 表（约 11.5 GB）常驻 pinned 主机内存；长上下文时 KV 也放在主机内存（1M 上下文需要更多）。
 - CUDA 13.0（开发机用 `/usr/local/cuda-13.0`），CMake + Ninja，Linux。
 - 模型：Unsloth 发布的 `Qwen4-35B-A3B` `UD-Q4_K_XL` GGUF（两个分片）。引擎按这个量化方案写死了张量类型（例如 `token_embd` 和 PLE 表必须是 IQ4_NL），加载时会检查张量类型和主要形状（专家、词表、嵌入），不符合就报错退出；其他量化（包括同一模型的其他 GGUF）不受支持。
-- 草稿模型（推荐用公开的 Qwen 12-07 新版 MTP 层，不需要本项目的微调权重）：
+
+### 使用 N2a 复现基准
+
+1. 下载 [`qwen4-35b-a3b-mtp-n2a.gguf`](https://github.com/skm12323/q4d/releases/download/mtp-n2a-v1/qwen4-35b-a3b-mtp-n2a.gguf)（约 594 MB，见 [mtp-n2a-v1 发布说明](https://github.com/skm12323/q4d/releases/tag/mtp-n2a-v1)）。它只包含 `blk.40.*` 的 30 个 MTP 张量，不能单独推理。
+2. 准备 [Unsloth 的两个 UD-Q4_K_XL 分片（修订 85a5118）](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/85a51187d937d87d799be9a10fa30732ee31432c/UD-Q4_K_XL)。上游 `main` 的同名分片 1 已更新，复现实测结果请按哈希选择文件。
+3. 按 [N2a 安装与校验步骤](docs/release/mtp-n2a/README.md#installation) 核对三个文件，用 [mtp_sidecar.py](tools/mtp_sidecar.py) 将补丁写入分片 1 的**副本**，并链接分片 2。下方运行示例中的 `M` 指向打好补丁的分片 1。
+
+### 其他草稿层
+
+也可以直接使用原分片自带的 MTP 层，或按以下步骤从 Qwen 12 月 7 日的 MTP 权重重建对照组。
+
   1. 从 ModelScope `unsloth/Qwen4-35B-A3B-GGUF` 下载 `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf`（2,006,805,984 B，对应 HF 修订 e45bb952）；
   2. `python docs/draft-train/tools/mtp_weights.py mtp-Qwen4-35B-A3B-Q8_0.gguf mtp_init.pt`；
   3. 复制一份 UD-Q4_K_XL 分片 1（例如 `~/models/mtp-new/…-00001-of-00002.gguf`，分片 2 软链或复制到同一目录），然后
      `python docs/draft-train/tools/mtp_requant.py mtp_init.pt <原版分片 1> --deq-out mtp_deq.pt --patch <分片 1 副本>`。
      它把 MTP 层（`blk.40`）按原张量类型重新量化后原位写入，其余张量不变；开发机上得到的分片 1 sha256 以 `a61c6275f378a246` 开头。
-  4. 运行时把 `M` 指向这个分片 1（各基准脚本都读 `M`）。
-  这两个脚本需要 PyTorch 与 llama.cpp 的 `gguf-py`；`mtp_requant.py` 调用 libggml 做量化（`GGML_BASE_LIB` 指向 `libggml-base.so`）。
-  原版 GGUF 自带的旧 MTP 层也能直接用，但明显更慢（12-13：原 24 条 472 / 399 / 400、智能体 1276 / 814 / 1092，新版 MTP 为 703 / 418 / 420、1346 / 1030 / 1182）。本仓库表格里的数字用的是开发机上的微调版 N2a（`~/models/mtp-n2a`，未发布），它与公开新版 MTP 相比英文 / 中文 +2 / +4%、代码 −5%、智能体持平（见 `bench/BASELINES.md` 12-13 一节）。
+  4. 运行基准脚本前，用 `export M=...` 指向所选模型的分片 1。
+
+这两个脚本需要 PyTorch 与 llama.cpp 的 `gguf-py`；`mtp_requant.py` 调用 libggml 做量化（`GGML_BASE_LIB` 指向 `libggml-base.so`）。
 
 ## 构建与运行（服务器）
 
@@ -77,7 +87,7 @@ cmake -S engine -B engine/build -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DLLAMA_DIR=$HOME/src/llama.cpp -DCMAKE_CUDA_ARCHITECTURES=120a -DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.0/bin/nvcc
 cmake --build engine/build --target q4d_spec -j 10
 
-M=~/models/mtp-n2a/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf
+export M=~/models/mtp-n2a/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf
 # q4d_spec <shard1> <生成 token 数> <MTP 最大深度> "<提示>" | @<提示文件>
 # q4d_spec 是研究与基准用的命令行工具，不是服务端：一次只跑一条提示，提示模板固定为
 # 单轮 user + 关思考（<think></think>），不支持多轮对话、采样或流式输出。
@@ -117,4 +127,4 @@ Q4D_VERIFY_BENCH=30 engine/build/q4d_spec $M 64 5 "..."                        #
 
 ## 许可证
 
-本仓库的代码与文档采用 [MIT License](LICENSE)。仓库中包含的 llama.cpp / ggml 源码摘录与补丁、Strata 文档副本，以及与 Qwen4-35B-A3B 模型相关的文件，各自保留原许可证，见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。本仓库不包含模型权重。
+本项目的代码与文档采用 [MIT License](LICENSE)。GitHub Releases 中单独分发的 N2a 权重采用 [Apache License 2.0](docs/release/mtp-n2a/LICENSE)，修改说明见[模型卡](docs/release/mtp-n2a/README.md)。Git 源码树不包含模型权重。其他第三方材料的许可见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
